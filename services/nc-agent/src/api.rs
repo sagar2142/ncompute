@@ -101,6 +101,8 @@ pub fn router(state: Shared, port: u16) -> Router {
         .route("/v1/rooms/{room_id}/jobs", get(room_jobs).post(submit_job))
         .route("/v1/jobs/{job_id}", get(job))
         .route("/v1/jobs/{job_id}/cancel", post(cancel_job))
+        .route("/v1/jobs/{job_id}/migrate", post(migrate_job))
+        .route("/v1/rooms/{room_id}/migrations", get(room_migrations))
         .layer(middleware::from_fn_with_state((state.clone(), port), guard));
     Router::new().merge(protected).with_state(state)
 }
@@ -518,5 +520,28 @@ async fn cancel_job(
             &serde_json::json!({}),
         )
         .await?,
+    ))
+}
+
+async fn migrate_job(
+    State(s): State<Shared>,
+    axum::extract::Path(job_id): axum::extract::Path<uuid::Uuid>,
+    Json(req): Json<nc_api::control::MigrateRequest>,
+) -> ApiResult<serde_json::Value> {
+    let v = control::user_post(&s, &format!("/v1/jobs/{job_id}/migrate"), &req).await?;
+    s.db.audit(
+        "job.migrate_requested",
+        serde_json::json!({ "job": job_id, "dest": req.dest_device }),
+    )
+    .await?;
+    Ok(Json(v))
+}
+
+async fn room_migrations(
+    State(s): State<Shared>,
+    axum::extract::Path(room_id): axum::extract::Path<uuid::Uuid>,
+) -> ApiResult<serde_json::Value> {
+    Ok(Json(
+        control::user_get(&s, &format!("/v1/rooms/{room_id}/migrations")).await?,
     ))
 }

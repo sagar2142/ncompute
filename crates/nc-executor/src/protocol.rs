@@ -31,6 +31,8 @@ pub enum WorkloadEvent {
         #[serde(default)]
         state_digest: Option<String>,
     },
+    /// The workload installed its checkpoint handler; checkpoint requests are now safe.
+    CheckpointReady {},
     /// Emitted after restoring from a checkpoint, before resuming work.
     Restored {
         seq: u64,

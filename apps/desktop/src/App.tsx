@@ -4,7 +4,7 @@ import { AgentProvider, useAgent } from "./lib/store";
 import { Dashboard } from "./pages/Dashboard";
 import { Devices } from "./pages/Devices";
 import { Hardware } from "./pages/Hardware";
-import { NotYet } from "./pages/NotYet";
+import { Migration } from "./pages/Migration";
 import { Performance } from "./pages/Performance";
 import { Rooms } from "./pages/Rooms";
 import { Security } from "./pages/Security";
@@ -177,14 +177,7 @@ function Shell() {
             {page === "performance" && <Performance />}
             {page === "security" && <Security />}
             {page === "workloads" && <Workloads go={go} />}
-            {page === "migration" && (
-              <NotYet
-                title="Migration"
-                phase="Phases 7–8"
-                what="Moving a running, checkpoint-capable workload to another compatible computer without restarting from zero. It uses the durable migration state machine, content-addressed checkpoint transfer and ownership transfer under epoch fencing."
-                needs={["Checkpoint engine + PyTorch adapter", "Content-addressed store with resumable transfer"]}
-              />
-            )}
+            {page === "migration" && <Migration go={go} />}
           </>
         )}
       </main>

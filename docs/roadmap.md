@@ -12,8 +12,8 @@ Each phase ships only when it compiles, its automated tests pass, its limitation
 | 4 | Resource-aware multi-device scheduling (filters, ECT scoring, explanations) | ✅ done (network inputs arrive with Phase 9) |
 | 5 | Distributed CPU computing and result aggregation | planned |
 | 6 | CUDA/PyTorch GPU workers; native C++/CUDA where beneficial | planned |
-| 7 | Checkpointing (CAS, manifests, PyTorch adapter) | planned |
-| 8 | Manual workload migration (durable state machine) | planned |
+| 7 | Checkpointing (CAS, manifests, PyTorch adapter, replication) | ✅ done (see benchmarks/phase-7-8.md) |
+| 8 | Manual workload migration (durable state machine, rollback) | ✅ done: bitwise-identical continuation verified |
 | 9 | Network-aware scheduling, transfer optimization | planned |
 | 10 | Temperature-aware load balancing | planned |
 | 11 | Automatic migration from resource pressure | planned |

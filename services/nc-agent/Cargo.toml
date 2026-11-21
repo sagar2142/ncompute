@@ -26,6 +26,11 @@ nc-resources.workspace = true
 nc-identity.workspace = true
 nc-transport.workspace = true
 nc-executor.workspace = true
+nc-cas.workspace = true
+nc-proto.workspace = true
+quinn.workspace = true
+blake3.workspace = true
+async-trait.workspace = true
 futures.workspace = true
 sysinfo.workspace = true
 

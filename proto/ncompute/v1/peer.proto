@@ -43,7 +43,15 @@ message Envelope {
     TransferWant transfer_want = 31;
     ChunkHeader chunk_header = 32;
     TransferDone transfer_done = 33;
+    FetchManifest fetch_manifest = 34;
   }
+}
+
+// Pull a tree: the receiver names a manifest; the holder answers with TransferOffer, the
+// receiver replies TransferWant (only chunks it lacks: dedup + resume), and the holder
+// streams ChunkHeader + bytes for each.
+message FetchManifest {
+  bytes manifest_hash = 1;
 }
 
 message Ping { uint64 sent_unix_nanos = 1; }

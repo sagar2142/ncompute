@@ -212,6 +212,7 @@ async fn assignments_now(
     .await?;
     let mut out = AssignmentsResponse {
         assignments: Vec::new(),
+        commands: crate::routes::migration::pending_commands(s, device).await?,
         valid: Vec::new(),
     };
     for r in rows {
@@ -220,12 +221,20 @@ async fn assignments_now(
         out.valid.push(ExecutionRef { job_id: job, epoch });
         if r.get::<String, _>(4) == "GRANTED" {
             let expires: DateTime<Utc> = r.get(5);
+            let spec: nc_core::job::JobSpec =
+                serde_json::from_value(r.get(2)).map_err(anyhow::Error::from)?;
+            let restore = if spec.checkpoint.adapter.is_migratable() {
+                crate::routes::migration::latest_restore_source(s, job.0).await?
+            } else {
+                None
+            };
             out.assignments.push(Assignment {
                 job_id: job,
                 epoch,
-                spec: serde_json::from_value(r.get(2)).map_err(anyhow::Error::from)?,
+                spec,
                 gpu_index: r.get::<Option<i32>, _>(3).map(|g| g as u32),
                 lease_ttl_ms: (expires - Utc::now()).num_milliseconds().max(0) as u64,
+                restore,
             });
         }
     }
@@ -277,7 +286,7 @@ async fn renew_inner(
     let mut tx = s.pool.begin().await?;
     let Some(row) = sqlx::query(
         "SELECT log_tail FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
-           AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING') FOR UPDATE",
+           AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING') FOR UPDATE",
     )
     .bind(p.job)
     .bind(p.epoch)
@@ -349,7 +358,7 @@ pub async fn complete(
     let mut tx = s.pool.begin().await?;
     let Some(row) = sqlx::query(
         "SELECT attempts, max_retries, log_tail FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
-           AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING') FOR UPDATE",
+           AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING') FOR UPDATE",
     )
     .bind(p.job)
     .bind(p.epoch)
@@ -497,6 +506,39 @@ pub(crate) async fn view(s: &AppState, id: uuid::Uuid) -> Result<JobView, AppErr
     .fetch_optional(&s.pool)
     .await?
     .map(|d| d.get(0));
+    let checkpoints = sqlx::query(
+        "SELECT c.id, c.epoch, c.seq, c.manifest_hash, c.size_bytes, c.new_bytes, c.step, c.state_digest,
+                c.created_at, COALESCE(array_agg(d.name) FILTER (WHERE d.name IS NOT NULL), '{}')
+         FROM checkpoints c LEFT JOIN checkpoint_replicas cr ON cr.checkpoint_id = c.id
+         LEFT JOIN devices d ON d.id = cr.device_id
+         WHERE c.job_id = $1 GROUP BY c.id ORDER BY c.created_at DESC LIMIT 10",
+    )
+    .bind(id)
+    .fetch_all(&s.pool)
+    .await?
+    .into_iter()
+    .map(|c| CheckpointView {
+        id: c.get(0),
+        epoch: Epoch(c.get::<i64, _>(1) as u64),
+        seq: c.get::<i64, _>(2) as u64,
+        manifest_hash: hex::encode(c.get::<Vec<u8>, _>(3)),
+        size_bytes: c.get::<i64, _>(4) as u64,
+        new_bytes: c.get::<i64, _>(5) as u64,
+        step: c.get::<Option<i64>, _>(6).map(|x| x as u64),
+        state_digest: c.get(7),
+        created_at: c.get(8),
+        holders: c.get(9),
+    })
+    .collect();
+    let mut migrations = Vec::new();
+    for m in
+        sqlx::query("SELECT id FROM migrations WHERE job_id = $1 ORDER BY created_at DESC LIMIT 5")
+            .bind(id)
+            .fetch_all(&s.pool)
+            .await?
+    {
+        migrations.push(crate::routes::migration::migration_view(s, m.get(0)).await?);
+    }
     Ok(JobView {
         id: JobId(id),
         room_id: RoomId(r.get(0)),
@@ -521,5 +563,7 @@ pub(crate) async fn view(s: &AppState, id: uuid::Uuid) -> Result<JobView, AppErr
         spec: serde_json::from_value(r.get(17)).map_err(anyhow::Error::from)?,
         decision,
         executions,
+        checkpoints,
+        migrations,
     })
 }

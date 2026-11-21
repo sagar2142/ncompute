@@ -315,6 +315,11 @@ pub struct JobView {
     /// Latest scheduler decision (filters, scores, explanation).
     pub decision: Option<serde_json::Value>,
     pub executions: Vec<ExecutionView>,
+    /// Registered checkpoints, newest first (at most 10).
+    #[serde(default)]
+    pub checkpoints: Vec<CheckpointView>,
+    #[serde(default)]
+    pub migrations: Vec<MigrationView>,
 }
 
 /// An execution grant delivered to a device (long-poll).
@@ -325,6 +330,10 @@ pub struct Assignment {
     pub spec: JobSpec,
     pub gpu_index: Option<u32>,
     pub lease_ttl_ms: u64,
+    /// Resume from this checkpoint instead of starting from zero (after a lost or rejected
+    /// execution of a checkpointable job).
+    #[serde(default)]
+    pub restore: Option<RestoreSource>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -337,6 +346,9 @@ pub struct ExecutionRef {
 pub struct AssignmentsResponse {
     /// New grants not yet started by the device.
     pub assignments: Vec<Assignment>,
+    /// Pending commands (checkpoint, restore, resume, …), oldest first.
+    #[serde(default)]
+    pub commands: Vec<CommandEnvelope>,
     /// Every execution this device currently holds a valid lease for. Anything running
     /// locally that is not listed here is fenced and must be stopped.
     pub valid: Vec<ExecutionRef>,
@@ -368,4 +380,136 @@ pub struct CompleteRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RejectRequest {
     pub reason: String,
+}
+
+// ---------------------------------------------------------------- checkpoints & migration
+
+/// Where a restoring device can fetch a registered checkpoint from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestoreSource {
+    pub checkpoint_id: uuid::Uuid,
+    pub seq: u64,
+    /// Hex BLAKE3 hash of the checkpoint manifest.
+    pub manifest_hash: String,
+    /// Devices that hold the chunks (online first).
+    pub holders: Vec<DeviceId>,
+    pub state_digest: Option<String>,
+}
+
+/// Instructions delivered to a device through the assignments long-poll. Each is acked
+/// (`/v1/devices/{id}/commands/{cmd}/ack`) and is idempotent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DeviceCommand {
+    /// Take a checkpoint now. With `pause`, the workload blocks after saving until told
+    /// to resume (migration) or is stopped.
+    Checkpoint {
+        job_id: JobId,
+        epoch: Epoch,
+        pause: bool,
+        migration_id: Option<uuid::Uuid>,
+    },
+    /// Fetch + verify + restore a checkpoint into a held (paused) sandbox, then report ready.
+    PrepareRestore {
+        migration_id: uuid::Uuid,
+        job_id: JobId,
+        target_epoch: Epoch,
+        spec: Box<JobSpec>,
+        source: RestoreSource,
+    },
+    /// Continue execution: the source after a rolled-back migration, or the destination
+    /// once it owns `epoch`.
+    Resume {
+        job_id: JobId,
+        epoch: Epoch,
+        migration_id: Option<uuid::Uuid>,
+    },
+    /// Discard a prepared (never-owned) restore.
+    AbortPrepare {
+        job_id: JobId,
+        migration_id: uuid::Uuid,
+    },
+    /// Keep a copy of a checkpoint (replication for recovery from unavailable devices).
+    Replicate {
+        manifest_hash: String,
+        from: DeviceId,
+        checkpoint_id: uuid::Uuid,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandEnvelope {
+    pub id: i64,
+    pub command: DeviceCommand,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandAck {
+    pub ok: bool,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointRegistration {
+    pub seq: u64,
+    pub manifest_hash: String,
+    pub size_bytes: u64,
+    pub new_bytes: u64,
+    pub step: Option<u64>,
+    pub state_digest: Option<String>,
+    /// Workload-side save time and agent-side ingest time.
+    pub create_ms: u64,
+    pub ingest_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointView {
+    pub id: uuid::Uuid,
+    pub epoch: Epoch,
+    pub seq: u64,
+    pub manifest_hash: String,
+    pub size_bytes: u64,
+    pub new_bytes: u64,
+    pub step: Option<u64>,
+    pub state_digest: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub holders: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigrateRequest {
+    /// Destination; `None` = scheduler chooses (excluding the current device).
+    pub dest_device: Option<DeviceId>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigrationEventView {
+    pub at: DateTime<Utc>,
+    pub from_state: Option<String>,
+    pub to_state: String,
+    pub detail: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigrationView {
+    pub id: uuid::Uuid,
+    pub job_id: JobId,
+    pub job_name: String,
+    pub source_device: DeviceId,
+    pub source_name: String,
+    pub dest_device: DeviceId,
+    pub dest_name: String,
+    pub from_epoch: Epoch,
+    pub to_epoch: Option<Epoch>,
+    pub state: String,
+    pub reason: Option<String>,
+    pub error: Option<String>,
+    pub metrics: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub events: Vec<MigrationEventView>,
 }

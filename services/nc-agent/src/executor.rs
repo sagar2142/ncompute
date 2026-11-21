@@ -1,38 +1,50 @@
-//! Remote execution on this device (Phase 3).
+//! Remote execution, checkpoints, restore and migration on this device (Phases 3, 7, 8).
 //!
-//! Flow per grant: local admission (owner policy, health, ledger) → `start` (CAS on epoch)
-//! → hardened container → lease renewals with a local monotonic deadline → `complete`.
+//! One execution path, three entry modes:
+//! - **Granted** (assignment): the lease is ours → `start` (CAS on epoch) → run. If the job
+//!   was re-placed after a failure, restore from its latest checkpoint first.
+//! - **Prepared** (migration destination, `PrepareRestore` command): no lease yet → pull
+//!   the checkpoint peer-to-peer → verify → restore into a *held* sandbox → report ready →
+//!   wait for `Resume` (sent only after the control plane moved ownership by epoch CAS).
 //!
-//! Fencing, three ways (ADR-0007):
-//! 1. a renewal answered `409 STALE_EPOCH` stops the container;
-//! 2. the long-poll `valid` set no longer lists the execution → stop;
-//! 3. no successful renewal before `deadline = last_ok + L − margin` → stop (self-fencing
-//!    while partitioned from the control plane).
+//! Fencing (ADR-0007/0011): a 409 on renew, absence from the long-poll `valid` set, or a
+//! passed local deadline stops the sandbox; the in-sandbox supervisor enforces the same
+//! deadline even if this agent dies.
 
 use crate::control::{self, ControlError};
 use crate::state::Shared;
+use crate::transfer;
 use chrono::Utc;
 use nc_api::control::{
-    Assignment, AssignmentsResponse, CompleteRequest, ExecutionRef, JobProgress, RejectRequest,
-    RenewRequest, RenewResponse,
+    AssignmentsResponse, CheckpointRegistration, CheckpointView, CommandAck, CommandEnvelope,
+    CompleteRequest, DeviceCommand, ExecutionRef, JobProgress, RejectRequest, RenewRequest,
+    RenewResponse, RestoreSource,
 };
 use nc_core::health::Severity;
+use nc_core::job::JobSpec;
 use nc_core::{Epoch, JobId};
 use nc_executor::{EngineInfo, Sandbox, SandboxSpec, TaskEvent, WorkloadEvent};
 use nc_resources::CapacityInputs;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 /// Safety margin subtracted from the lease TTL for the local deadline.
 const LEASE_MARGIN: Duration = Duration::from_secs(5);
+/// How long a prepared (held) destination may wait for ownership.
+const HOLD_LIMIT: Duration = Duration::from_secs(240);
+const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_RESULT_BYTES: u64 = 1 << 20;
 /// Images probed at startup for the "cached images" heartbeat field.
-const STANDARD_IMAGES: &[&str] = &["ncompute/worker-python:3.12-cpu"];
+const STANDARD_IMAGES: &[&str] = &[
+    "ncompute/worker-python:3.12-cpu",
+    "ncompute/worker-pytorch:2.5-cpu",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StopReason {
@@ -42,11 +54,20 @@ enum StopReason {
     Local,
 }
 
+#[derive(Debug, Clone)]
+struct Saved {
+    seq: u64,
+    step: Option<u64>,
+    state_digest: Option<String>,
+    create_ms: u64,
+}
+
 #[derive(Debug)]
 struct Task {
     epoch: Epoch,
     name: String,
     image: String,
+    ws: PathBuf,
     container_id: Option<String>,
     started: Instant,
     started_at: chrono::DateTime<Utc>,
@@ -54,6 +75,16 @@ struct Task {
     pending_logs: VecDeque<String>,
     stop: CancellationToken,
     stop_reason: Option<(StopReason, String)>,
+    /// Migration destination waiting for ownership (exempt from `valid`-set fencing).
+    held: bool,
+    release: Option<oneshot::Sender<()>>,
+    restored: Option<oneshot::Sender<(u64, Option<String>)>>,
+    ckpt_waiters: HashMap<u64, oneshot::Sender<Saved>>,
+    next_seq: u64,
+    paused_seq: Option<u64>,
+    checkpointing: bool,
+    /// The workload announced its checkpoint handler (safe to signal).
+    ckpt_ready: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -66,6 +97,8 @@ pub struct TaskView {
     pub running_for_s: u64,
     pub started_at: chrono::DateTime<Utc>,
     pub progress: Option<JobProgress>,
+    pub held: bool,
+    pub paused: bool,
 }
 
 pub struct Executor {
@@ -80,7 +113,7 @@ pub struct Executor {
 }
 
 impl Executor {
-    pub async fn init(data_dir: &std::path::Path, owner: String) -> Self {
+    pub async fn init(data_dir: &Path, owner: String) -> Self {
         let work_root = data_dir.join("work");
         let (sandbox, engine, reason) = match Sandbox::connect().await {
             Ok(s) => match s.info().await {
@@ -97,8 +130,8 @@ impl Executor {
                 }
             }
             // Crash recovery: after a restart we cannot prove any old lease is still ours,
-            // so every container we previously created is stopped (its job is re-placed by
-            // the control plane after lease expiry; no output from it is ever committed).
+            // so every container we previously created is removed. Their jobs are re-placed
+            // after lease expiry (from their latest checkpoint); nothing from them commits.
             if let Ok(old) = s.list_managed(&owner).await {
                 for c in old {
                     tracing::warn!(container = %c.id, job = ?c.job_id, "removing sandbox left from a previous run");
@@ -142,6 +175,8 @@ impl Executor {
                 running_for_s: t.started.elapsed().as_secs(),
                 started_at: t.started_at,
                 progress: t.progress.clone(),
+                held: t.held,
+                paused: t.paused_seq.is_some(),
             })
             .collect()
     }
@@ -178,13 +213,62 @@ impl Executor {
     }
 }
 
-/// Long-poll loop: fetch grants, fence stale executions, launch new ones.
+// ---------------------------------------------------------------- control-plane I/O
+
+async fn post_json<B: Serialize, T: serde::de::DeserializeOwned>(
+    s: &Shared,
+    http: &reqwest::Client,
+    path: &str,
+    body: &B,
+) -> Result<T, ControlError> {
+    let (base, _, token) = control::device_ctx(s, http).await?;
+    let r = http
+        .post(format!("{base}{path}"))
+        .bearer_auth(token)
+        .json(body)
+        .send()
+        .await?;
+    control::decode(r).await
+}
+
+async fn ack(
+    s: &Shared,
+    http: &reqwest::Client,
+    cmd: i64,
+    ok: bool,
+    error: Option<String>,
+    data: serde_json::Value,
+) {
+    let Ok((_, id, _)) = control::device_ctx(s, http).await else {
+        return;
+    };
+    let r: Result<serde_json::Value, _> = post_json(
+        s,
+        http,
+        &format!("/v1/devices/{id}/commands/{cmd}/ack"),
+        &CommandAck {
+            ok,
+            error: error.clone(),
+            data,
+        },
+    )
+    .await;
+    if let Err(e) = r {
+        tracing::warn!(cmd, error = %e, "command ack failed");
+    }
+    if !ok {
+        tracing::warn!(cmd, error = ?error, "command failed");
+    }
+}
+
+/// Long-poll loop: fetch grants and commands, fence stale executions.
 pub async fn assignment_loop(s: Shared, cancel: CancellationToken) {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(40))
         .user_agent(concat!("nc-agent/", env!("CARGO_PKG_VERSION")))
         .build()
         .unwrap_or_default();
+    let mut seen_cmds: HashSet<i64> = HashSet::new();
     loop {
         if cancel.is_cancelled() {
             break;
@@ -204,28 +288,27 @@ pub async fn assignment_loop(s: Shared, cancel: CancellationToken) {
         };
         let resp = match resp {
             Ok(r) => r,
-            Err(ControlError::NotSignedIn) => {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            }
             Err(e) => {
-                tracing::debug!(error = %e, "assignment poll failed");
+                if !matches!(e, ControlError::NotSignedIn) {
+                    tracing::debug!(error = %e, "assignment poll failed");
+                }
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
         };
-        // Fence anything we run that the control plane no longer lists as valid.
+        // Fence anything we run that the control plane no longer lists as valid
+        // (held migration destinations do not own a lease yet and are exempt).
         let valid: HashSet<ExecutionRef> = resp.valid.iter().copied().collect();
-        let local: Vec<(JobId, Epoch)> = s
+        let local: Vec<(JobId, Epoch, bool)> = s
             .executor
             .tasks
             .lock()
             .iter()
-            .map(|(j, t)| (*j, t.epoch))
+            .map(|(j, t)| (*j, t.epoch, t.held))
             .collect();
-        for (job, epoch) in local {
-            if !valid.contains(&ExecutionRef { job_id: job, epoch }) {
-                tracing::warn!(%job, %epoch, "execution no longer valid (cancelled or lease lost): stopping");
+        for (job, epoch, held) in local {
+            if !held && !valid.contains(&ExecutionRef { job_id: job, epoch }) {
+                tracing::warn!(%job, %epoch, "execution no longer valid (cancelled, migrated or lease lost): stopping");
                 s.executor
                     .stop(job, StopReason::Fenced, "fenced by control plane");
             }
@@ -235,29 +318,38 @@ pub async fn assignment_loop(s: Shared, cancel: CancellationToken) {
                 continue;
             }
             let s2 = s.clone();
-            tokio::spawn(async move { run_assignment(s2, a).await });
+            tokio::spawn(async move {
+                run(
+                    s2,
+                    a.job_id,
+                    a.epoch,
+                    a.spec,
+                    a.gpu_index,
+                    Mode::Granted { restore: a.restore },
+                )
+                .await
+            });
+        }
+        for c in resp.commands {
+            if seen_cmds.insert(c.id) {
+                let s2 = s.clone();
+                tokio::spawn(async move { handle_command(s2, c).await });
+            }
+        }
+        if seen_cmds.len() > 10_000 {
+            seen_cmds.clear();
         }
     }
 }
 
-async fn post_json<B: Serialize, T: serde::de::DeserializeOwned>(
-    s: &Shared,
-    http: &reqwest::Client,
-    path: &str,
-    body: &B,
-) -> Result<T, ControlError> {
-    let (base, _, token) = control::device_ctx(s, http).await?;
-    let r = http
-        .post(format!("{base}{path}"))
-        .bearer_auth(token)
-        .json(body)
-        .send()
-        .await?;
-    control::decode(r).await
-}
+// ---------------------------------------------------------------- admission
 
-/// Local admission. Returns a human-readable refusal, if any.
-fn admit(s: &Shared, a: &Assignment) -> Result<nc_resources::Reservation, String> {
+fn admit(
+    s: &Shared,
+    job: JobId,
+    epoch: Epoch,
+    spec: &JobSpec,
+) -> Result<nc_resources::Reservation, String> {
     if !s.executor.available() {
         return Err(format!(
             "sandbox unavailable: {}",
@@ -267,7 +359,7 @@ fn admit(s: &Shared, a: &Assignment) -> Result<nc_resources::Reservation, String
                 .unwrap_or("docker not reachable")
         ));
     }
-    a.spec.validate()?;
+    spec.validate()?;
     let policy = s.policy.read().clone();
     if !policy.enabled {
         return Err("owner has sharing disabled".into());
@@ -278,13 +370,13 @@ fn admit(s: &Shared, a: &Assignment) -> Result<nc_resources::Reservation, String
     {
         return Err("outside the owner's availability window".into());
     }
-    if !policy.workloads.image_allowed(&a.spec.image) {
-        return Err(format!("image {} not allowed by owner", a.spec.image));
+    if !policy.workloads.image_allowed(&spec.image) {
+        return Err(format!("image {} not allowed by owner", spec.image));
     }
-    if a.spec.network && !policy.workloads.allow_network {
+    if spec.network && !policy.workloads.allow_network {
         return Err("owner does not allow network access".into());
     }
-    if a.spec.requires_gpu() && !policy.workloads.allow_gpu {
+    if spec.requires_gpu() && !policy.workloads.allow_gpu {
         return Err("owner does not allow GPU workloads".into());
     }
     let live = s.live.read();
@@ -297,11 +389,11 @@ fn admit(s: &Shared, a: &Assignment) -> Result<nc_resources::Reservation, String
         ));
     }
     if adm.only_checkpointable {
-        let short = match (adm.max_new_job_minutes, a.spec.estimate.reference_runtime_s) {
+        let short = match (adm.max_new_job_minutes, spec.estimate.reference_runtime_s) {
             (Some(max), Some(est)) => est <= u64::from(max) * 60,
             _ => false,
         };
-        if !a.spec.checkpoint.adapter.is_migratable() && !short {
+        if !spec.checkpoint.adapter.is_migratable() && !short {
             return Err("health admits only checkpointable or short jobs right now".into());
         }
     }
@@ -317,42 +409,83 @@ fn admit(s: &Shared, a: &Assignment) -> Result<nc_resources::Reservation, String
                 admission: adm,
                 utilized: &util,
             },
-            a.job_id,
-            a.epoch,
-            a.spec.resources.clone(),
+            job,
+            epoch,
+            spec.resources.clone(),
             Utc::now(),
             None,
         )
         .map_err(|e| e.to_string())
 }
 
-async fn run_assignment(s: Shared, a: Assignment) {
-    let http = control::client(&s);
-    let job = a.job_id;
-    let path = |op: &str| format!("/v1/executions/{}/{}/{op}", a.job_id, a.epoch.0);
+// ---------------------------------------------------------------- execution
 
-    let reservation = match admit(&s, &a) {
+#[derive(Debug, Clone)]
+enum Mode {
+    Granted {
+        restore: Option<RestoreSource>,
+    },
+    Prepared {
+        migration_id: uuid::Uuid,
+        cmd_id: i64,
+        source: RestoreSource,
+    },
+}
+
+async fn run(
+    s: Shared,
+    job: JobId,
+    epoch: Epoch,
+    spec: JobSpec,
+    gpu_index: Option<u32>,
+    mode: Mode,
+) {
+    let http = control::client(&s);
+    let path = |op: &str| format!("/v1/executions/{job}/{}/{op}", epoch.0);
+    let prepared_cmd = match &mode {
+        Mode::Prepared { cmd_id, .. } => Some(*cmd_id),
+        Mode::Granted { .. } => None,
+    };
+
+    let reservation = match admit(&s, job, epoch, &spec) {
         Ok(r) => r,
         Err(why) => {
-            tracing::info!(%job, reason = %why, "rejecting assignment");
+            tracing::info!(%job, reason = %why, "refusing work");
             let _ =
                 s.db.audit(
                     "exec.reject",
-                    serde_json::json!({ "job": job, "epoch": a.epoch, "reason": why }),
+                    serde_json::json!({ "job": job, "epoch": epoch, "reason": why }),
                 )
                 .await;
-            let _: Result<serde_json::Value, _> =
-                post_json(&s, &http, &path("reject"), &RejectRequest { reason: why }).await;
+            match prepared_cmd {
+                Some(cmd) => {
+                    ack(
+                        &s,
+                        &http,
+                        cmd,
+                        false,
+                        Some(format!("destination refused: {why}")),
+                        serde_json::Value::Null,
+                    )
+                    .await
+                }
+                None => {
+                    let _: Result<serde_json::Value, _> =
+                        post_json(&s, &http, &path("reject"), &RejectRequest { reason: why }).await;
+                }
+            }
             return;
         }
     };
+    let ws = s.executor.work_root.join(format!("{job}-e{}", epoch.0));
     let stop = CancellationToken::new();
     s.executor.tasks.lock().insert(
         job,
         Task {
-            epoch: a.epoch,
-            name: a.spec.name.clone(),
-            image: a.spec.image.clone(),
+            epoch,
+            name: spec.name.clone(),
+            image: spec.image.clone(),
+            ws: ws.clone(),
             container_id: None,
             started: Instant::now(),
             started_at: Utc::now(),
@@ -360,29 +493,49 @@ async fn run_assignment(s: Shared, a: Assignment) {
             pending_logs: VecDeque::new(),
             stop: stop.clone(),
             stop_reason: None,
+            held: prepared_cmd.is_some(),
+            release: None,
+            restored: None,
+            ckpt_waiters: HashMap::new(),
+            next_seq: 1,
+            paused_seq: None,
+            checkpointing: false,
+            ckpt_ready: false,
         },
     );
-    let outcome = execute(&s, &http, &a, stop).await;
-    let reason = s
+    let outcome = execute(&s, &http, job, epoch, &spec, gpu_index, &mode, &ws, stop).await;
+    let (reason, was_held) = s
         .executor
         .tasks
         .lock()
         .remove(&job)
-        .and_then(|t| t.stop_reason);
+        .map(|t| (t.stop_reason, t.held))
+        .unwrap_or((None, false));
     s.ledger.lock().release(reservation.id);
-    let ws = s
-        .executor
-        .work_root
-        .join(format!("{}-e{}", a.job_id, a.epoch.0));
     let _ = std::fs::remove_dir_all(&ws);
 
+    if was_held {
+        // Never owned the lease: report only to the migration that asked for it.
+        if let (Some(cmd), Err(e)) = (prepared_cmd, &outcome) {
+            ack(
+                &s,
+                &http,
+                cmd,
+                false,
+                Some(e.clone()),
+                serde_json::Value::Null,
+            )
+            .await;
+        }
+        return;
+    }
     match (reason, outcome) {
         (Some((StopReason::Fenced, msg)), _) => {
             tracing::warn!(%job, "execution fenced ({msg}); no result reported");
             let _ =
                 s.db.audit(
                     "exec.fenced",
-                    serde_json::json!({ "job": job, "epoch": a.epoch, "reason": msg }),
+                    serde_json::json!({ "job": job, "epoch": epoch, "reason": msg }),
                 )
                 .await;
         }
@@ -390,7 +543,7 @@ async fn run_assignment(s: Shared, a: Assignment) {
             let _ =
                 s.db.audit(
                     "exec.stopped_locally",
-                    serde_json::json!({ "job": job, "epoch": a.epoch, "reason": msg }),
+                    serde_json::json!({ "job": job, "epoch": epoch, "reason": msg }),
                 )
                 .await;
             let _: Result<serde_json::Value, _> =
@@ -418,23 +571,49 @@ async fn run_assignment(s: Shared, a: Assignment) {
     }
 }
 
+/// Pull a checkpoint from its holders and materialize it into `ws/ckpt/<seq>`.
+async fn materialize_checkpoint(
+    s: &Shared,
+    src: &RestoreSource,
+    ws: &Path,
+) -> Result<transfer::FetchStats, String> {
+    let fabric = s.fabric.read().clone().ok_or("peer fabric not running")?;
+    let stats = transfer::fetch(&fabric, &s.cas, &src.holders, &src.manifest_hash)
+        .await
+        .map_err(|e| format!("checkpoint transfer: {e}"))?;
+    let cas = s.cas.clone();
+    let hash = src.manifest_hash.clone();
+    let dest = ws.join("ckpt").join(src.seq.to_string());
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let h = nc_core::Hash32::from_hex(&hash).map_err(|e| e.to_string())?;
+        let m = cas.get_manifest(&h).map_err(|e| e.to_string())?;
+        cas.verify(&m)
+            .map_err(|e| format!("verification failed: {e}"))?;
+        cas.materialize(&m, &dest).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(stats)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute(
     s: &Shared,
     http: &reqwest::Client,
-    a: &Assignment,
+    job: JobId,
+    epoch: Epoch,
+    spec: &JobSpec,
+    gpu_index: Option<u32>,
+    mode: &Mode,
+    ws: &Path,
     stop: CancellationToken,
 ) -> Result<CompleteRequest, String> {
-    let job = a.job_id;
-    let path = |op: &str| format!("/v1/executions/{}/{}/{op}", a.job_id, a.epoch.0);
     let sandbox = s.executor.sandbox.clone().ok_or("sandbox unavailable")?;
+    let path = |op: &str| format!("/v1/executions/{job}/{}/{op}", epoch.0);
 
-    // 0. Workspace (inputs + control dir for the in-sandbox lease file).
-    let ws = s
-        .executor
-        .work_root
-        .join(format!("{}-e{}", a.job_id, a.epoch.0));
-    nc_executor::prepare_workspace(&ws).map_err(|e| e.to_string())?;
-    for (rel, content) in &a.spec.inline_files {
+    // 0. Workspace (inputs + control dir).
+    nc_executor::prepare_workspace(ws).map_err(|e| e.to_string())?;
+    for (rel, content) in &spec.inline_files {
         let p = ws.join("in").join(rel);
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -442,112 +621,61 @@ async fn execute(
         std::fs::write(&p, content).map_err(|e| e.to_string())?;
     }
 
-    // 1. Take ownership (CAS). A 409 means someone else owns this epoch now.
-    let lease: RenewResponse =
-        match post_json(s, http, &path("start"), &serde_json::json!({})).await {
-            Ok(r) => r,
-            Err(e) => {
-                s.executor
-                    .stop(job, StopReason::Fenced, &format!("start refused: {e}"));
-                return Err(e.to_string());
-            }
-        };
-    let first_deadline =
-        Instant::now() + Duration::from_millis(lease.lease_ttl_ms).saturating_sub(LEASE_MARGIN);
-    write_lease_file(&ws, first_deadline, a.epoch);
-    let deadline = Arc::new(Mutex::new(first_deadline));
-
-    // 2. Lease renewals + local deadline watchdog.
-    let renew = {
-        let (s, http, a, stop, deadline, ws) = (
-            s.clone(),
-            http.clone(),
-            a.clone(),
-            stop.clone(),
-            deadline.clone(),
-            ws.clone(),
-        );
-        tokio::spawn(async move {
-            let every = Duration::from_millis((lease.lease_ttl_ms / 3).clamp(2000, 10_000));
-            let mut last_attempt = Instant::now();
-            loop {
-                tokio::select! {
-                    _ = stop.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                }
-                if Instant::now() >= *deadline.lock() {
-                    s.notify(
-                        Severity::Warning,
-                        format!(
-                            "job {}: lease could not be renewed; stopping (self-fencing)",
-                            a.job_id
-                        ),
-                    );
-                    s.executor.stop(
-                        a.job_id,
-                        StopReason::Fenced,
-                        "lease deadline passed without renewal",
-                    );
-                    break;
-                }
-                if last_attempt.elapsed() < every {
-                    continue;
-                }
-                last_attempt = Instant::now();
-                let (progress, logs) = {
-                    let mut t = s.executor.tasks.lock();
-                    match t.get_mut(&a.job_id) {
-                        Some(task) => (
-                            task.progress.clone(),
-                            task.pending_logs.drain(..).take(100).collect::<Vec<_>>(),
-                        ),
-                        None => break,
+    // 1. Lease: take ownership now (granted) or hold without it (prepared destination).
+    let deadline = Arc::new(Mutex::new(Instant::now() + HOLD_LIMIT));
+    let mut lease_ttl = Duration::from_secs(30);
+    match mode {
+        Mode::Granted { .. } => {
+            let lease: RenewResponse =
+                match post_json(s, http, &path("start"), &serde_json::json!({})).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        s.executor
+                            .stop(job, StopReason::Fenced, &format!("start refused: {e}"));
+                        return Err(e.to_string());
                     }
                 };
-                let sent = Instant::now();
-                match post_json::<_, RenewResponse>(
-                    &s,
-                    &http,
-                    &format!("/v1/executions/{}/{}/renew", a.job_id, a.epoch.0),
-                    &RenewRequest {
-                        progress,
-                        log_lines: logs,
-                    },
-                )
-                .await
-                {
-                    Ok(r) => {
-                        let d = sent
-                            + Duration::from_millis(r.lease_ttl_ms).saturating_sub(LEASE_MARGIN);
-                        *deadline.lock() = d;
-                        write_lease_file(&ws, d, a.epoch);
-                    }
-                    Err(ControlError::Api { status: 409, .. }) => {
-                        s.executor.stop(
-                            a.job_id,
-                            StopReason::Fenced,
-                            "lease renewal refused (stale epoch)",
-                        );
-                        break;
-                    }
-                    Err(e) => {
-                        tracing::debug!(job = %a.job_id, error = %e, "lease renewal failed; retrying")
-                    }
-                }
-            }
-        })
-    };
+            lease_ttl = Duration::from_millis(lease.lease_ttl_ms);
+            *deadline.lock() = Instant::now() + lease_ttl.saturating_sub(LEASE_MARGIN);
+        }
+        Mode::Prepared { .. } => {}
+    }
+    write_lease_file(ws, *deadline.lock(), epoch);
 
-    // 3. Image + launch.
-    if !sandbox.has_image(&a.spec.image).await {
-        tracing::info!(image = %a.spec.image, "pulling allow-listed image");
-        tokio::select! {
-            _ = stop.cancelled() => { renew.abort(); return Err("stopped while pulling image".into()); }
-            r = sandbox.pull(&a.spec.image) => r.map_err(|e| e.to_string())?,
+    // 2. Restore source (re-grant after failure, or migration destination).
+    let restore = match mode {
+        Mode::Granted { restore } => restore.clone(),
+        Mode::Prepared { source, .. } => Some(source.clone()),
+    };
+    let mut transfer_stats = None;
+    let mut env = spec.env.clone();
+    if let Some(src) = &restore {
+        let t = Instant::now();
+        let st = tokio::select! {
+            _ = stop.cancelled() => return Err("stopped during checkpoint transfer".into()),
+            r = materialize_checkpoint(s, src, ws) => r?,
+        };
+        tracing::info!(%job, seq = src.seq, fetched = st.chunks_fetched, present = st.chunks_already_present, bytes = st.bytes_on_wire, ms = t.elapsed().as_millis() as u64, "checkpoint restored into workspace");
+        transfer_stats = Some(st);
+        env.insert("NC_RESTORE_SEQ".into(), src.seq.to_string());
+        if let Some(t) = s.executor.tasks.lock().get_mut(&job) {
+            t.next_seq = src.seq + 1;
         }
     }
-    s.executor.known_images.lock().insert(a.spec.image.clone());
-    let gpu_uuid = a.gpu_index.and_then(|i| {
+    if matches!(mode, Mode::Prepared { .. }) {
+        env.insert("NC_HOLD".into(), "1".into());
+    }
+
+    // 3. Image + launch.
+    if !sandbox.has_image(&spec.image).await {
+        tracing::info!(image = %spec.image, "pulling allow-listed image");
+        tokio::select! {
+            _ = stop.cancelled() => return Err("stopped while pulling image".into()),
+            r = sandbox.pull(&spec.image) => r.map_err(|e| e.to_string())?,
+        }
+    }
+    s.executor.known_images.lock().insert(spec.image.clone());
+    let gpu_uuid = gpu_index.and_then(|i| {
         s.inventory
             .read()
             .gpus
@@ -555,77 +683,160 @@ async fn execute(
             .find(|g| g.index == i)
             .map(|g| g.uuid.clone())
     });
-    let mut args = a.spec.command.clone();
+    let mut args = spec.command.clone();
     if args.is_empty() {
         args.push("/nc/in/main.py".into());
     }
-    let spec = SandboxSpec {
-        name: format!("nc-{}-e{}", a.job_id, a.epoch.0),
-        image: a.spec.image.clone(),
-        args,
-        env: a.spec.env.clone(),
-        job_id: a.job_id.to_string(),
-        epoch: a.epoch.0,
-        cpu_millicores: a.spec.resources.cpu_millicores,
-        memory_bytes: a.spec.resources.memory_bytes,
-        pids_limit: 256,
-        gpu_uuid,
-        network: a.spec.network,
-        workspace: ws.clone(),
-        owner: s.executor.owner.clone(),
-    };
-    let t0 = Instant::now();
-    let mut task = match sandbox.launch(&spec).await {
-        Ok(t) => t,
-        Err(e) => {
-            renew.abort();
-            return Err(e.to_string());
-        }
-    };
+    let (restored_tx, restored_rx) = oneshot::channel();
+    if let Some(t) = s.executor.tasks.lock().get_mut(&job) {
+        t.restored = Some(restored_tx);
+    }
+    let t_launch = Instant::now();
+    let mut task = sandbox
+        .launch(&SandboxSpec {
+            name: format!("nc-{job}-e{}", epoch.0),
+            image: spec.image.clone(),
+            args,
+            env,
+            job_id: job.to_string(),
+            epoch: epoch.0,
+            cpu_millicores: spec.resources.cpu_millicores,
+            memory_bytes: spec.resources.memory_bytes,
+            pids_limit: 256,
+            gpu_uuid,
+            network: spec.network,
+            workspace: ws.to_path_buf(),
+            owner: s.executor.owner.clone(),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
     let cid = task.container_id.clone();
-    if let Some(t) = s.executor.tasks.lock().get_mut(&a.job_id) {
+    if let Some(t) = s.executor.tasks.lock().get_mut(&job) {
         t.container_id = Some(cid.clone());
     }
-    let _ = s.db.audit("exec.start", serde_json::json!({ "job": a.job_id, "epoch": a.epoch, "container": cid, "image": a.spec.image })).await;
+    let _ = s.db.audit("exec.start", serde_json::json!({ "job": job, "epoch": epoch, "container": cid, "image": spec.image, "restore_seq": restore.as_ref().map(|r| r.seq) })).await;
 
-    // 4. Events until exit, or stop on fencing/local stop.
-    let mut logs_tail: VecDeque<String> = VecDeque::new();
-    let exit = loop {
-        tokio::select! {
-            ev = task.events.recv() => match ev {
-                Some(ev) => record(s, a.job_id, ev, &mut logs_tail),
-                None => break sandbox.wait(&cid).await.map_err(|e| e.to_string())?,
-            },
-            _ = stop.cancelled() => {
-                let _ = sandbox.stop(&cid, 5).await;
-                break sandbox.wait(&cid).await.map_err(|e| e.to_string())?;
+    // Pump events in the background so the restore/hold handshakes can await them.
+    let (exit_tx, exit_rx) = oneshot::channel::<()>();
+    {
+        let s = s.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = task.events.recv().await {
+                record(&s, job, epoch, ev);
             }
+            let _ = exit_tx.send(());
+        });
+    }
+
+    // 4. Restore handshake: the workload verifies its state and reports the digest.
+    let mut restore_ms = 0;
+    if let Some(src) = &restore {
+        let got = tokio::select! {
+            _ = stop.cancelled() => None,
+            r = tokio::time::timeout(CHECKPOINT_TIMEOUT, restored_rx) => r.ok().and_then(|x| x.ok()),
+        };
+        let Some((seq, digest)) = got else {
+            let _ = sandbox.remove(&cid).await;
+            return Err("workload did not report a restored state".into());
+        };
+        if seq != src.seq || (src.state_digest.is_some() && digest != src.state_digest) {
+            let _ = sandbox.remove(&cid).await;
+            return Err(format!(
+                "restored state mismatch: seq {seq}, digest {digest:?} ≠ {:?}",
+                src.state_digest
+            ));
         }
-    };
+        restore_ms = t_launch.elapsed().as_millis() as u64;
+    }
+
+    // 5. Prepared destination: report ready, then wait for ownership (Resume).
+    if let Mode::Prepared {
+        cmd_id,
+        migration_id,
+        source,
+    } = mode
+    {
+        let (rel_tx, rel_rx) = oneshot::channel();
+        if let Some(t) = s.executor.tasks.lock().get_mut(&job) {
+            t.release = Some(rel_tx);
+        }
+        ack(s, http, *cmd_id, true, None, serde_json::json!({
+            "transfer": transfer_stats, "restore_ms": restore_ms, "state_digest": source.state_digest, "migration_id": migration_id,
+        }))
+        .await;
+        let released = tokio::select! {
+            _ = stop.cancelled() => false,
+            r = tokio::time::timeout(HOLD_LIMIT, rel_rx) => matches!(r, Ok(Ok(()))),
+        };
+        if !released {
+            let _ = sandbox.remove(&cid).await;
+            return Err("migration aborted or timed out before ownership transfer".into());
+        }
+        // We own the lease now (the control plane set it at ownership transfer). The first
+        // renewal (immediate) replaces this conservative deadline with the real one.
+        lease_ttl = Duration::from_secs(6);
+        *deadline.lock() = Instant::now() + Duration::from_secs(8);
+        write_lease_file(ws, *deadline.lock(), epoch);
+        write_json_atomic(
+            &ws.join("control"),
+            "resume.json",
+            &serde_json::json!({ "release": true }),
+        );
+    }
+
+    // 6. Lease renewals + local-deadline watchdog.
+    let renew = spawn_renewals(
+        s,
+        http,
+        job,
+        epoch,
+        ws,
+        stop.clone(),
+        deadline.clone(),
+        lease_ttl,
+    );
+    // 7. Periodic checkpoints.
+    let periodic = spec.checkpoint.interval_seconds.filter(|_| spec.checkpoint.adapter.is_migratable()).map(|secs| {
+        let (s, stop) = (s.clone(), stop.clone());
+        tokio::spawn(async move {
+            let every = Duration::from_secs(u64::from(secs.max(5)));
+            loop {
+                tokio::select! { _ = stop.cancelled() => break, _ = tokio::time::sleep(every) => {} }
+                if let Err(e) = checkpoint_now(&s, job, false).await {
+                    tracing::debug!(%job, error = %e, "periodic checkpoint skipped");
+                }
+            }
+        })
+    });
+
+    // 8. Run until exit or stop.
+    tokio::select! {
+        _ = exit_rx => {}
+        _ = stop.cancelled() => { let _ = sandbox.stop(&cid, 5).await; }
+    }
+    let exit = sandbox.wait(&cid).await.map_err(|e| e.to_string())?;
     renew.abort();
-    // The in-sandbox supervisor may have stopped the workload at the lease deadline just
-    // before our own watchdog fired: that exit is a fence, not a workload failure.
+    if let Some(p) = periodic {
+        p.abort();
+    }
     if Instant::now() >= *deadline.lock() {
         s.notify(
             Severity::Warning,
-            format!(
-                "job {}: lease could not be renewed; workload stopped (self-fencing)",
-                a.job_id
-            ),
+            format!("job {job}: lease could not be renewed; workload stopped (self-fencing)"),
         );
         s.executor.stop(
-            a.job_id,
+            job,
             StopReason::Fenced,
             "lease deadline passed without renewal",
         );
     }
-    let result = read_result(&ws);
+    let result = read_result(ws);
     let _ = sandbox.remove(&cid).await;
     let pending: Vec<String> = s
         .executor
         .tasks
         .lock()
-        .get_mut(&a.job_id)
+        .get_mut(&job)
         .map(|t| t.pending_logs.drain(..).collect())
         .unwrap_or_default();
     Ok(CompleteRequest {
@@ -634,54 +845,443 @@ async fn execute(
         error: exit.error,
         result,
         log_lines: pending.into_iter().rev().take(100).rev().collect(),
-        duration_ms: t0.elapsed().as_millis() as u64,
+        duration_ms: t_launch.elapsed().as_millis() as u64,
     })
 }
 
-fn record(s: &Shared, job: JobId, ev: TaskEvent, tail: &mut VecDeque<String>) {
-    let mut tasks = s.executor.tasks.lock();
-    let Some(t) = tasks.get_mut(&job) else { return };
-    let line = match ev {
-        TaskEvent::Workload(WorkloadEvent::Progress {
-            fraction,
-            step,
-            message,
-        }) => {
-            t.progress = Some(JobProgress {
+#[allow(clippy::too_many_arguments)]
+fn spawn_renewals(
+    s: &Shared,
+    http: &reqwest::Client,
+    job: JobId,
+    epoch: Epoch,
+    ws: &Path,
+    stop: CancellationToken,
+    deadline: Arc<Mutex<Instant>>,
+    lease_ttl: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let (s, http, ws) = (s.clone(), http.clone(), ws.to_path_buf());
+    tokio::spawn(async move {
+        // Renew at a third of the server-reported TTL (updated on every response); the first
+        // attempt happens immediately so a destination learns the real TTL right away.
+        let mut every =
+            Duration::from_millis((lease_ttl.as_millis() as u64 / 3).clamp(1000, 10_000));
+        let mut last_attempt = Instant::now()
+            .checked_sub(every)
+            .unwrap_or_else(Instant::now);
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            if Instant::now() >= *deadline.lock() {
+                s.notify(
+                    Severity::Warning,
+                    format!("job {job}: lease could not be renewed; stopping (self-fencing)"),
+                );
+                s.executor.stop(
+                    job,
+                    StopReason::Fenced,
+                    "lease deadline passed without renewal",
+                );
+                break;
+            }
+            if last_attempt.elapsed() < every {
+                continue;
+            }
+            last_attempt = Instant::now();
+            let (progress, logs) = {
+                let mut t = s.executor.tasks.lock();
+                match t.get_mut(&job) {
+                    Some(task) => (
+                        task.progress.clone(),
+                        task.pending_logs.drain(..).take(100).collect::<Vec<_>>(),
+                    ),
+                    None => break,
+                }
+            };
+            let sent = Instant::now();
+            match post_json::<_, RenewResponse>(
+                &s,
+                &http,
+                &format!("/v1/executions/{job}/{}/renew", epoch.0),
+                &RenewRequest {
+                    progress,
+                    log_lines: logs,
+                },
+            )
+            .await
+            {
+                Ok(r) => {
+                    let d =
+                        sent + Duration::from_millis(r.lease_ttl_ms).saturating_sub(LEASE_MARGIN);
+                    *deadline.lock() = d;
+                    write_lease_file(&ws, d, epoch);
+                    every = Duration::from_millis((r.lease_ttl_ms / 3).clamp(1000, 10_000));
+                }
+                Err(ControlError::Api { status: 409, .. }) => {
+                    s.executor.stop(
+                        job,
+                        StopReason::Fenced,
+                        "lease renewal refused (stale epoch)",
+                    );
+                    break;
+                }
+                Err(e) => tracing::debug!(%job, error = %e, "lease renewal failed; retrying"),
+            }
+        }
+    })
+}
+
+fn record(s: &Shared, job: JobId, epoch: Epoch, ev: TaskEvent) {
+    let mut auto_register: Option<(PathBuf, Saved)> = None;
+    {
+        let mut tasks = s.executor.tasks.lock();
+        let Some(t) = tasks.get_mut(&job) else { return };
+        let line = match ev {
+            TaskEvent::Workload(WorkloadEvent::Progress {
                 fraction,
                 step,
                 message,
-                at: Utc::now(),
-            });
-            None
+            }) => {
+                t.progress = Some(JobProgress {
+                    fraction,
+                    step,
+                    message,
+                    at: Utc::now(),
+                });
+                None
+            }
+            TaskEvent::Workload(WorkloadEvent::Log { message }) => Some(message),
+            TaskEvent::Workload(WorkloadEvent::Checkpoint {
+                seq,
+                step,
+                state_digest,
+            }) => {
+                let saved = Saved {
+                    seq,
+                    step,
+                    state_digest,
+                    create_ms: 0,
+                };
+                t.next_seq = t.next_seq.max(seq + 1);
+                match t.ckpt_waiters.remove(&seq) {
+                    Some(w) => {
+                        let _ = w.send(saved);
+                    }
+                    None if !t.checkpointing => auto_register = Some((t.ws.clone(), saved)),
+                    None => {}
+                }
+                Some(format!("[checkpoint] seq {seq} saved"))
+            }
+            TaskEvent::Workload(WorkloadEvent::CheckpointReady {}) => {
+                t.ckpt_ready = true;
+                None
+            }
+            TaskEvent::Workload(WorkloadEvent::Restored { seq, state_digest }) => {
+                if let Some(tx) = t.restored.take() {
+                    let _ = tx.send((seq, state_digest));
+                }
+                Some(format!("[restore] resumed from checkpoint seq {seq}"))
+            }
+            TaskEvent::Workload(other) => Some(format!(
+                "[event] {}",
+                serde_json::to_string(&other).unwrap_or_default()
+            )),
+            TaskEvent::Output { stderr, line } => Some(if stderr {
+                format!("[stderr] {line}")
+            } else {
+                line
+            }),
+            TaskEvent::Malformed { line } => Some(format!("[malformed protocol line] {line}")),
+        };
+        if let Some(l) = line {
+            t.pending_logs.push_back(l);
+            while t.pending_logs.len() > 500 {
+                t.pending_logs.pop_front();
+            }
         }
-        TaskEvent::Workload(WorkloadEvent::Log { message }) => Some(message),
-        TaskEvent::Workload(other) => Some(format!(
-            "[event] {}",
-            serde_json::to_string(&other).unwrap_or_default()
-        )),
-        TaskEvent::Output { stderr, line } => Some(if stderr {
-            format!("[stderr] {line}")
-        } else {
-            line
-        }),
-        TaskEvent::Malformed { line } => Some(format!("[malformed protocol line] {line}")),
+    }
+    // Workload-initiated checkpoint (its own cadence): ingest + register it too.
+    if let Some((ws, saved)) = auto_register {
+        let s = s.clone();
+        tokio::spawn(async move {
+            if let Err(e) = ingest_and_register(&s, job, epoch, &ws, &saved).await {
+                tracing::warn!(%job, error = %e, "could not register workload checkpoint");
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------- checkpoints
+
+/// Ingest `ws/ckpt/<seq>` into the CAS and register it (conditional on our epoch).
+async fn ingest_and_register(
+    s: &Shared,
+    job: JobId,
+    epoch: Epoch,
+    ws: &Path,
+    saved: &Saved,
+) -> Result<CheckpointView, String> {
+    let dir = ws.join("ckpt").join(saved.seq.to_string());
+    let cas = s.cas.clone();
+    let meta = serde_json::json!({ "job": job, "epoch": epoch.0, "seq": saved.seq, "step": saved.step, "state_digest": saved.state_digest, "created_at": Utc::now() });
+    let t = Instant::now();
+    let (hash, stats) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (m, stats) = cas.ingest_dir(&dir, meta).map_err(|e| e.to_string())?;
+        let h = cas.put_manifest(&m).map_err(|e| e.to_string())?;
+        Ok((h, stats))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let ingest_ms = t.elapsed().as_millis() as u64;
+    let http = control::client(s);
+    let view: CheckpointView = post_json(
+        s,
+        &http,
+        &format!("/v1/executions/{job}/{}/checkpoints", epoch.0),
+        &CheckpointRegistration {
+            seq: saved.seq,
+            manifest_hash: hash.to_hex(),
+            size_bytes: stats.logical_bytes,
+            new_bytes: stats.new_stored_bytes,
+            step: saved.step,
+            state_digest: saved.state_digest.clone(),
+            create_ms: saved.create_ms,
+            ingest_ms,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    tracing::info!(%job, seq = saved.seq, bytes = stats.logical_bytes, new = stats.new_stored_bytes, ingest_ms, "checkpoint registered");
+    Ok(view)
+}
+
+/// Ask the workload to checkpoint now (optionally pausing afterwards), then register it.
+async fn checkpoint_now(s: &Shared, job: JobId, pause: bool) -> Result<serde_json::Value, String> {
+    // Never signal before the workload installed its handler (SIGUSR1's default action
+    // terminates the process). Wait briefly for readiness, e.g. while it imports PyTorch.
+    let ready_by = Instant::now() + Duration::from_secs(30);
+    loop {
+        match s.executor.tasks.lock().get(&job).map(|t| t.ckpt_ready) {
+            None => return Err("job not running here".into()),
+            Some(true) => break,
+            Some(false) if Instant::now() >= ready_by => {
+                return Err("workload has not enabled checkpointing (no Checkpointer)".into());
+            }
+            Some(false) => {}
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (epoch, ws, _container, seq, rx) = {
+        let mut tasks = s.executor.tasks.lock();
+        let t = tasks.get_mut(&job).ok_or("job not running here")?;
+        if t.held {
+            return Err("execution is a held migration destination".into());
+        }
+        if t.checkpointing {
+            return Err("a checkpoint is already in progress".into());
+        }
+        let cid = t.container_id.clone().ok_or("sandbox not started yet")?;
+        let seq = t.next_seq;
+        t.next_seq += 1;
+        t.checkpointing = true;
+        let (tx, rx) = oneshot::channel();
+        t.ckpt_waiters.insert(seq, tx);
+        (t.epoch, t.ws.clone(), cid, seq, rx)
     };
-    if let Some(l) = line {
-        t.pending_logs.push_back(l.clone());
-        while t.pending_logs.len() > 500 {
-            t.pending_logs.pop_front();
+    let result = async {
+        let t0 = Instant::now();
+        // The request is a control file the workload polls at safe points. No signal is
+        // sent: SIGUSR1's default action terminates a process that has not (yet, or any
+        // longer — e.g. during interpreter shutdown) installed a handler (measured: exit 138).
+        write_json_atomic(&ws.join("control"), "checkpoint.json", &serde_json::json!({ "seq": seq, "pause": pause }));
+        let mut saved = tokio::time::timeout(CHECKPOINT_TIMEOUT, rx)
+            .await
+            .map_err(|_| "workload did not checkpoint in time (does it call Checkpointer.should_checkpoint()?)".to_string())?
+            .map_err(|_| "execution ended before checkpointing".to_string())?;
+        saved.create_ms = t0.elapsed().as_millis() as u64;
+        if pause {
+            if let Some(t) = s.executor.tasks.lock().get_mut(&job) {
+                t.paused_seq = Some(seq);
+            }
         }
-        tail.push_back(l);
-        while tail.len() > 200 {
-            tail.pop_front();
+        let view = ingest_and_register(s, job, epoch, &ws, &saved).await?;
+        Ok::<_, String>(serde_json::json!({
+            "checkpoint_id": view.id, "seq": seq, "manifest_hash": view.manifest_hash, "size_bytes": view.size_bytes,
+            "new_bytes": view.new_bytes, "create_ms": saved.create_ms, "paused": pause, "step": saved.step,
+        }))
+    }
+    .await;
+    if let Some(t) = s.executor.tasks.lock().get_mut(&job) {
+        t.checkpointing = false;
+        t.ckpt_waiters.remove(&seq);
+    }
+    result
+}
+
+// ---------------------------------------------------------------- commands
+
+async fn handle_command(s: Shared, c: CommandEnvelope) {
+    let http = control::client(&s);
+    match c.command {
+        DeviceCommand::Checkpoint {
+            job_id,
+            epoch,
+            pause,
+            migration_id,
+        } => {
+            let current = s.executor.tasks.lock().get(&job_id).map(|t| t.epoch);
+            if current != Some(epoch) {
+                return ack(
+                    &s,
+                    &http,
+                    c.id,
+                    false,
+                    Some("execution not running here".into()),
+                    serde_json::Value::Null,
+                )
+                .await;
+            }
+            tracing::info!(%job_id, pause, ?migration_id, "checkpoint requested");
+            match checkpoint_now(&s, job_id, pause).await {
+                Ok(data) => ack(&s, &http, c.id, true, None, data).await,
+                Err(e) => ack(&s, &http, c.id, false, Some(e), serde_json::Value::Null).await,
+            }
+        }
+        DeviceCommand::PrepareRestore {
+            migration_id,
+            job_id,
+            target_epoch,
+            spec,
+            source,
+        } => {
+            if s.executor.tasks.lock().contains_key(&job_id) {
+                return ack(
+                    &s,
+                    &http,
+                    c.id,
+                    false,
+                    Some("job already running on this device".into()),
+                    serde_json::Value::Null,
+                )
+                .await;
+            }
+            tracing::info!(%job_id, %target_epoch, seq = source.seq, "preparing migration destination");
+            run(
+                s,
+                job_id,
+                target_epoch,
+                *spec,
+                None,
+                Mode::Prepared {
+                    migration_id,
+                    cmd_id: c.id,
+                    source,
+                },
+            )
+            .await;
+        }
+        DeviceCommand::Resume { job_id, epoch, .. } => {
+            let (released, paused_ws) = {
+                let mut tasks = s.executor.tasks.lock();
+                match tasks.get_mut(&job_id) {
+                    Some(t) if t.epoch == epoch && t.held => {
+                        t.held = false;
+                        t.epoch = epoch;
+                        (
+                            t.release
+                                .take()
+                                .map(|r| r.send(()).is_ok())
+                                .unwrap_or(false),
+                            None,
+                        )
+                    }
+                    Some(t) if t.epoch == epoch && t.paused_seq.is_some() => {
+                        let seq = t.paused_seq.take();
+                        (true, Some((t.ws.clone(), seq)))
+                    }
+                    _ => (false, None),
+                }
+            };
+            if let Some((ws, seq)) = paused_ws {
+                write_json_atomic(
+                    &ws.join("control"),
+                    "resume.json",
+                    &serde_json::json!({ "seq": seq }),
+                );
+            }
+            if released {
+                ack(
+                    &s,
+                    &http,
+                    c.id,
+                    true,
+                    None,
+                    serde_json::json!({ "resumed_at": Utc::now() }),
+                )
+                .await;
+            } else {
+                ack(
+                    &s,
+                    &http,
+                    c.id,
+                    false,
+                    Some("nothing to resume".into()),
+                    serde_json::Value::Null,
+                )
+                .await;
+            }
+        }
+        DeviceCommand::AbortPrepare { job_id, .. } => {
+            let held = s.executor.tasks.lock().get(&job_id).is_some_and(|t| t.held);
+            if held {
+                s.executor
+                    .stop(job_id, StopReason::Fenced, "migration aborted");
+            }
+            ack(&s, &http, c.id, true, None, serde_json::Value::Null).await;
+        }
+        DeviceCommand::Replicate {
+            manifest_hash,
+            from,
+            ..
+        } => {
+            let fabric = s.fabric.read().clone();
+            let r = match fabric {
+                Some(f) => transfer::fetch(&f, &s.cas, &[from], &manifest_hash)
+                    .await
+                    .map_err(|e| e.to_string()),
+                None => Err("peer fabric not running".into()),
+            };
+            match r {
+                Ok(st) => {
+                    ack(
+                        &s,
+                        &http,
+                        c.id,
+                        true,
+                        None,
+                        serde_json::to_value(st).unwrap_or_default(),
+                    )
+                    .await
+                }
+                Err(e) => ack(&s, &http, c.id, false, Some(e), serde_json::Value::Null).await,
+            }
         }
     }
 }
 
-/// Publish the lease deadline to the in-sandbox supervisor (`/nc/control/lease.json`),
-/// atomically (write temp + rename) so the supervisor never reads a partial file.
-fn write_lease_file(ws: &std::path::Path, deadline: Instant, epoch: Epoch) {
+// ---------------------------------------------------------------- files
+
+fn write_json_atomic(dir: &Path, name: &str, v: &serde_json::Value) {
+    let tmp = dir.join(format!("{name}.tmp"));
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(name));
+    }
+}
+
+/// Publish the lease deadline to the in-sandbox supervisor (`/nc/control/lease.json`).
+fn write_lease_file(ws: &Path, deadline: Instant, epoch: Epoch) {
     let remaining = deadline
         .saturating_duration_since(Instant::now())
         .as_secs_f64();
@@ -689,16 +1289,15 @@ fn write_lease_file(ws: &std::path::Path, deadline: Instant, epoch: Epoch) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
-    let body = serde_json::json!({ "deadline_unix": unix_now + remaining, "epoch": epoch.0 });
-    let dir = ws.join("control");
-    let tmp = dir.join("lease.json.tmp");
-    if std::fs::write(&tmp, body.to_string()).is_ok() {
-        let _ = std::fs::rename(&tmp, dir.join("lease.json"));
-    }
+    write_json_atomic(
+        &ws.join("control"),
+        "lease.json",
+        &serde_json::json!({ "deadline_unix": unix_now + remaining, "epoch": epoch.0 }),
+    );
 }
 
 /// Read `/nc/out/result.json` (bounded size, must be valid JSON).
-fn read_result(ws: &std::path::Path) -> Option<serde_json::Value> {
+fn read_result(ws: &Path) -> Option<serde_json::Value> {
     let p = ws.join("out").join("result.json");
     let meta = std::fs::metadata(&p).ok()?;
     if !meta.is_file() || meta.len() > MAX_RESULT_BYTES {

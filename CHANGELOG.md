@@ -5,6 +5,24 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ## [Unreleased]
 
+### Added — Phases 7–8 (checkpoints, live migration)
+- `nc-cas`: content-addressed store (FastCDC, BLAKE3, zstd, atomic writes, verified reads, path-safe restore).
+- `nc-migration`: 13-state migration state machine, rollback rules, migration cost model.
+- Control plane: checkpoint registration fenced by epoch, replication to other room devices, device command
+  channel (checkpoint / prepare-restore / resume / abort / replicate), migration coordinator with epoch-CAS
+  ownership transfer and automatic rollback, restore sources for re-granted jobs, migration timeout sweeper.
+- Agent: control-file checkpoint requests with `checkpoint_ready` handshake, CAS ingest, peer-to-peer checkpoint
+  transfer over QUIC (dedup + resume), held migration destinations, periodic checkpoints.
+- Python SDK: `ncompute.checkpoint.Checkpointer` and `ncompute.torch` (full training-state save/restore);
+  `ncompute/worker-pytorch:2.5-cpu` image.
+- Desktop: Migration page (migrate running jobs; 13-step timeline; checkpoint/transfer/restore/interruption metrics).
+- Verified: migrated and failed-over PyTorch runs finish **bitwise identical** to an uninterrupted run.
+
+### Fixed
+- Checkpoint requests no longer use SIGUSR1 (killed workloads before/after handler installation: exit 138).
+- Devices that just lost a lease are not re-granted work until they heartbeat again.
+- Restore prefers the newest checkpoint with a reachable holder.
+
 ### Added — Phases 3–4 (sandboxed remote execution, leases, scheduling)
 - `nc-executor`: hardened Docker sandbox (non-root, read-only root, cap-drop ALL, no-new-privileges,
   NanoCpus/memory-without-swap/PID limits, tini init, no network by default, workspace-only mounts),

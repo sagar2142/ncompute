@@ -5,6 +5,7 @@ import type {
   JobSpec,
   JobView,
   LocalTask,
+  MigrationView,
   Notification,
   PeersResponse,
   RoomView,
@@ -79,6 +80,8 @@ export const api = {
   submitJob: (roomId: string, spec: JobSpec) => call<JobView>("POST", `/v1/rooms/${roomId}/jobs`, spec),
   cancelJob: (id: string) => call<JobView>("POST", `/v1/jobs/${id}/cancel`),
   localTasks: () => call<LocalTask[]>("GET", "/v1/workloads/local"),
+  migrate: (jobId: string, dest: string | null) => call<MigrationView>("POST", `/v1/jobs/${jobId}/migrate`, { dest_device: dest, reason: "manual (desktop)" }),
+  migrations: (roomId: string) => call<MigrationView[]>("GET", `/v1/rooms/${roomId}/migrations`),
   pingPeer: (deviceId: string) => call<{ rtt_ms: number }>("POST", `/v1/peers/${deviceId}/ping`),
 };
 

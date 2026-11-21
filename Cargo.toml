@@ -21,6 +21,8 @@ nc-proto = { path = "crates/nc-proto" }
 nc-transport = { path = "crates/nc-transport" }
 nc-executor = { path = "crates/nc-executor" }
 nc-scheduler = { path = "crates/nc-scheduler" }
+nc-cas = { path = "crates/nc-cas" }
+nc-migration = { path = "crates/nc-migration" }
 
 # async / runtime
 tokio = { version = "1.41", features = ["full"] }
@@ -67,6 +69,8 @@ base64 = "0.22"
 
 # storage / encoding
 blake3 = "1"
+zstd = "0.13"
+fastcdc = "3"
 prost = "0.13"
 prost-build = "0.13"
 
@@ -79,13 +83,8 @@ directories = "5"
 
 # Planned for upcoming phases (uncomment as each crate starts using them,
 # so the workspace builds without unused-dependency warnings):
-# nc-cas = { path = "crates/nc-cas" }
-# nc-checkpoint = { path = "crates/nc-checkpoint" }
-# nc-migration = { path = "crates/nc-migration" }
 # nc-native = { path = "crates/nc-native" }
 # tower = { version = "0.5", features = ["util"] }
-# zstd = "0.13"
-# fastcdc = "3"
 # criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 
 # testing / benches

@@ -438,3 +438,55 @@ async fn grant_renew_complete_and_fencing() {
     assert_eq!(v["intact"], json!(true));
     db.drop().await;
 }
+
+#[tokio::test]
+async fn checkpoints_are_fenced_and_used_for_restore() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let mut body = job_spec("ckpt");
+    body["spec"]["checkpoint"]["adapter"] = json!("pytorch");
+    let j: JobView = c
+        .http
+        .post(format!("{}/v1/rooms/{}/jobs", c.base, c.room))
+        .bearer_auth(&c.user)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(exec(&c, j.id, 1, "start", json!({})).await, 200);
+    let reg = |seq: u64| {
+        json!({ "seq": seq, "manifest_hash": "ab".repeat(32), "size_bytes": 10, "new_bytes": 10,
+                                 "step": seq * 10, "state_digest": "d", "create_ms": 1, "ingest_ms": 1 })
+    };
+    assert_eq!(exec(&c, j.id, 1, "checkpoints", reg(1)).await, 200);
+    // Let the lease lapse → re-granted under epoch 2 with a restore source.
+    let mut v = job(&c, j.id).await;
+    for _ in 0..100 {
+        if v.epoch.0 == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        heartbeat(&c).await;
+        v = job(&c, j.id).await;
+    }
+    assert_eq!(v.epoch.0, 2);
+    // The fenced epoch cannot register checkpoints any more.
+    assert_eq!(exec(&c, j.id, 1, "checkpoints", reg(2)).await, 409);
+    // The new grant carries the latest checkpoint as its restore source.
+    let a = poll(&c).await;
+    let grant = a
+        .assignments
+        .iter()
+        .find(|x| x.job_id == j.id)
+        .expect("re-grant delivered");
+    let src = grant.restore.as_ref().expect("restore source attached");
+    assert_eq!(src.seq, 1);
+    assert_eq!(src.holders, vec![c.device]);
+    assert_eq!(v.checkpoints.len(), 1);
+    db.drop().await;
+}

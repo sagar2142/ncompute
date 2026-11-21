@@ -8,6 +8,7 @@ mod executor;
 mod peers;
 mod state;
 mod telemetry_loop;
+mod transfer;
 
 use anyhow::Context;
 use clap::Parser;
@@ -114,6 +115,7 @@ async fn main() -> anyhow::Result<()> {
         telemetry_override: parking_lot::Mutex::new(None),
         shutdown: AtomicBool::new(false),
         executor,
+        cas: Arc::new(nc_cas::Cas::open(data_dir.join("cas")).context("opening CAS")?),
     });
     if cli.enable_fault_injection {
         tracing::warn!("fault injection ENABLED — for controlled tests only");

@@ -40,6 +40,8 @@ pub struct Candidate {
     pub relative_speed: Option<f64>,
     /// Fraction of recent executions that ended without infrastructure failure (0..=1).
     pub reliability: f32,
+    /// Set when the device recently lost a lease and has not been heard from since.
+    pub suspect: Option<String>,
     /// Executions currently granted to this device.
     pub active_jobs: u32,
     /// Device-local wall clock, for availability windows.
@@ -109,6 +111,9 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
     let spec = req.spec;
     let p = &c.policy;
     let mut why = Vec::new();
+    if let Some(why_suspect) = &c.suspect {
+        why.push(why_suspect.clone());
+    }
     if !c.online {
         why.push("offline".into());
     }

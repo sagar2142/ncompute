@@ -5,7 +5,7 @@
 use crate::state::Shared;
 use nc_api::control::PeerView;
 use nc_identity::Fingerprint;
-use nc_transport::{Fabric, PeerInfo, RefuseHandler};
+use nc_transport::{Fabric, PeerInfo};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +21,9 @@ fn ensure_fabric(s: &Shared) -> anyhow::Result<Option<Arc<Fabric>>> {
     };
     let bind: SocketAddr = s.config.quic_bind.parse()?;
     let fabric = Fabric::bind(s.identity.clone(), device_id, bind)?;
-    fabric.spawn_accept(Arc::new(RefuseHandler));
+    fabric.spawn_accept(Arc::new(crate::transfer::TransferServer {
+        cas: s.cas.clone(),
+    }));
     tracing::info!(addr = %fabric.local_addr()?, "peer fabric listening (QUIC)");
     *s.fabric.write() = Some(fabric.clone());
     Ok(Some(fabric))

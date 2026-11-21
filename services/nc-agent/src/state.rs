@@ -67,6 +67,8 @@ pub struct AppState {
     pub shutdown: AtomicBool,
     /// Sandboxed execution of granted work (Phase 3).
     pub executor: crate::executor::Executor,
+    /// Content-addressed store for checkpoints and artifacts.
+    pub cas: Arc<nc_cas::Cas>,
 }
 
 pub type Shared = Arc<AppState>;

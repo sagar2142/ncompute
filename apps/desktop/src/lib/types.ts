@@ -351,7 +351,45 @@ export interface ExecutionView {
   reason: string | null;
 }
 
+export interface CheckpointView {
+  id: string;
+  epoch: number;
+  seq: number;
+  manifest_hash: string;
+  size_bytes: number;
+  new_bytes: number;
+  step: number | null;
+  state_digest: string | null;
+  created_at: string;
+  holders: string[];
+}
+
+export interface MigrationView {
+  id: string;
+  job_id: string;
+  job_name: string;
+  source_device: string;
+  source_name: string;
+  dest_device: string;
+  dest_name: string;
+  from_epoch: number;
+  to_epoch: number | null;
+  state: string;
+  reason: string | null;
+  error: string | null;
+  metrics: {
+    checkpoint?: { seq: number; size_bytes: number; new_bytes: number; create_ms: number };
+    restore?: { restore_ms: number; transfer?: { bytes_on_wire: number; chunks_fetched: number; chunks_already_present: number; ms: number; logical_bytes: number } };
+    interruption_upper_bound_ms?: number;
+  };
+  created_at: string;
+  finished_at: string | null;
+  events: { at: string; from_state: string | null; to_state: string; detail: unknown }[];
+}
+
 export interface JobView {
+  checkpoints?: CheckpointView[];
+  migrations?: MigrationView[];
   id: string;
   room_id: string;
   submitter_email: string;

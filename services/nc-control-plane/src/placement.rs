@@ -27,6 +27,9 @@ pub async fn background(s: Arc<AppState>) {
         if let Err(e) = reap(&s).await {
             tracing::error!(error = %e, "lease reaper failed");
         }
+        if let Err(e) = crate::routes::migration::sweep(&s).await {
+            tracing::error!(error = ?e.body, "migration sweep failed");
+        }
         let pending: Vec<uuid::Uuid> = match sqlx::query(
             "SELECT id FROM jobs WHERE state IN ('PENDING','LOST') ORDER BY created_at LIMIT 32",
         )
@@ -53,8 +56,8 @@ pub async fn reap(s: &AppState) -> sqlx::Result<()> {
     let mut tx = s.pool.begin().await?;
     let rows = sqlx::query(
         "UPDATE jobs SET state = 'LOST', lease_holder = NULL, lease_expires_at = NULL, updated_at = now(),
-                waiting_reason = 'lease expired: worker unreachable; rescheduling from scratch'
-         WHERE state IN ('SCHEDULED','RUNNING','CHECKPOINTING') AND lease_expires_at < $1
+                waiting_reason = 'lease expired: worker unreachable; re-placing (resumes from the latest checkpoint if any)'
+         WHERE state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING') AND lease_expires_at < $1
          RETURNING id, current_epoch, attempts, max_retries",
     )
     .bind(Utc::now() - grace)
@@ -72,6 +75,14 @@ pub async fn reap(s: &AppState) -> sqlx::Result<()> {
         .fetch_optional(&mut *tx)
         .await?
         .map(|r| r.get::<uuid::Uuid, _>(0));
+        // A migration in flight cannot complete without its source lease.
+        sqlx::query(
+            "UPDATE migrations SET state = 'FAILED', error = 'source lease expired', updated_at = now(), finished_at = now()
+             WHERE job_id = $1 AND state NOT IN ('COMPLETED','FAILED','ROLLED_BACK')",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
         // Bound infinite rescheduling of jobs that keep losing their workers.
         if attempts > max_retries + 3 {
             sqlx::query("UPDATE jobs SET state = 'FAILED', finished_at = now(), error = 'too many lost executions' WHERE id = $1")
@@ -209,7 +220,7 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
     Ok(Some(chosen))
 }
 
-async fn load_candidates(
+pub(crate) async fn load_candidates(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     s: &AppState,
     room: uuid::Uuid,
@@ -234,7 +245,11 @@ async fn load_candidates(
     for g in sqlx::query(
         "SELECT j.lease_holder, j.spec, e.gpu_index FROM jobs j
          JOIN job_executions e ON e.job_id = j.id AND e.epoch = j.current_epoch
-         WHERE j.lease_holder = ANY($1) AND j.state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING')",
+         WHERE j.lease_holder = ANY($1) AND j.state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING')
+         UNION ALL
+         SELECT m.dest_device, j.spec, NULL::int FROM migrations m JOIN jobs j ON j.id = m.job_id
+         WHERE m.dest_device = ANY($1)
+           AND m.state IN ('DEST_RESERVED','CHECKPOINTING','TRANSFERRING','VERIFYING','RESTORING','DEST_READY')",
     )
     .bind(&ids)
     .fetch_all(&mut **tx)
@@ -269,6 +284,23 @@ async fn load_candidates(
         let (lost, total): (i64, i64) = (r.get(1), r.get(2));
         if total >= 4 {
             reliability.insert(r.get(0), 1.0 - lost as f32 / total as f32);
+        }
+    }
+
+    // Devices that recently lost a lease and have not heartbeated since are suspected
+    // failed: do not hand them work again until they prove they are back.
+    let mut lost_at: HashMap<uuid::Uuid, chrono::DateTime<Utc>> = HashMap::new();
+    for r in sqlx::query(
+        "SELECT device_id, max(ended_at) FROM job_executions
+         WHERE device_id = ANY($1) AND state = 'LOST' AND ended_at > now() - interval '10 minutes'
+         GROUP BY device_id",
+    )
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await?
+    {
+        if let Some(at) = r.get::<Option<chrono::DateTime<Utc>>, _>(1) {
+            lost_at.insert(r.get(0), at);
         }
     }
 
@@ -323,6 +355,10 @@ async fn load_candidates(
             link: None,
             relative_speed: None,
             reliability: reliability.get(&id).copied().unwrap_or(1.0),
+            suspect: lost_at
+                .get(&id)
+                .filter(|at| last_seen.is_none_or(|seen| seen <= **at))
+                .map(|_| "suspected failed: lost a lease and not heard from since".to_string()),
             active_jobs: g.jobs,
             local_time: (now + Duration::minutes(i64::from(summary.utc_offset_minutes)))
                 .naive_utc(),

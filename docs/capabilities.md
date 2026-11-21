@@ -83,8 +83,17 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Network-aware placement (measured link throughput/RTT in ECT) | ⏳ Phase 9 (model implemented and tested; control plane does not yet feed links) |
 | Distributed CPU jobs, result aggregation | ⏳ Phase 5 |
 | CUDA/PyTorch GPU workers, native kernels | ⏳ Phase 6 |
-| Content-addressed store, checkpoints, PyTorch adapter | ⏳ Phase 7 |
-| Manual and automatic migration | ⏳ Phases 8, 11 |
+| Content-addressed store (FastCDC + BLAKE3 + zstd, atomic, verified, path-safe) | ✅ |
+| Cooperative checkpoints (control-file protocol, atomic `<seq>.tmp` → `<seq>`, state digest), periodic + on demand | ✅ |
+| PyTorch adapter (model, optimizer, scheduler, GradScaler, Python/NumPy/Torch/CUDA RNG, sampler position, steps; `weights_only` load) | ✅ verified bitwise-identical continuation |
+| Checkpoint replication to other room devices; restore from replica when the creator is gone | ✅ |
+| Checkpoint transfer peer-to-peer over QUIC with dedup + resume (have/want) | ✅ (sequential chunks; adaptive concurrency not yet) |
+| CAS quotas / LRU eviction | ⏳ (stores grow until cleaned) |
+| Incremental checkpoints | ✅ via CDC dedup (complete logical trees, no patch chains) |
+| Manual migration: 13-state durable state machine, epoch-CAS ownership transfer, held destination, rollback that resumes the paused source | ✅ (interruption 5.8–6.5 s measured, dominated by destination cold start) |
+| Destination pre-warming (start sandbox before checkpoint) | ⏳ |
+| Automatic (thermal/pressure-triggered) migration | ⏳ Phase 11 (cost model implemented in `nc-migration::evaluate`) |
+| CRIU / cuda-checkpoint adapters | ⏳ experimental, Linux only (Device B) |
 | Distributed object memory | ⏳ Phase 12 (interface designed) |
 | Transparent remote RAM / VRAM pooling | ❌ by design: remote memory is a slower tier, not local RAM |
 | Arbitrary process migration | ❌ by design: cooperative checkpoints only; CRIU stays experimental on Linux |

@@ -86,7 +86,7 @@ pub fn spawn_background(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
-    use routes::{accounts, devices, jobs, rooms};
+    use routes::{accounts, devices, jobs, migration, rooms};
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/v1/accounts", post(accounts::register))
@@ -98,6 +98,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/devices/{id}/heartbeat", post(devices::heartbeat))
         .route("/v1/devices/{id}/revoke", post(devices::revoke))
         .route("/v1/devices/{id}/assignments", get(jobs::assignments))
+        .route(
+            "/v1/devices/{id}/commands/{cmd}/ack",
+            post(migration::ack_command),
+        )
         .route("/v1/rooms", get(rooms::list).post(rooms::create))
         .route("/v1/rooms/join", post(rooms::join))
         .route("/v1/rooms/{id}", get(rooms::get))
@@ -110,6 +114,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/rooms/{id}/jobs", get(jobs::list).post(jobs::submit))
         .route("/v1/jobs/{id}", get(jobs::get))
         .route("/v1/jobs/{id}/cancel", post(jobs::cancel))
+        .route("/v1/jobs/{id}/migrate", post(migration::migrate))
+        .route("/v1/rooms/{id}/migrations", get(migration::room_migrations))
+        .route(
+            "/v1/executions/{job}/{epoch}/checkpoints",
+            post(migration::register_checkpoint),
+        )
         .route("/v1/executions/{job}/{epoch}/start", post(jobs::start))
         .route("/v1/executions/{job}/{epoch}/renew", post(jobs::renew))
         .route(

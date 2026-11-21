@@ -74,7 +74,7 @@ trait CheckpointAdapter {
 
 | Adapter | Status | Mechanism |
 |---|---|---|
-| `app-protocol` | **primary** | the workload cooperates. The agent signals the container (`SIGUSR1`) **and** writes `/nc/control/checkpoint-request`; the workload writes its state to `/nc/ckpt/<seq>.tmp/`, renames it to `<seq>/`, and prints `##NC {"event":"checkpoint","seq":…}` |
+| `app-protocol` | **primary** | the workload cooperates. It announces `checkpoint_ready`; the agent writes `/nc/control/checkpoint.json` (`{seq, pause}`), which the workload polls at safe points; the workload writes `/nc/ckpt/<seq>.tmp/`, renames it to `<seq>/`, and prints `##NC {"event":"checkpoint","seq":…,"state_digest":…}`. **No signals:** SIGUSR1 killed workloads that had not yet installed, or had already dropped, their handler (exit 138, measured) |
 | `pytorch` | primary (Python SDK) | built on app-protocol. Saves model, optimizer, LR scheduler, GradScaler (AMP), Python/NumPy/Torch CPU and CUDA RNG states, sampler epoch and position, and step counters. Writes the `state_digest` used to verify a restore |
 | `criu` | experimental, Linux only | `criu dump` of the container's process tree (via Docker checkpoint) |
 | `cuda-checkpoint` | experimental, Linux only | NVIDIA `cuda-checkpoint --toggle` before CRIU, for single-process CUDA apps on supported drivers |

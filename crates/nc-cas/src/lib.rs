@@ -1,0 +1,402 @@
+//! Content-addressed store (`docs/architecture/07-storage-and-checkpoints.md` §1).
+//!
+//! - **Chunking**: FastCDC (min 256 KiB / avg 1 MiB / max 4 MiB), streamed, so files of
+//!   any size are ingested with bounded memory, and unchanged regions of consecutive
+//!   checkpoints deduplicate even when offsets shift.
+//! - **Address**: BLAKE3 of the raw chunk bytes.
+//! - **Storage**: `objects/ab/cd/<hex>`, a 16-byte header (magic, compression, raw length)
+//!   followed by the payload (zstd level 3 when it saves ≥ 5%, raw otherwise).
+//! - **Atomicity**: write to `tmp/`, fsync, rename. A crash never leaves a partial object
+//!   under a valid name.
+//! - **Verification**: every read that crosses a trust boundary re-hashes.
+
+use nc_core::Hash32;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const MIN_CHUNK: u32 = 256 * 1024;
+pub const AVG_CHUNK: u32 = 1024 * 1024;
+pub const MAX_CHUNK: u32 = 4 * 1024 * 1024;
+const MAGIC: &[u8; 4] = b"NCO1";
+const HEADER: usize = 16;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CasError {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("object {0} not found")]
+    Missing(Hash32),
+    #[error("object {0} is corrupt: {1}")]
+    Corrupt(Hash32, String),
+    #[error("invalid manifest: {0}")]
+    InvalidManifest(String),
+    #[error("chunking: {0}")]
+    Chunking(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Compression {
+    None,
+    Zstd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    /// Relative, `/`-separated path. Validated on materialize (no `..`, not absolute).
+    pub path: String,
+    pub size: u64,
+    pub chunks: Vec<Hash32>,
+}
+
+/// A tree of files as chunk lists. Canonical JSON (sorted files, BTreeMap meta) → stable hash.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub format: String,
+    pub files: Vec<FileEntry>,
+    #[serde(default)]
+    pub meta: serde_json::Value,
+}
+
+impl Manifest {
+    pub fn total_size(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+    pub fn chunk_set(&self) -> BTreeSet<Hash32> {
+        self.files
+            .iter()
+            .flat_map(|f| f.chunks.iter().copied())
+            .collect()
+    }
+    /// Canonical bytes (what the manifest hash covers).
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        // serde_json maps are BTreeMaps (sorted); files are sorted at creation.
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+    pub fn hash(&self) -> Hash32 {
+        Hash32(*blake3::hash(&self.canonical_bytes()).as_bytes())
+    }
+    pub fn from_bytes(b: &[u8]) -> Result<Self, CasError> {
+        let m: Manifest =
+            serde_json::from_slice(b).map_err(|e| CasError::InvalidManifest(e.to_string()))?;
+        if m.format != "nc-manifest/1" {
+            return Err(CasError::InvalidManifest(format!(
+                "unknown format {}",
+                m.format
+            )));
+        }
+        for f in &m.files {
+            safe_rel_path(&f.path)
+                .ok_or_else(|| CasError::InvalidManifest(format!("unsafe path {:?}", f.path)))?;
+        }
+        Ok(m)
+    }
+}
+
+/// Statistics of one ingest (for checkpoint metrics: size and dedup).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct IngestStats {
+    pub files: u64,
+    pub logical_bytes: u64,
+    pub chunks: u64,
+    /// Chunks that were not already present (actually written).
+    pub new_chunks: u64,
+    pub new_stored_bytes: u64,
+}
+
+fn safe_rel_path(p: &str) -> Option<PathBuf> {
+    if p.is_empty() || p.contains('\\') {
+        return None;
+    }
+    let pb = PathBuf::from(p);
+    pb.components()
+        .all(|c| matches!(c, Component::Normal(_)))
+        .then_some(pb)
+}
+
+#[derive(Debug)]
+pub struct Cas {
+    root: PathBuf,
+    tmp_seq: AtomicU64,
+}
+
+impl Cas {
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self, CasError> {
+        let root = root.into();
+        fs::create_dir_all(root.join("objects"))?;
+        fs::create_dir_all(root.join("tmp"))?;
+        Ok(Self {
+            root,
+            tmp_seq: AtomicU64::new(0),
+        })
+    }
+
+    fn path(&self, h: &Hash32) -> PathBuf {
+        let hex = h.to_hex();
+        self.root
+            .join("objects")
+            .join(&hex[0..2])
+            .join(&hex[2..4])
+            .join(hex)
+    }
+
+    pub fn has(&self, h: &Hash32) -> bool {
+        self.path(h).is_file()
+    }
+
+    fn write_object(
+        &self,
+        h: &Hash32,
+        compression: Compression,
+        raw_len: u64,
+        payload: &[u8],
+    ) -> Result<u64, CasError> {
+        let dest = self.path(h);
+        if dest.is_file() {
+            return Ok(0);
+        }
+        let n = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .root
+            .join("tmp")
+            .join(format!("{}-{}-{n}", h.to_hex(), std::process::id()));
+        {
+            let mut f = fs::File::create(&tmp)?;
+            let mut header = [0u8; HEADER];
+            header[0..4].copy_from_slice(MAGIC);
+            header[4] = match compression {
+                Compression::None => 0,
+                Compression::Zstd => 1,
+            };
+            header[8..16].copy_from_slice(&raw_len.to_le_bytes());
+            f.write_all(&header)?;
+            f.write_all(payload)?;
+            f.sync_all()?;
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::rename(&tmp, &dest) {
+            Ok(()) => Ok((HEADER + payload.len()) as u64),
+            Err(_) if dest.is_file() => {
+                let _ = fs::remove_file(&tmp); // a concurrent writer won the race
+                Ok(0)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Store raw bytes; returns (hash, bytes newly written; 0 if already present).
+    pub fn put_chunk(&self, data: &[u8]) -> Result<(Hash32, u64), CasError> {
+        let h = Hash32(*blake3::hash(data).as_bytes());
+        if self.has(&h) {
+            return Ok((h, 0));
+        }
+        let z = zstd::bulk::compress(data, 3)?;
+        let written = if z.len() * 100 < data.len() * 95 {
+            self.write_object(&h, Compression::Zstd, data.len() as u64, &z)?
+        } else {
+            self.write_object(&h, Compression::None, data.len() as u64, data)?
+        };
+        Ok((h, written))
+    }
+
+    /// Stored form (for network transfer without re-compressing): (compression, raw_len, payload).
+    pub fn read_stored(&self, h: &Hash32) -> Result<(Compression, u64, Vec<u8>), CasError> {
+        let mut f = fs::File::open(self.path(h)).map_err(|_| CasError::Missing(*h))?;
+        let mut header = [0u8; HEADER];
+        f.read_exact(&mut header)?;
+        if &header[0..4] != MAGIC {
+            return Err(CasError::Corrupt(*h, "bad magic".into()));
+        }
+        let compression = match header[4] {
+            0 => Compression::None,
+            1 => Compression::Zstd,
+            x => return Err(CasError::Corrupt(*h, format!("unknown compression {x}"))),
+        };
+        let raw_len = u64::from_le_bytes(header[8..16].try_into().unwrap_or_default());
+        let mut payload = Vec::new();
+        f.read_to_end(&mut payload)?;
+        Ok((compression, raw_len, payload))
+    }
+
+    fn decode(
+        h: &Hash32,
+        compression: Compression,
+        raw_len: u64,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, CasError> {
+        if raw_len > u64::from(MAX_CHUNK) * 4 {
+            return Err(CasError::Corrupt(*h, "declared size too large".into()));
+        }
+        let raw = match compression {
+            Compression::None => payload.to_vec(),
+            Compression::Zstd => zstd::bulk::decompress(payload, raw_len as usize)
+                .map_err(|e| CasError::Corrupt(*h, e.to_string()))?,
+        };
+        if raw.len() as u64 != raw_len || blake3::hash(&raw).as_bytes() != &h.0 {
+            return Err(CasError::Corrupt(*h, "hash mismatch".into()));
+        }
+        Ok(raw)
+    }
+
+    /// Read + verify a chunk.
+    pub fn get_chunk(&self, h: &Hash32) -> Result<Vec<u8>, CasError> {
+        let (c, len, payload) = self.read_stored(h)?;
+        Self::decode(h, c, len, &payload)
+    }
+
+    /// Accept a chunk received from a peer in stored form. Verified before it is kept.
+    pub fn put_stored(
+        &self,
+        h: &Hash32,
+        compression: Compression,
+        raw_len: u64,
+        payload: &[u8],
+    ) -> Result<u64, CasError> {
+        if self.has(h) {
+            return Ok(0);
+        }
+        Self::decode(h, compression, raw_len, payload)?;
+        self.write_object(h, compression, raw_len, payload)
+    }
+
+    /// Chunk every regular file under `dir` into the store and return the manifest.
+    pub fn ingest_dir(
+        &self,
+        dir: &Path,
+        meta: serde_json::Value,
+    ) -> Result<(Manifest, IngestStats), CasError> {
+        let mut files = Vec::new();
+        collect_files(dir, dir, &mut files)?;
+        files.sort();
+        let mut stats = IngestStats::default();
+        let mut entries = Vec::with_capacity(files.len());
+        for rel in files {
+            let f = fs::File::open(dir.join(&rel))?;
+            let mut chunks = Vec::new();
+            let mut size = 0u64;
+            for c in fastcdc::v2020::StreamCDC::new(f, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
+                let c = c.map_err(|e| CasError::Chunking(e.to_string()))?;
+                let (h, written) = self.put_chunk(&c.data)?;
+                size += c.length as u64;
+                stats.chunks += 1;
+                if written > 0 {
+                    stats.new_chunks += 1;
+                    stats.new_stored_bytes += written;
+                }
+                chunks.push(h);
+            }
+            stats.files += 1;
+            stats.logical_bytes += size;
+            entries.push(FileEntry {
+                path: rel,
+                size,
+                chunks,
+            });
+        }
+        Ok((
+            Manifest {
+                format: "nc-manifest/1".into(),
+                files: entries,
+                meta,
+            },
+            stats,
+        ))
+    }
+
+    /// Store the manifest itself as an object; returns its hash (identity of the tree).
+    pub fn put_manifest(&self, m: &Manifest) -> Result<Hash32, CasError> {
+        let bytes = m.canonical_bytes();
+        let h = Hash32(*blake3::hash(&bytes).as_bytes());
+        self.write_object(&h, Compression::None, bytes.len() as u64, &bytes)?;
+        Ok(h)
+    }
+
+    pub fn get_manifest(&self, h: &Hash32) -> Result<Manifest, CasError> {
+        Manifest::from_bytes(&self.get_chunk(h)?)
+    }
+
+    /// Chunks of `m` this store lacks (drives dedup and resumable transfer).
+    pub fn missing(&self, m: &Manifest) -> Vec<Hash32> {
+        m.chunk_set().into_iter().filter(|h| !self.has(h)).collect()
+    }
+
+    /// Re-hash every chunk of the manifest.
+    pub fn verify(&self, m: &Manifest) -> Result<u64, CasError> {
+        let mut seen = HashSet::new();
+        let mut bytes = 0u64;
+        for f in &m.files {
+            let mut size = 0u64;
+            for h in &f.chunks {
+                let len = if seen.insert(*h) {
+                    self.get_chunk(h)?.len() as u64
+                } else {
+                    self.read_stored(h)?.1
+                };
+                size += len;
+            }
+            if size != f.size {
+                return Err(CasError::InvalidManifest(format!(
+                    "{}: size {} ≠ chunks {}",
+                    f.path, f.size, size
+                )));
+            }
+            bytes += size;
+        }
+        Ok(bytes)
+    }
+
+    /// Write the tree into `dest` (which must not escape; paths validated). Verifies chunks.
+    pub fn materialize(&self, m: &Manifest, dest: &Path) -> Result<(), CasError> {
+        fs::create_dir_all(dest)?;
+        for f in &m.files {
+            let rel = safe_rel_path(&f.path)
+                .ok_or_else(|| CasError::InvalidManifest(format!("unsafe path {:?}", f.path)))?;
+            let target = dest.join(rel);
+            if let Some(p) = target.parent() {
+                fs::create_dir_all(p)?;
+            }
+            let mut out = fs::File::create(&target)?;
+            for h in &f.chunks {
+                out.write_all(&self.get_chunk(h)?)?;
+            }
+            out.sync_all()?;
+        }
+        Ok(())
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), CasError> {
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let ft = e.file_type()?;
+        let p = e.path();
+        if ft.is_dir() {
+            collect_files(base, &p, out)?;
+        } else if ft.is_file() {
+            let rel = p
+                .strip_prefix(base)
+                .map_err(|e| CasError::Chunking(e.to_string()))?;
+            let s = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push(s);
+        }
+        // Symlinks and special files are ignored: never follow links out of the tree.
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
