@@ -48,8 +48,12 @@ pub struct AppState {
     pub config: AgentConfig,
     pub started_at: DateTime<Utc>,
     pub api_token: String,
-    pub identity: DeviceIdentity,
+    pub identity: Arc<DeviceIdentity>,
     pub db: Db,
+    /// QUIC peer fabric; started once the device is registered (needs its DeviceId).
+    pub fabric: RwLock<Option<Arc<nc_transport::Fabric>>>,
+    /// Display names of current peers (from the control plane).
+    pub peer_names: RwLock<std::collections::HashMap<nc_core::DeviceId, String>>,
     pub inventory: RwLock<HardwareInventory>,
     pub live: RwLock<Option<Live>>,
     pub history: RwLock<VecDeque<TelemetrySample>>,

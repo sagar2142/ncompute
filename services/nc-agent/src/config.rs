@@ -10,6 +10,8 @@ pub struct AgentConfig {
     pub device_name: String,
     /// Local API port on 127.0.0.1. 0 = ephemeral.
     pub api_port: u16,
+    /// QUIC peer fabric UDP bind address. The installer opens this port in the OS firewall.
+    pub quic_bind: String,
     pub telemetry: TelemetryConfig,
     pub control: ControlConfig,
 }
@@ -38,6 +40,7 @@ impl Default for AgentConfig {
         Self {
             device_name: default_device_name(),
             api_port: 47610,
+            quic_bind: "0.0.0.0:47620".into(),
             telemetry: TelemetryConfig::default(),
             control: ControlConfig::default(),
         }

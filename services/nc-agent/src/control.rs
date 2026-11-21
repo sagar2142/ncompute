@@ -205,6 +205,16 @@ pub async fn user_post<B: Serialize>(
     decode(r).await
 }
 
+pub async fn user_delete(s: &Shared, path: &str) -> Result<serde_json::Value, ControlError> {
+    let (base, token) = user_ctx(s)?;
+    let r = client(s)
+        .delete(format!("{base}{path}"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    decode(r).await
+}
+
 /// Challenge–response to obtain a short-lived device token.
 async fn device_token(s: &Shared, http: &reqwest::Client) -> Result<String, ControlError> {
     {
@@ -288,7 +298,7 @@ fn summarize(s: &Shared) -> Option<DeviceHeartbeat> {
             battery_pct: sm.power.battery_pct,
             simulated: !sm.simulated_fields.is_empty(),
         },
-        candidates: Vec::new(),
+        candidates: crate::peers::candidates(s),
     })
 }
 
@@ -322,14 +332,18 @@ pub async fn heartbeat_loop(s: Shared, cancel: tokio_util::sync::CancellationTok
             decode::<HeartbeatResponse>(r).await
         }
         .await;
-        let mut c = s.control.write();
         match result {
-            Ok(_) => {
-                c.connected = true;
-                c.last_heartbeat_at = Some(Utc::now());
-                c.last_error = None;
+            Ok(resp) => {
+                {
+                    let mut c = s.control.write();
+                    c.connected = true;
+                    c.last_heartbeat_at = Some(Utc::now());
+                    c.last_error = None;
+                }
+                crate::peers::apply(&s, &resp.peers);
             }
             Err(e) => {
+                let mut c = s.control.write();
                 if let ControlError::Api { status: 401, .. } = &e {
                     c.device_token = None; // force re-auth next tick
                 }

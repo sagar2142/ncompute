@@ -7,7 +7,7 @@ Each phase ships only when it compiles, its automated tests pass, its limitation
 |---|---|---|
 | 0 | Monorepo, architecture docs, ADRs, threat model, test strategy, CI | ✅ done |
 | 1 | Desktop app, Rust control plane, node agent, hardware discovery, real telemetry, health engine, resource ledger, sharing policy | ✅ done (see benchmarks/phase-1.md) |
-| 2 | Device identity ✅, authentication ✅, compute rooms ✅, secure direct networking (QUIC fabric, pinned mTLS, NAT traversal) ⏳ | in progress |
+| 2 | Device identity, authentication, compute rooms, secure direct networking (QUIC fabric, pinned mTLS, peer authorization + revocation, network monitor) | ✅ done (see benchmarks/phase-2.md). NAT traversal + relay moved to Phase 9 |
 | 3 | Remote CPU workloads in isolated workers (nc-executor, leases + fencing) | planned |
 | 4 | Resource-aware multi-device scheduling | planned |
 | 5 | Distributed CPU computing and result aggregation | planned |

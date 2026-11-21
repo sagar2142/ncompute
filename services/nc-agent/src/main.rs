@@ -4,6 +4,7 @@ mod api;
 mod config;
 mod control;
 mod db;
+mod peers;
 mod state;
 mod telemetry_loop;
 
@@ -27,6 +28,10 @@ struct Cli {
     api_port: Option<u16>,
     #[arg(long, env = "NC_AGENT_DEVICE_NAME")]
     device_name: Option<String>,
+    /// QUIC peer fabric bind address (UDP). Default `0.0.0.0:47620`. Use a loopback
+    /// address for single-machine tests.
+    #[arg(long, env = "NC_AGENT_QUIC_BIND")]
+    quic_bind: Option<String>,
     /// Enables the test-only telemetry override endpoint. Overridden samples are labelled
     /// SIMULATED everywhere they appear.
     #[arg(long)]
@@ -51,11 +56,15 @@ async fn main() -> anyhow::Result<()> {
     if let Some(n) = cli.device_name {
         cfg.device_name = n;
     }
+    if let Some(b) = cli.quic_bind {
+        cfg.quic_bind = b;
+    }
     tracing::info!(data_dir = %data_dir.display(), version = env!("CARGO_PKG_VERSION"), "starting nc-agent");
 
-    let identity =
+    let identity = Arc::new(
         nc_identity::DeviceIdentity::load_or_create(&data_dir.join("identity"), &cfg.device_name)
-            .context("device identity")?;
+            .context("device identity")?,
+    );
     tracing::info!(fingerprint = %identity.fingerprint(), "device identity loaded");
 
     let db = db::Db::open(&data_dir).await?;
@@ -86,6 +95,8 @@ async fn main() -> anyhow::Result<()> {
         api_token: api_token.clone(),
         identity,
         db,
+        fabric: parking_lot::RwLock::new(None),
+        peer_names: parking_lot::RwLock::new(Default::default()),
         inventory: parking_lot::RwLock::new(inventory),
         live: parking_lot::RwLock::new(None),
         history: parking_lot::RwLock::new(Default::default()),
@@ -108,6 +119,7 @@ async fn main() -> anyhow::Result<()> {
 
     let cancel = tokio_util::sync::CancellationToken::new();
     let hb = tokio::spawn(control::heartbeat_loop(state.clone(), cancel.clone()));
+    let peer_task = tokio::spawn(peers::maintain(state.clone(), cancel.clone()));
 
     tracing::info!(port, "local API listening on 127.0.0.1");
     let app = api::router(state.clone(), port);
@@ -120,6 +132,11 @@ async fn main() -> anyhow::Result<()> {
     cancel.cancel();
     state.shutdown.store(true, Ordering::Relaxed);
     let _ = hb.await;
+    let _ = peer_task.await;
+    let fabric = state.fabric.read().clone();
+    if let Some(f) = fabric {
+        f.shutdown().await;
+    }
     let _ = tokio::task::spawn_blocking(move || telemetry.join()).await;
     let _ = std::fs::remove_file(data_dir.join("agent.json"));
     Ok(())

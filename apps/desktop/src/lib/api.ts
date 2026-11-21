@@ -3,6 +3,7 @@ import type {
   DeviceView,
   HardwareInventory,
   Notification,
+  PeersResponse,
   RoomView,
   SharingPolicy,
   StatusResponse,
@@ -68,6 +69,9 @@ export const api = {
   joinRoom: (invite_code: string) => call<RoomView>("POST", "/v1/rooms/join", { invite_code }),
   invite: (roomId: string) => call<{ code: string; expires_at: string }>("POST", `/v1/rooms/${roomId}/invites`),
   shareThisDevice: (roomId: string) => call<RoomView>("POST", `/v1/rooms/${roomId}/share-this-device`),
+  removeFromRoom: (roomId: string, deviceId: string) => call<RoomView>("DELETE", `/v1/rooms/${roomId}/devices/${deviceId}`),
+  peers: () => call<PeersResponse>("GET", "/v1/peers"),
+  pingPeer: (deviceId: string) => call<{ rtt_ms: number }>("POST", `/v1/peers/${deviceId}/ping`),
 };
 
 /** Measures real round-trip latency of the local API from the UI (Performance page). */

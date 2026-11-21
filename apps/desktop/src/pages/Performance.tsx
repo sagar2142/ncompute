@@ -1,13 +1,51 @@
 import { useEffect, useRef, useState } from "react";
 import { Button, Card, Empty, Grid, KV, Page, Stat } from "../components/ui";
-import { timedStatus } from "../lib/api";
+import { PeerTable } from "../components/PeerTable";
+import { AgentError, api, timedStatus } from "../lib/api";
 import { bytes } from "../lib/format";
-import { useAgent } from "../lib/store";
+import { useAgent, usePoll } from "../lib/store";
 
 function quantile(xs: number[], q: number): number {
   if (!xs.length) return NaN;
   const s = [...xs].sort((a, b) => a - b);
   return s[Math.min(s.length - 1, Math.floor(q * s.length))]!;
+}
+
+function PeerLinks() {
+  const peers = usePoll(() => api.peers(), 3000);
+  const [probe, setProbe] = useState<Record<string, string>>({});
+  const run = async (id: string) => {
+    const xs: number[] = [];
+    for (let i = 0; i < 20; i++) {
+      try {
+        xs.push((await api.pingPeer(id)).rtt_ms);
+      } catch (e) {
+        setProbe((p) => ({ ...p, [id]: e instanceof AgentError ? e.message : String(e) }));
+        return;
+      }
+    }
+    setProbe((p) => ({ ...p, [id]: `20 control-channel pings: p50 ${quantile(xs, 0.5).toFixed(2)} ms · p95 ${quantile(xs, 0.95).toFixed(2)} ms` }));
+  };
+  const list = peers.data?.peers ?? [];
+  return (
+    <Card title="Peer links (QUIC)" aside={peers.data?.running ? <span className="num">{peers.data.listen}</span> : <span>fabric not running</span>}>
+      {list.length === 0 ? (
+        <Empty title="No peers">Share this computer into a compute room with another computer to measure a link.</Empty>
+      ) : (
+        <div className="flex flex-col gap-3">
+          <PeerTable peers={list} />
+          <div className="flex flex-wrap gap-3">
+            {list.filter((p) => p.connected).map((p) => (
+              <div key={p.device_id} className="flex items-center gap-2 text-xs text-ink-2">
+                <Button onClick={() => run(p.device_id)}>Probe {p.name ?? "peer"}</Button>
+                {probe[p.device_id] && <span className="num text-ink">{probe[p.device_id]}</span>}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </Card>
+  );
 }
 
 /** Real measurements only. Every figure here is observed on this machine, now. */
@@ -60,6 +98,7 @@ export function Performance() {
           <p className="text-xs text-ink-2">Measures the full round trip from this window to the local agent and back. The target is under 1 ms of agent-side overhead.</p>
         )}
       </Card>
+      <PeerLinks />
       <Grid cols={2}>
         <Card title="Scheduler decisions">
           <Empty title="No placement decisions yet">Placement decisions with per-candidate scores and filter reasons appear here once workloads are submitted.</Empty>

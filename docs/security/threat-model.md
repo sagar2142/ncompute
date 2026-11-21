@@ -40,7 +40,7 @@ Method: STRIDE per trust boundary. Review whenever a boundary changes.
 | T2 | Host file exposure | B3 | workspace is a fresh per-job directory under the agent data dir. Inputs are materialized from CAS, never bind-mounted from user paths | implemented with executor |
 | T3 | Network abuse from workload | B3 | `--network none` by default. Enabling network needs policy `allow_network` and gets an egress-only bridge network | implemented with executor |
 | T4 | Resource exhaustion / overheating | B3 | cgroup limits; health engine admission control; emergency stop | implemented |
-| T5 | Device impersonation | B4 | mutual TLS 1.3. Peer SPKI fingerprint pinned to the value from the control plane for that DeviceId | implemented with transport |
+| T5 | Device impersonation | B4 | mutual TLS 1.3. Peer SPKI fingerprint pinned to the value from the control plane for that DeviceId; only devices sharing a room are pinned; un-pinning closes live connections | implemented (Phase 2), tested: wrong fingerprint, unpinned client, revocation |
 | T6 | Tampered chunks or checkpoints | B4 | BLAKE3 verification on receipt and before restore; manifest hash registered with the control plane under epoch | implemented with CAS |
 | T7 | Replay or stale commits | B1/B4 | execution epochs (fencing); nonces in device auth challenge | implemented with leases |
 | T8 | Local API hijack | B5 | loopback only, random 256-bit token in a user-only file, `Host` header check (prevents DNS rebinding from browsers), no CORS except the Tauri origin | implemented |

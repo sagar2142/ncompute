@@ -255,6 +255,41 @@ export interface RoomView {
   devices: DeviceView[];
 }
 
+export interface LinkStats {
+  samples: number;
+  rtt_ms: number | null;
+  rtt_p50_ms: number | null;
+  rtt_p95_ms: number | null;
+  rtt_p99_ms: number | null;
+  jitter_ms: number | null;
+  quic_rtt_ms: number | null;
+  loss: number | null;
+  heartbeat_loss: number | null;
+  throughput_mbps: number | null;
+  transfers: number;
+  bytes_transferred: number;
+  congestion_window: number | null;
+  reconnects: number;
+  connected_for_s: number | null;
+  last_sample_age_s: number | null;
+}
+
+export interface PeerLink {
+  device_id: string;
+  name: string | null;
+  fingerprint: string;
+  connected: boolean;
+  remote_addr: string | null;
+  stats: LinkStats;
+}
+
+export interface PeersResponse {
+  running: boolean;
+  listen?: string | null;
+  candidates?: string[];
+  peers: PeerLink[];
+}
+
 export interface ApiErrorBody {
   code: string;
   message: string;

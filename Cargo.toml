@@ -17,11 +17,15 @@ nc-telemetry = { path = "crates/nc-telemetry" }
 nc-health = { path = "crates/nc-health" }
 nc-resources = { path = "crates/nc-resources" }
 nc-identity = { path = "crates/nc-identity" }
+nc-proto = { path = "crates/nc-proto" }
+nc-transport = { path = "crates/nc-transport" }
 
 # async / runtime
 tokio = { version = "1.41", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 parking_lot = "0.12"
+async-trait = "0.1"
+bytes = "1"
 
 # web / api
 axum = "0.8"
@@ -48,7 +52,9 @@ nvml-wrapper = "0.10"
 windows-sys = "0.59"
 
 # networking / crypto
-rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rcgen ={ version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 ring = "0.17"
 argon2 = "0.5"
 subtle = "2"
@@ -56,8 +62,10 @@ rand = "0.8"
 hex = "0.4"
 base64 = "0.22"
 
-# storage
+# storage / encoding
 blake3 = "1"
+prost = "0.13"
+prost-build = "0.13"
 
 # execution
 
@@ -67,8 +75,6 @@ directories = "5"
 
 # Planned for upcoming phases (uncomment as each crate starts using them,
 # so the workspace builds without unused-dependency warnings):
-# nc-proto = { path = "crates/nc-proto" }
-# nc-transport = { path = "crates/nc-transport" }
 # nc-scheduler = { path = "crates/nc-scheduler" }
 # nc-cas = { path = "crates/nc-cas" }
 # nc-checkpoint = { path = "crates/nc-checkpoint" }
@@ -76,15 +82,9 @@ directories = "5"
 # nc-executor = { path = "crates/nc-executor" }
 # nc-native = { path = "crates/nc-native" }
 # futures = "0.3"
-# async-trait = "0.1"
-# bytes = "1"
 # tower = { version = "0.5", features = ["util"] }
-# quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
-# rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
 # zstd = "0.13"
 # fastcdc = "3"
-# prost = "0.13"
-# prost-build = "0.13"
 # bollard = "0.18"
 # criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 

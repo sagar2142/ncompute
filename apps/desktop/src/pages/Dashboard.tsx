@@ -2,12 +2,14 @@ import { api } from "../lib/api";
 import { bytes, cores, pct, temp } from "../lib/format";
 import { useAgent, usePoll } from "../lib/store";
 import type { DeviceView, HealthState } from "../lib/types";
+import { PeerTable } from "../components/PeerTable";
 import { Card, ConfidenceNote, Dot, Empty, Grid, Page, Stat, StatusBadge, subsystemLabel } from "../components/ui";
 
 export function Dashboard({ go }: { go: (p: string) => void }) {
   const { latest, status } = useAgent();
   const signedIn = !!status?.control_plane.signed_in_as;
   const devices = usePoll(() => (signedIn ? api.devices() : Promise.resolve([] as DeviceView[])), 5000, [signedIn]);
+  const peers = usePoll(() => api.peers(), 3000);
 
   const local = latest;
   const remote = (devices.data ?? []).filter((d) => d.id !== status?.device_id);
@@ -97,11 +99,18 @@ export function Dashboard({ go }: { go: (p: string) => void }) {
         </Card>
       </Grid>
 
-      <Card title="Network">
-        <Empty title="No peer connections measured yet">
-          Peer-to-peer QUIC links, with RTT, throughput, loss and relay overhead, appear here once two computers share a
-          room and connect directly.
-        </Empty>
+      <Card
+        title="Network"
+        aside={peers.data?.running ? <span className="num">listening on {peers.data.listen} · mutual TLS 1.3 (QUIC)</span> : null}
+      >
+        {peers.data?.peers.length ? (
+          <PeerTable peers={peers.data.peers} />
+        ) : (
+          <Empty title="No peer connections yet">
+            Computers that share a compute room with this one connect directly over encrypted QUIC. Their measured RTT,
+            jitter, loss and throughput appear here.
+          </Empty>
+        )}
       </Card>
     </Page>
   );

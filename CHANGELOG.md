@@ -5,6 +5,16 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ## [Unreleased]
 
+### Added — Phase 2 (secure peer networking)
+- `nc-proto`: generated `ncompute.v1` types; length-delimited framing with a pre-allocation size limit.
+- `nc-transport`: QUIC (Quinn) fabric with mutual TLS 1.3 and pinned SPKI fingerprints, one connection per peer
+  pair, prioritized channel streams, heartbeat datagrams, network monitor (RTT percentiles, jitter, QUIC path
+  RTT/loss/cwnd, throughput, reconnects).
+- Control plane returns the authorized peer set (devices sharing a room, online, not revoked) in heartbeat
+  responses; agents pin exactly that set, so removal or revocation tears down live connections.
+- Agent: `--quic-bind`, candidate advertisement, `/v1/peers`, `/v1/peers/{id}/ping`, remove device from room.
+- Desktop: measured peer links on Dashboard and Performance (with ping probe).
+
 ### Added — Phase 0 (foundations)
 - Modular Rust + npm monorepo; CI (Linux + Windows, Postgres service, cargo-deny, desktop, Python).
 - Architecture documents 00–08, ADR-0001…0010, threat model, test strategy, capability matrix, roadmap.

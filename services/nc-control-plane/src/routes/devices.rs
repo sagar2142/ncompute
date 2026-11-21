@@ -243,10 +243,33 @@ pub async fn heartbeat(
             .into_iter()
             .map(|r| nc_core::RoomId(r.get(0)))
             .collect();
+    // Peers: online, non-revoked devices that share a room with this one.
+    let online_after = Utc::now() - s.config.online_window;
+    let peers = sqlx::query(
+        "SELECT DISTINCT d.id, d.name, d.spki_fingerprint, COALESCE(sn.candidates, '[]'::jsonb)
+         FROM room_devices mine
+         JOIN room_devices other ON other.room_id = mine.room_id AND other.device_id <> mine.device_id
+         JOIN devices d ON d.id = other.device_id
+         LEFT JOIN device_snapshots sn ON sn.device_id = d.id
+         WHERE mine.device_id = $1 AND d.revoked_at IS NULL AND d.last_seen_at > $2",
+    )
+    .bind(id)
+    .bind(online_after)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|r| PeerView {
+        device_id: DeviceId(r.get(0)),
+        name: r.get(1),
+        fingerprint: hex::encode(r.get::<Vec<u8>, _>(2)),
+        candidates: serde_json::from_value(r.get(3)).unwrap_or_default(),
+    })
+    .collect();
     tx.commit().await?;
     Ok(Json(HeartbeatResponse {
         server_time: Utc::now(),
         rooms,
+        peers,
     }))
 }
 

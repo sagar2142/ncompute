@@ -121,6 +121,21 @@ pub struct HeartbeatResponse {
     pub server_time: DateTime<Utc>,
     /// The control plane's view of rooms this device serves.
     pub rooms: Vec<RoomId>,
+    /// Online, non-revoked devices sharing at least one room with this device. These are
+    /// the only peers the agent pins and connects to.
+    #[serde(default)]
+    pub peers: Vec<PeerView>,
+}
+
+/// A peer the device may connect to over the QUIC fabric.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerView {
+    pub device_id: DeviceId,
+    pub name: String,
+    /// Hex SHA-256 SPKI fingerprint to pin (ADR-0005).
+    pub fingerprint: String,
+    /// `ip:port` QUIC candidates the peer reported in its last heartbeat.
+    pub candidates: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

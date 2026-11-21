@@ -65,9 +65,15 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 
 | Capability | Status |
 |---|---|
-| QUIC peer fabric (mutual TLS 1.3, pinned fingerprints, prioritized channels) | ⏳ Phase 2 |
-| STUN / hole punching / relay | ⏳ Phase 2/9 |
-| Network performance monitor (RTT, jitter, loss, throughput, relay overhead) | ⏳ Phase 2/9 |
+| QUIC peer fabric: one connection per peer pair, mutual TLS 1.3, pinned SPKI fingerprints, ALPN `nc/1` | ✅ |
+| Peer authorization from the control plane (only devices sharing a room); revocation closes live connections | ✅ (verified on live agents: within one heartbeat) |
+| Prioritized channels (control 100 … checkpoint 5), heartbeat datagrams | ✅ |
+| Length-delimited Protobuf framing with a pre-allocation size limit | ✅ |
+| Direct connection to advertised candidates (LAN / reachable addresses) | ✅ |
+| STUN server-reflexive candidates, hole punching | ⏳ Phase 9 (peers behind two NATs cannot connect yet) |
+| Ciphertext relay fallback | ⏳ Phase 9 |
+| Network monitor: heartbeat RTT (EWMA, p50/p95/p99), RFC 3550 jitter, QUIC path RTT/loss/cwnd, transfer throughput, reconnects | ✅ |
+| Relay overhead measurement | ⏳ with relay |
 | Sandboxed CPU/GPU workloads (Docker; WSL2 VM boundary on Windows) | ⏳ Phase 3 — GPU passthrough verified on Device A |
 | Scheduler (hard filters + ECT scoring + explanations) | ⏳ Phase 4 |
 | Distributed CPU jobs, result aggregation | ⏳ Phase 5 |
@@ -79,6 +85,12 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Arbitrary process migration | ❌ by design: cooperative checkpoints only; CRIU stays experimental on Linux |
 
 ## Platform notes
+
+- **Running several agents on one computer** (for testing) works: each gets its own `--data-dir`, `--api-port` and
+  `--quic-bind`. Each agent reports the same physical hardware, so room-wide aggregates count that hardware once per
+  agent. That is expected for single-machine tests and not a bug.
+- **QUIC bind:** the default `0.0.0.0:47620/udp` requires an inbound firewall rule (the installer adds it). Windows
+  shows a firewall prompt on first bind otherwise. Loopback binds (`127.0.0.1:…`) never prompt.
 
 - **Windows 11 Home** has no Hyper-V Manager or Windows Sandbox. Workloads will run in Docker containers inside the
   WSL2 utility VM, which is a hypervisor boundary from the Windows host (ADR-0004).

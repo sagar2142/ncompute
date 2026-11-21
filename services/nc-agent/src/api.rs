@@ -91,6 +91,12 @@ pub fn router(state: Shared, port: u16) -> Router {
             "/v1/test/telemetry-override",
             post(set_override).delete(clear_override),
         )
+        .route(
+            "/v1/rooms/{room_id}/devices/{device_id}",
+            axum::routing::delete(remove_room_device),
+        )
+        .route("/v1/peers", get(peers))
+        .route("/v1/peers/{device_id}/ping", post(ping_peer))
         .layer(middleware::from_fn_with_state((state.clone(), port), guard));
     Router::new().merge(protected).with_state(state)
 }
@@ -398,4 +404,58 @@ async fn set_override(
 async fn clear_override(State(s): State<Shared>) -> Result<StatusCode, AppError> {
     *s.telemetry_override.lock() = None;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Remove a device from a room (device owner or room manager; enforced by the control plane).
+async fn remove_room_device(
+    State(s): State<Shared>,
+    axum::extract::Path((room_id, device_id)): axum::extract::Path<(uuid::Uuid, uuid::Uuid)>,
+) -> ApiResult<serde_json::Value> {
+    let v = control::user_delete(&s, &format!("/v1/rooms/{room_id}/devices/{device_id}")).await?;
+    s.db.audit(
+        "room.remove_device",
+        serde_json::json!({ "room_id": room_id, "device_id": device_id }),
+    )
+    .await?;
+    Ok(Json(v))
+}
+
+/// Peer fabric status: listening address, advertised candidates, and per-peer link stats.
+async fn peers(State(s): State<Shared>) -> ApiResult<serde_json::Value> {
+    let fabric = s.fabric.read().clone();
+    let Some(f) = fabric else {
+        return Ok(Json(serde_json::json!({ "running": false, "peers": [] })));
+    };
+    let names = s.peer_names.read().clone();
+    let peers: Vec<_> = f
+        .snapshot()
+        .into_iter()
+        .map(|p| {
+            let mut v = serde_json::to_value(&p).unwrap_or_default();
+            v["name"] = serde_json::json!(names.get(&p.device_id));
+            v
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "running": true,
+        "listen": f.local_addr().ok().map(|a| a.to_string()),
+        "candidates": crate::peers::candidates(&s),
+        "peers": peers,
+    })))
+}
+
+/// Measure a control-channel round trip to a peer now.
+async fn ping_peer(
+    State(s): State<Shared>,
+    axum::extract::Path(device_id): axum::extract::Path<uuid::Uuid>,
+) -> ApiResult<serde_json::Value> {
+    let fabric = s.fabric.read().clone();
+    let f = fabric.ok_or_else(|| AppError::unavailable("peer fabric not running"))?;
+    let rtt = f
+        .ping(nc_core::DeviceId(device_id))
+        .await
+        .map_err(|e| AppError::unavailable(e.to_string()))?;
+    Ok(Json(
+        serde_json::json!({ "rtt_ms": rtt.as_secs_f64() * 1000.0 }),
+    ))
 }

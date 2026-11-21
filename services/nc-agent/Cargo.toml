@@ -24,6 +24,8 @@ nc-telemetry.workspace = true
 nc-health.workspace = true
 nc-resources.workspace = true
 nc-identity.workspace = true
+nc-transport.workspace = true
+sysinfo.workspace = true
 
 tokio.workspace = true
 tokio-util.workspace = true
