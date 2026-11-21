@@ -10,7 +10,6 @@ use nc_api::control::*;
 use nc_control_plane::{AppState, Config, MIGRATOR, router};
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
-use std::sync::Arc;
 
 struct TestDb {
     admin_url: String,
@@ -64,10 +63,7 @@ impl TestDb {
 }
 
 async fn serve(pool: sqlx::PgPool) -> String {
-    let state = Arc::new(AppState {
-        pool,
-        config: Config::default(),
-    });
+    let state = AppState::new(pool, Config::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });

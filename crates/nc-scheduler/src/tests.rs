@@ -1,0 +1,255 @@
+use super::*;
+use chrono::NaiveDate;
+use nc_core::job::{CheckpointAdapterKind, CheckpointSpec, PlacementHints, WorkEstimate};
+use nc_core::resources::{Layers, ResourceRequest};
+use std::collections::BTreeMap;
+
+fn layers(contributed: u64, reserved: u64) -> Layers {
+    Layers {
+        physical: contributed * 2,
+        available: contributed * 2,
+        contributed,
+        reserved,
+        utilized: 0,
+    }
+}
+
+fn candidate(name: &str) -> Candidate {
+    let policy = SharingPolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    Candidate {
+        device_id: DeviceId::new(),
+        name: name.into(),
+        online: true,
+        health: HealthState::Healthy,
+        confidence: Confidence::High,
+        policy,
+        capacity: CapacityView {
+            cpu_millicores: layers(8000, 0),
+            memory_bytes: layers(16 << 30, 0),
+            storage_bytes: layers(100 << 30, 0),
+            gpus: vec![],
+        },
+        sandbox_available: true,
+        image_cached: Some(true),
+        on_battery: false,
+        link: None,
+        relative_speed: None,
+        reliability: 1.0,
+        active_jobs: 0,
+        local_time: NaiveDate::from_ymd_opt(2026, 11, 23)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap(),
+    }
+}
+
+fn spec() -> JobSpec {
+    JobSpec {
+        name: "t".into(),
+        image: "ncompute/worker-python:3.12-cpu".into(),
+        command: vec![],
+        env: BTreeMap::new(),
+        resources: ResourceRequest {
+            cpu_millicores: 2000,
+            memory_bytes: 1 << 30,
+            ..Default::default()
+        },
+        checkpoint: CheckpointSpec::default(),
+        inputs: vec![],
+        mode: ExecutionMode::Auto,
+        placement: PlacementHints::default(),
+        estimate: WorkEstimate::default(),
+        max_retries: 1,
+        network: false,
+        partitions: None,
+        inline_files: BTreeMap::new(),
+    }
+}
+
+fn req(spec: &JobSpec) -> JobRequest<'_> {
+    JobRequest {
+        spec,
+        excluded: &[],
+        submitter_device: None,
+        input_bytes: 0,
+    }
+}
+
+#[test]
+fn filters_explain_every_rejection() {
+    let mut off = candidate("off");
+    off.policy.enabled = false;
+    let mut hot = candidate("hot");
+    hot.health = HealthState::Throttling;
+    let mut small = candidate("small");
+    small.capacity.cpu_millicores = layers(1000, 0);
+    let mut nodocker = candidate("nodocker");
+    nodocker.sandbox_available = false;
+    let ok = candidate("ok");
+    let s = spec();
+    let d = place(&req(&s), &[off, hot, small, nodocker, ok.clone()]);
+    assert_eq!(d.chosen, Some(ok.device_id));
+    let why = |n: &str| {
+        d.candidates
+            .iter()
+            .find(|c| c.name == n)
+            .unwrap()
+            .rejections
+            .join("; ")
+    };
+    assert!(why("off").contains("sharing disabled"));
+    assert!(why("hot").contains("THROTTLING"));
+    assert!(why("small").contains("cpu"));
+    assert!(why("nodocker").contains("sandbox"));
+}
+
+#[test]
+fn prefers_less_loaded_and_healthier_devices() {
+    let mut busy = candidate("busy");
+    busy.capacity.cpu_millicores = layers(8000, 6000);
+    let idle = candidate("idle");
+    let s = spec();
+    assert_eq!(
+        place(&req(&s), &[busy, idle.clone()]).chosen,
+        Some(idle.device_id)
+    );
+
+    let mut warm = candidate("warm");
+    warm.health = HealthState::Warm;
+    let mut ck = spec();
+    ck.checkpoint.adapter = CheckpointAdapterKind::Pytorch;
+    let cool = candidate("cool");
+    assert_eq!(
+        place(&req(&ck), &[warm.clone(), cool.clone()]).chosen,
+        Some(cool.device_id)
+    );
+    // A WARM device alone is acceptable for a checkpointable job or a short one,
+    // not for a plain job of unknown length.
+    assert_eq!(
+        place(&req(&ck), std::slice::from_ref(&warm)).chosen,
+        Some(warm.device_id)
+    );
+    assert_eq!(place(&req(&s), std::slice::from_ref(&warm)).chosen, None);
+    let mut short = spec();
+    short.estimate.reference_runtime_s = Some(120);
+    assert_eq!(
+        place(&req(&short), std::slice::from_ref(&warm)).chosen,
+        Some(warm.device_id)
+    );
+    short.estimate.reference_runtime_s = Some(3600);
+    assert_eq!(
+        place(&req(&short), std::slice::from_ref(&warm)).chosen,
+        None
+    );
+}
+
+#[test]
+fn pin_and_modes() {
+    let a = candidate("a");
+    let b = candidate("b");
+    let mut s = spec();
+    s.placement.pin_device = Some(b.device_id);
+    assert_eq!(
+        place(&req(&s), &[a.clone(), b.clone()]).chosen,
+        Some(b.device_id)
+    );
+
+    let s = JobSpec {
+        mode: ExecutionMode::Remote,
+        ..spec()
+    };
+    let r = JobRequest {
+        submitter_device: Some(a.device_id),
+        ..req(&s)
+    };
+    let d = place(&r, &[a.clone(), b.clone()]);
+    assert_eq!(d.chosen, Some(b.device_id));
+    assert_eq!(d.mode, ExecutionMode::Remote);
+
+    let s = JobSpec {
+        mode: ExecutionMode::Local,
+        ..spec()
+    };
+    let r = JobRequest {
+        submitter_device: Some(a.device_id),
+        ..req(&s)
+    };
+    let d = place(&r, &[a.clone(), b]);
+    assert_eq!(d.chosen, Some(a.device_id));
+    assert_eq!(d.mode, ExecutionMode::Local);
+}
+
+#[test]
+fn excluded_devices_and_distributed_are_explicit() {
+    let a = candidate("a");
+    let s = spec();
+    let excluded = [a.device_id];
+    let r = JobRequest {
+        excluded: &excluded,
+        ..req(&s)
+    };
+    assert_eq!(place(&r, std::slice::from_ref(&a)).chosen, None);
+    let d = JobSpec {
+        partitions: Some(4),
+        ..spec()
+    };
+    let out = place(&req(&d), &[a]);
+    assert_eq!(out.chosen, None);
+    assert!(out.summary.contains("not available"));
+}
+
+#[test]
+fn slow_link_makes_local_execution_win_for_large_inputs() {
+    let local = candidate("local");
+    let mut remote = candidate("remote");
+    remote.link = Some(LinkEstimate {
+        rtt_ms: 40.0,
+        throughput_mbps: Some(10.0),
+        ..LinkEstimate::LOCAL
+    });
+    remote.relative_speed = Some(1.3); // faster, but data is far away
+    let mut s = spec();
+    s.estimate.reference_runtime_s = Some(60);
+    let r = JobRequest {
+        submitter_device: Some(local.device_id),
+        input_bytes: 500 << 20,
+        ..req(&s)
+    };
+    let d = place(&r, &[local.clone(), remote]);
+    assert_eq!(d.chosen, Some(local.device_id), "{}", d.summary);
+}
+
+/// Placement latency benchmark (spec §21: < 10 ms p95 for small pools).
+/// `cargo test -p nc-scheduler --release -- --ignored --nocapture placement_latency`
+#[test]
+#[ignore]
+#[allow(clippy::print_stdout)] // benchmark report
+fn placement_latency() {
+    for n in [8usize, 64, 256] {
+        let cands: Vec<Candidate> = (0..n)
+            .map(|i| {
+                let mut c = candidate(&format!("d{i}"));
+                c.capacity.cpu_millicores = layers(8000, (i as u64 * 37) % 8000);
+                c
+            })
+            .collect();
+        let s = spec();
+        let mut lat = Vec::with_capacity(2000);
+        for _ in 0..2000 {
+            let t = std::time::Instant::now();
+            std::hint::black_box(place(&req(&s), &cands));
+            lat.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        lat.sort_by(f64::total_cmp);
+        let q = |p: f64| lat[((p * lat.len() as f64) as usize).min(lat.len() - 1)];
+        println!(
+            "candidates={n:4}  p50={:.4} ms  p95={:.4} ms  p99={:.4} ms",
+            q(0.5),
+            q(0.95),
+            q(0.99)
+        );
+    }
+}

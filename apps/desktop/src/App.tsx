@@ -9,6 +9,7 @@ import { Performance } from "./pages/Performance";
 import { Rooms } from "./pages/Rooms";
 import { Security } from "./pages/Security";
 import { Sharing } from "./pages/Sharing";
+import { Workloads } from "./pages/Workloads";
 
 type PageId = "dashboard" | "hardware" | "devices" | "rooms" | "sharing" | "workloads" | "migration" | "performance" | "security";
 
@@ -175,20 +176,13 @@ function Shell() {
             {page === "sharing" && <Sharing />}
             {page === "performance" && <Performance />}
             {page === "security" && <Security />}
-            {page === "workloads" && (
-              <NotYet
-                title="Workloads"
-                phase="Phase 3"
-                what="Submitting and monitoring jobs that run in isolated containers on shared computers. Sandboxed execution, with CPU, memory and PID quotas, no host mounts and network off by default, comes in the next milestone."
-                needs={["nc-executor sandbox runtime (Docker / WSL2)", "Execution leases with epoch fencing in the control plane", "Peer dispatch over QUIC"]}
-              />
-            )}
+            {page === "workloads" && <Workloads go={go} />}
             {page === "migration" && (
               <NotYet
                 title="Migration"
                 phase="Phases 7–8"
                 what="Moving a running, checkpoint-capable workload to another compatible computer without restarting from zero. It uses the durable migration state machine, content-addressed checkpoint transfer and ownership transfer under epoch fencing."
-                needs={["Checkpoint engine + PyTorch adapter", "Content-addressed store with resumable transfer", "Workloads (Phase 3)"]}
+                needs={["Checkpoint engine + PyTorch adapter", "Content-addressed store with resumable transfer"]}
               />
             )}
           </>

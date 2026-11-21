@@ -14,3 +14,6 @@ if (-not $env:PROTOC) {
 
 if (-not $env:RUST_LOG) { $env:RUST_LOG = "info,nc=debug" }
 $env:CARGO_TERM_COLOR = "always"
+
+# Disk-constrained dev machines: incremental caches grow by GBs. Set to 1 to re-enable.
+if (-not $env:CARGO_INCREMENTAL) { $env:CARGO_INCREMENTAL = "0" }

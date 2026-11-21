@@ -97,6 +97,10 @@ pub fn router(state: Shared, port: u16) -> Router {
         )
         .route("/v1/peers", get(peers))
         .route("/v1/peers/{device_id}/ping", post(ping_peer))
+        .route("/v1/workloads/local", get(local_workloads))
+        .route("/v1/rooms/{room_id}/jobs", get(room_jobs).post(submit_job))
+        .route("/v1/jobs/{job_id}", get(job))
+        .route("/v1/jobs/{job_id}/cancel", post(cancel_job))
         .layer(middleware::from_fn_with_state((state.clone(), port), guard));
     Router::new().merge(protected).with_state(state)
 }
@@ -155,10 +159,13 @@ async fn status(State(s): State<Shared>) -> ApiResult<StatusResponse> {
             last_error: c.last_error,
         },
         sandbox: SandboxStatus {
-            available: false,
-            engine_version: None,
-            gpu_runtime: false,
-            detail: Some("sandboxed execution arrives in Phase 3".into()),
+            available: s.executor.available(),
+            engine_version: s.executor.engine.as_ref().and_then(|e| e.version.clone()),
+            gpu_runtime: s.executor.engine.as_ref().is_some_and(|e| e.gpu_capable),
+            detail: Some(match &s.executor.unavailable_reason {
+                Some(r) => format!("unavailable: {r}"),
+                None => format!("{} workload(s) running", s.executor.running_count()),
+            }),
         },
         fault_injection_enabled: s.fault_injection_enabled,
     }))
@@ -256,10 +263,17 @@ async fn put_sharing(
                 evict.len()
             ),
         );
-        let mut ledger = s.ledger.lock();
-        for id in evict {
-            ledger.release(id);
-        }
+        // Stop the affected containers; each task releases its reservation on exit and
+        // hands the job back to the control plane for re-placement.
+        let jobs: Vec<nc_core::JobId> = {
+            let ledger = s.ledger.lock();
+            evict
+                .iter()
+                .filter_map(|id| ledger.get(*id).map(|r| r.job_id))
+                .collect()
+        };
+        s.executor
+            .stop_jobs_local(&jobs, "owner reduced sharing limits");
     }
     Ok(Json(p))
 }
@@ -282,14 +296,7 @@ async fn emergency_stop(State(s): State<Shared>) -> ApiResult<EmergencyStopRespo
     p.version += 1;
     s.db.save_policy(&p).await?;
     *s.policy.write() = p;
-    let stopped = {
-        let mut ledger = s.ledger.lock();
-        let ids: Vec<_> = ledger.reservations().map(|r| r.id).collect();
-        for id in &ids {
-            ledger.release(*id);
-        }
-        ids.len() as u32
-    };
+    let stopped = s.executor.stop_all_local("emergency stop by device owner");
     s.db.audit("emergency_stop", serde_json::json!({ "stopped": stopped }))
         .await?;
     s.notify(
@@ -457,5 +464,59 @@ async fn ping_peer(
         .map_err(|e| AppError::unavailable(e.to_string()))?;
     Ok(Json(
         serde_json::json!({ "rtt_ms": rtt.as_secs_f64() * 1000.0 }),
+    ))
+}
+
+/// Workloads currently executing on this computer (for the owner).
+async fn local_workloads(State(s): State<Shared>) -> ApiResult<Vec<crate::executor::TaskView>> {
+    Ok(Json(s.executor.views()))
+}
+
+/// Submit a job to a room as the signed-in user, from this device.
+async fn submit_job(
+    State(s): State<Shared>,
+    axum::extract::Path(room_id): axum::extract::Path<uuid::Uuid>,
+    Json(spec): Json<nc_core::job::JobSpec>,
+) -> ApiResult<serde_json::Value> {
+    spec.validate().map_err(AppError::invalid)?;
+    let device = s.control.read().device_id;
+    let body = nc_api::control::SubmitJobRequest {
+        spec,
+        submitter_device: device,
+    };
+    Ok(Json(
+        control::user_post(&s, &format!("/v1/rooms/{room_id}/jobs"), &body).await?,
+    ))
+}
+
+async fn room_jobs(
+    State(s): State<Shared>,
+    axum::extract::Path(room_id): axum::extract::Path<uuid::Uuid>,
+) -> ApiResult<serde_json::Value> {
+    Ok(Json(
+        control::user_get(&s, &format!("/v1/rooms/{room_id}/jobs")).await?,
+    ))
+}
+
+async fn job(
+    State(s): State<Shared>,
+    axum::extract::Path(job_id): axum::extract::Path<uuid::Uuid>,
+) -> ApiResult<serde_json::Value> {
+    Ok(Json(
+        control::user_get(&s, &format!("/v1/jobs/{job_id}")).await?,
+    ))
+}
+
+async fn cancel_job(
+    State(s): State<Shared>,
+    axum::extract::Path(job_id): axum::extract::Path<uuid::Uuid>,
+) -> ApiResult<serde_json::Value> {
+    Ok(Json(
+        control::user_post(
+            &s,
+            &format!("/v1/jobs/{job_id}/cancel"),
+            &serde_json::json!({}),
+        )
+        .await?,
     ))
 }

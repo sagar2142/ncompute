@@ -4,6 +4,7 @@ mod api;
 mod config;
 mod control;
 mod db;
+mod executor;
 mod peers;
 mod state;
 mod telemetry_loop;
@@ -68,6 +69,10 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(fingerprint = %identity.fingerprint(), "device identity loaded");
 
     let db = db::Db::open(&data_dir).await?;
+    let executor = executor::Executor::init(&data_dir, identity.fingerprint().to_hex()).await;
+    if let Some(e) = &executor.engine {
+        tracing::info!(version = ?e.version, os = ?e.os_type, gpu_capable = e.gpu_capable, "sandbox engine ready");
+    }
     let policy = db.load_policy().await?.unwrap_or_default();
 
     let mut collector = nc_telemetry::Collector::new(&data_dir);
@@ -108,6 +113,7 @@ async fn main() -> anyhow::Result<()> {
         fault_injection_enabled: cli.enable_fault_injection,
         telemetry_override: parking_lot::Mutex::new(None),
         shutdown: AtomicBool::new(false),
+        executor,
     });
     if cli.enable_fault_injection {
         tracing::warn!("fault injection ENABLED — for controlled tests only");
@@ -120,6 +126,8 @@ async fn main() -> anyhow::Result<()> {
     let cancel = tokio_util::sync::CancellationToken::new();
     let hb = tokio::spawn(control::heartbeat_loop(state.clone(), cancel.clone()));
     let peer_task = tokio::spawn(peers::maintain(state.clone(), cancel.clone()));
+    let exec_task = tokio::spawn(executor::assignment_loop(state.clone(), cancel.clone()));
+    let usage_task = tokio::spawn(executor::usage_loop(state.clone(), cancel.clone()));
 
     tracing::info!(port, "local API listening on 127.0.0.1");
     let app = api::router(state.clone(), port);
@@ -133,6 +141,13 @@ async fn main() -> anyhow::Result<()> {
     state.shutdown.store(true, Ordering::Relaxed);
     let _ = hb.await;
     let _ = peer_task.await;
+    let _ = exec_task.await;
+    let _ = usage_task.await;
+    let stopped = state.executor.stop_all_local("agent shutting down");
+    if stopped > 0 {
+        tracing::warn!(stopped, "stopped running workloads on shutdown");
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    }
     let fabric = state.fabric.read().clone();
     if let Some(f) = fabric {
         f.shutdown().await;

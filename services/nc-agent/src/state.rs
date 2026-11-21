@@ -65,6 +65,8 @@ pub struct AppState {
     pub fault_injection_enabled: bool,
     pub telemetry_override: Mutex<Option<SampleOverride>>,
     pub shutdown: AtomicBool,
+    /// Sandboxed execution of granted work (Phase 3).
+    pub executor: crate::executor::Executor,
 }
 
 pub type Shared = Arc<AppState>;
@@ -90,8 +92,9 @@ impl AppState {
         }
     }
 
-    /// Handle actions emitted by the health engine. Workload-affecting actions are routed
-    /// to the executor once it exists (Phase 3); until then they are surfaced and audited.
+    /// Handle actions emitted by the health engine. CRITICAL stops every workload on this
+    /// device immediately (hardware safety beats throughput); the jobs are re-placed
+    /// elsewhere by the control plane. Migration evaluation arrives with Phase 8/11.
     pub fn apply_health_actions(&self, actions: &[HealthAction]) {
         for a in actions {
             match a {
@@ -99,9 +102,12 @@ impl AppState {
                     self.notify(*severity, message.clone())
                 }
                 HealthAction::StopWorkloads { subsystem, reason } => {
+                    let stopped = self
+                        .executor
+                        .stop_all_local(&format!("hardware health: {reason}"));
                     self.db.audit_blocking(
                         "health.stop_workloads",
-                        serde_json::json!({ "subsystem": subsystem.to_string(), "reason": reason }),
+                        serde_json::json!({ "subsystem": subsystem.to_string(), "reason": reason, "stopped": stopped }),
                     );
                 }
                 HealthAction::EvaluateMigration { subsystem, urgency } => {

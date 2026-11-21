@@ -142,9 +142,16 @@ pub struct InputArtifact {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PlacementHints {
+    /// Soft preference: chosen if eligible.
     pub prefer_device: Option<DeviceId>,
     pub avoid_devices: Vec<DeviceId>,
+    /// Hard constraint: run only on this device (still subject to every safety filter).
+    #[serde(default)]
+    pub pin_device: Option<DeviceId>,
 }
+
+/// Total size limit for inline input files (`JobSpec::inline_files`).
+pub const MAX_INLINE_BYTES: usize = 256 * 1024;
 
 /// What the submitter knows about the job's size. Used for ECT estimates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -176,11 +183,51 @@ pub struct JobSpec {
     pub network: bool,
     /// For DISTRIBUTED map jobs: number of independent partitions.
     pub partitions: Option<u32>,
+    /// Small inputs shipped inside the spec (relative path under `/nc/in` → UTF-8 content),
+    /// e.g. the entry script. Large inputs use content-addressed `inputs`.
+    #[serde(default)]
+    pub inline_files: BTreeMap<String, String>,
 }
 
 impl JobSpec {
     pub fn requires_gpu(&self) -> bool {
         self.resources.gpu.is_some()
+    }
+
+    /// Structural validation independent of any device.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() || self.name.len() > 120 {
+            return Err("name must be 1–120 characters".into());
+        }
+        if self.image.trim().is_empty() {
+            return Err("image is required".into());
+        }
+        if self.resources.cpu_millicores == 0 || self.resources.memory_bytes < 32 * 1024 * 1024 {
+            return Err("requests must include cpu > 0 and memory ≥ 32 MiB".into());
+        }
+        let total: usize = self.inline_files.values().map(String::len).sum();
+        if total > MAX_INLINE_BYTES {
+            return Err(format!(
+                "inline files total {total} B exceed {MAX_INLINE_BYTES} B"
+            ));
+        }
+        for path in self.inline_files.keys() {
+            let ok = !path.is_empty()
+                && !path.starts_with('/')
+                && !path.contains('\\')
+                && path
+                    .split('/')
+                    .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
+            if !ok {
+                return Err(format!(
+                    "inline file path {path:?} must be a plain relative path"
+                ));
+            }
+        }
+        if self.max_retries > 10 {
+            return Err("max_retries must be ≤ 10".into());
+        }
+        Ok(())
     }
 }
 
@@ -195,6 +242,35 @@ mod tests {
             for n in [JobState::Running, JobState::Scheduled, JobState::Pending] {
                 assert!(!s.can_transition_to(n), "{s} -> {n}");
             }
+        }
+    }
+
+    #[test]
+    fn inline_paths_cannot_escape_inputs() {
+        let mut spec = JobSpec {
+            name: "j".into(),
+            image: "img".into(),
+            command: vec![],
+            env: BTreeMap::new(),
+            resources: ResourceRequest {
+                cpu_millicores: 1000,
+                memory_bytes: 64 << 20,
+                ..Default::default()
+            },
+            checkpoint: CheckpointSpec::default(),
+            inputs: vec![],
+            mode: ExecutionMode::Auto,
+            placement: PlacementHints::default(),
+            estimate: WorkEstimate::default(),
+            max_retries: 1,
+            network: false,
+            partitions: None,
+            inline_files: BTreeMap::from([("main.py".to_string(), "print(1)".to_string())]),
+        };
+        assert!(spec.validate().is_ok());
+        for bad in ["../x", "/etc/passwd", "a/../../b", "a\\b", ""] {
+            spec.inline_files = BTreeMap::from([(bad.to_string(), String::new())]);
+            assert!(spec.validate().is_err(), "{bad:?} accepted");
         }
     }
 

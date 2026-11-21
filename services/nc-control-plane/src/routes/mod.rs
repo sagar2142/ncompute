@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod devices;
+pub mod jobs;
 pub mod rooms;
 
 use crate::AppState;

@@ -18,6 +18,8 @@ path = "src/main.rs"
 nc-core.workspace = true
 nc-api.workspace = true
 nc-identity.workspace = true
+nc-scheduler.workspace = true
+parking_lot.workspace = true
 
 tokio.workspace = true
 axum.workspace = true

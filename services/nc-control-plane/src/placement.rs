@@ -1,0 +1,332 @@
+//! Placement and lease reaping (`docs/architecture/08-migration-and-recovery.md` §1).
+//!
+//! - **Grant**: `UPDATE jobs SET current_epoch = e+1, lease_holder = d … WHERE current_epoch = e`
+//!   — a compare-and-set, so two placements can never both win.
+//! - **Reap**: a lease that expired more than `lease_grace` ago marks the job LOST. The
+//!   worker's own deadline (`L − margin`) passed earlier, so it has already stopped.
+//! - Every placement attempt that changes the outcome is recorded in `scheduler_decisions`.
+
+use crate::AppState;
+use crate::audit::{self, Event};
+use chrono::{Duration, Utc};
+use nc_core::health::{Confidence, HealthState};
+use nc_core::job::JobSpec;
+use nc_core::policy::SharingPolicy;
+use nc_core::resources::CapacityView;
+use nc_core::{DeviceId, JobId};
+use nc_scheduler::{Candidate, JobRequest, place};
+use sqlx::Row;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub async fn background(s: Arc<AppState>) {
+    let mut tick = tokio::time::interval(s.config.tick);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if let Err(e) = reap(&s).await {
+            tracing::error!(error = %e, "lease reaper failed");
+        }
+        let pending: Vec<uuid::Uuid> = match sqlx::query(
+            "SELECT id FROM jobs WHERE state IN ('PENDING','LOST') ORDER BY created_at LIMIT 32",
+        )
+        .fetch_all(&s.pool)
+        .await
+        {
+            Ok(rows) => rows.into_iter().map(|r| r.get(0)).collect(),
+            Err(e) => {
+                tracing::error!(error = %e, "pending query failed");
+                continue;
+            }
+        };
+        for id in pending {
+            if let Err(e) = try_place(&s, JobId(id)).await {
+                tracing::error!(job = %id, error = %e, "placement failed");
+            }
+        }
+    }
+}
+
+/// Expire leases past `lease_expires_at + grace`.
+pub async fn reap(s: &AppState) -> sqlx::Result<()> {
+    let grace = s.config.lease_grace;
+    let mut tx = s.pool.begin().await?;
+    let rows = sqlx::query(
+        "UPDATE jobs SET state = 'LOST', lease_holder = NULL, lease_expires_at = NULL, updated_at = now(),
+                waiting_reason = 'lease expired: worker unreachable; rescheduling from scratch'
+         WHERE state IN ('SCHEDULED','RUNNING','CHECKPOINTING') AND lease_expires_at < $1
+         RETURNING id, current_epoch, attempts, max_retries",
+    )
+    .bind(Utc::now() - grace)
+    .fetch_all(&mut *tx)
+    .await?;
+    for r in rows {
+        let (id, epoch, attempts, max_retries): (uuid::Uuid, i64, i32, i32) =
+            (r.get(0), r.get(1), r.get(2), r.get(3));
+        let lost = sqlx::query(
+            "UPDATE job_executions SET state = 'LOST', ended_at = now(), reason = 'lease expired'
+             WHERE job_id = $1 AND epoch = $2 AND state IN ('GRANTED','RUNNING') RETURNING device_id",
+        )
+        .bind(id)
+        .bind(epoch)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(|r| r.get::<uuid::Uuid, _>(0));
+        // Bound infinite rescheduling of jobs that keep losing their workers.
+        if attempts > max_retries + 3 {
+            sqlx::query("UPDATE jobs SET state = 'FAILED', finished_at = now(), error = 'too many lost executions' WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        audit::append_tx(
+            &mut tx,
+            Event {
+                actor_account: None,
+                actor_device: lost.map(DeviceId),
+                action: "job.lease_expired",
+                target: Some(format!("job:{id}")),
+                detail: serde_json::json!({ "epoch": epoch }),
+            },
+        )
+        .await?;
+        tracing::warn!(job = %id, epoch, "lease expired; job LOST");
+    }
+    tx.commit().await
+}
+
+#[derive(Default, Clone, Copy)]
+struct Granted {
+    cpu: u64,
+    mem: u64,
+    storage: u64,
+    jobs: u32,
+}
+
+/// Try to place one PENDING/LOST job. Grants a lease when a device is eligible.
+pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<DeviceId>> {
+    let mut tx = s.pool.begin().await?;
+    let Some(row) = sqlx::query(
+        "SELECT room_id, spec, current_epoch, excluded_devices, submitter_device, waiting_reason
+         FROM jobs WHERE id = $1 AND state IN ('PENDING','LOST') FOR UPDATE SKIP LOCKED",
+    )
+    .bind(job.0)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let room: uuid::Uuid = row.get(0);
+    let spec: JobSpec = serde_json::from_value(row.get(1))?;
+    let epoch: i64 = row.get(2);
+    let excluded: Vec<DeviceId> = row
+        .get::<Vec<uuid::Uuid>, _>(3)
+        .into_iter()
+        .map(DeviceId)
+        .collect();
+    let submitter: Option<DeviceId> = row.get::<Option<uuid::Uuid>, _>(4).map(DeviceId);
+    let prev_reason: Option<String> = row.get(5);
+
+    let candidates = load_candidates(&mut tx, s, room, &spec).await?;
+    let t0 = std::time::Instant::now();
+    let decision = place(
+        &JobRequest {
+            spec: &spec,
+            excluded: &excluded,
+            submitter_device: submitter,
+            input_bytes: 0,
+        },
+        &candidates,
+    );
+    let latency_us = t0.elapsed().as_micros() as i64;
+
+    let Some(chosen) = decision.chosen else {
+        // Record the decision only when the reason changes (avoid log spam while waiting).
+        if prev_reason.as_deref() != Some(decision.summary.as_str()) {
+            sqlx::query("INSERT INTO scheduler_decisions(job_id, chosen_device, decision, latency_us) VALUES($1, NULL, $2, $3)")
+                .bind(job.0)
+                .bind(serde_json::to_value(&decision)?)
+                .bind(latency_us)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE jobs SET waiting_reason = $2, updated_at = now() WHERE id = $1")
+                .bind(job.0)
+                .bind(&decision.summary)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        return Ok(None);
+    };
+
+    let new_epoch = epoch + 1;
+    let granted = sqlx::query(
+        "UPDATE jobs SET state = 'SCHEDULED', current_epoch = $2, lease_holder = $3,
+                lease_expires_at = now() + $4::interval, attempts = attempts + 1,
+                waiting_reason = NULL, progress = NULL, updated_at = now()
+         WHERE id = $1 AND current_epoch = $5",
+    )
+    .bind(job.0)
+    .bind(new_epoch)
+    .bind(chosen.0)
+    .bind(format!("{} seconds", s.config.lease_ttl.num_seconds()))
+    .bind(epoch)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if granted != 1 {
+        tx.rollback().await?;
+        return Ok(None); // lost the compare-and-set; someone else changed the epoch
+    }
+    sqlx::query("INSERT INTO job_executions(job_id, epoch, device_id, state, gpu_index) VALUES($1,$2,$3,'GRANTED',$4)")
+        .bind(job.0)
+        .bind(new_epoch)
+        .bind(chosen.0)
+        .bind(decision.gpu_index.map(|g| g as i32))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO scheduler_decisions(job_id, chosen_device, decision, latency_us) VALUES($1,$2,$3,$4)")
+        .bind(job.0)
+        .bind(chosen.0)
+        .bind(serde_json::to_value(&decision)?)
+        .bind(latency_us)
+        .execute(&mut *tx)
+        .await?;
+    audit::append_tx(
+        &mut tx,
+        Event {
+            actor_account: None,
+            actor_device: Some(chosen),
+            action: "job.lease_granted",
+            target: Some(format!("job:{job}")),
+            detail: serde_json::json!({ "epoch": new_epoch, "summary": decision.summary }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    tracing::info!(%job, device = %chosen, epoch = new_epoch, "lease granted: {}", decision.summary);
+    s.notifier.wake(chosen);
+    Ok(Some(chosen))
+}
+
+async fn load_candidates(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    s: &AppState,
+    room: uuid::Uuid,
+    spec: &JobSpec,
+) -> anyhow::Result<Vec<Candidate>> {
+    let rows = sqlx::query(
+        "SELECT d.id, d.name, d.last_seen_at, sn.health, sn.health_confidence, sn.capacity, sn.summary, sp.policy
+         FROM room_devices rd
+         JOIN devices d ON d.id = rd.device_id
+         LEFT JOIN device_snapshots sn ON sn.device_id = d.id
+         LEFT JOIN sharing_policies sp ON sp.device_id = d.id
+         WHERE rd.room_id = $1 AND d.revoked_at IS NULL",
+    )
+    .bind(room)
+    .fetch_all(&mut **tx)
+    .await?;
+    let ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.get(0)).collect();
+
+    // Resources already granted (control-plane truth), per device and per GPU.
+    let mut granted: HashMap<uuid::Uuid, Granted> = HashMap::new();
+    let mut gpu_granted: HashMap<(uuid::Uuid, u32), (u64, u64)> = HashMap::new();
+    for g in sqlx::query(
+        "SELECT j.lease_holder, j.spec, e.gpu_index FROM jobs j
+         JOIN job_executions e ON e.job_id = j.id AND e.epoch = j.current_epoch
+         WHERE j.lease_holder = ANY($1) AND j.state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING')",
+    )
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await?
+    {
+        let holder: uuid::Uuid = g.get(0);
+        let Ok(js) = serde_json::from_value::<JobSpec>(g.get(1)) else { continue };
+        let e = granted.entry(holder).or_default();
+        e.cpu += js.resources.cpu_millicores;
+        e.mem += js.resources.memory_bytes;
+        e.storage += js.resources.storage_bytes;
+        e.jobs += 1;
+        if let (Some(idx), Some(req)) = (g.get::<Option<i32>, _>(2), js.resources.gpu.as_ref()) {
+            let slot = gpu_granted.entry((holder, idx as u32)).or_default();
+            slot.0 += 1;
+            slot.1 += req.vram_bytes;
+        }
+    }
+
+    // Reliability from recent outcomes: lost executions count against the device.
+    let mut reliability: HashMap<uuid::Uuid, f32> = HashMap::new();
+    for r in sqlx::query(
+        "SELECT device_id, count(*) FILTER (WHERE state = 'LOST'), count(*)
+         FROM (SELECT device_id, state, row_number() OVER (PARTITION BY device_id ORDER BY granted_at DESC) rn
+               FROM job_executions WHERE device_id = ANY($1) AND state IN ('SUCCEEDED','FAILED','LOST')) x
+         WHERE rn <= 20 GROUP BY device_id",
+    )
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await?
+    {
+        let (lost, total): (i64, i64) = (r.get(1), r.get(2));
+        if total >= 4 {
+            reliability.insert(r.get(0), 1.0 - lost as f32 / total as f32);
+        }
+    }
+
+    let now = Utc::now();
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let id: uuid::Uuid = r.get(0);
+        let last_seen: Option<chrono::DateTime<Utc>> = r.get(2);
+        let health: HealthState = r
+            .get::<Option<String>, _>(3)
+            .and_then(|h| serde_json::from_value(serde_json::Value::String(h)).ok())
+            .unwrap_or(HealthState::Unavailable);
+        let confidence: Confidence = r
+            .get::<Option<String>, _>(4)
+            .and_then(|c| serde_json::from_value(serde_json::Value::String(c)).ok())
+            .unwrap_or(Confidence::None);
+        let mut capacity: CapacityView = r
+            .get::<Option<serde_json::Value>, _>(5)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let summary: nc_api::control::TelemetrySummary = r
+            .get::<Option<serde_json::Value>, _>(6)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let policy: SharingPolicy = r
+            .get::<Option<serde_json::Value>, _>(7)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let g = granted.get(&id).copied().unwrap_or_default();
+        capacity.cpu_millicores.reserved = g.cpu;
+        capacity.memory_bytes.reserved = g.mem;
+        capacity.storage_bytes.reserved = g.storage;
+        for gpu in &mut capacity.gpus {
+            let (slots, vram) = gpu_granted
+                .get(&(id, gpu.index))
+                .copied()
+                .unwrap_or_default();
+            gpu.slot.reserved = slots;
+            gpu.vram_bytes.reserved = vram;
+        }
+        out.push(Candidate {
+            device_id: DeviceId(id),
+            name: r.get(1),
+            online: last_seen.is_some_and(|t| now - t < s.config.online_window),
+            health,
+            confidence,
+            policy,
+            capacity,
+            sandbox_available: summary.sandbox_available,
+            image_cached: Some(summary.cached_images.iter().any(|i| i == &spec.image)),
+            on_battery: summary.on_ac == Some(false),
+            link: None,
+            relative_speed: None,
+            reliability: reliability.get(&id).copied().unwrap_or(1.0),
+            active_jobs: g.jobs,
+            local_time: (now + Duration::minutes(i64::from(summary.utc_offset_minutes)))
+                .naive_utc(),
+        });
+    }
+    Ok(out)
+}

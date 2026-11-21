@@ -1,0 +1,525 @@
+//! Jobs (users) and executions (devices). Every device-side mutation is conditional on
+//! `(job, epoch, lease_holder)`: a fenced worker gets `409 STALE_EPOCH` and must stop.
+
+use crate::AppState;
+use crate::audit::{self, Event};
+use crate::auth::{DeviceAuth, UserAuth};
+use crate::error::{ApiResult, AppError};
+use crate::placement;
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use chrono::{DateTime, Utc};
+use nc_api::codes;
+use nc_api::control::*;
+use nc_core::job::JobState;
+use nc_core::{DeviceId, Epoch, JobId, RoomId};
+use serde::Deserialize;
+use sqlx::Row;
+use std::sync::Arc;
+
+const LOG_TAIL: usize = 200;
+
+fn stale() -> AppError {
+    AppError::new(
+        StatusCode::CONFLICT,
+        codes::STALE_EPOCH,
+        "execution is no longer current (fenced)",
+    )
+}
+
+async fn room_role(s: &AppState, room: uuid::Uuid, user: &UserAuth) -> Result<RoomRole, AppError> {
+    sqlx::query("SELECT role FROM room_members WHERE room_id = $1 AND account_id = $2")
+        .bind(room)
+        .bind(user.account_id.0)
+        .fetch_optional(&s.pool)
+        .await?
+        .and_then(|r| RoomRole::parse(&r.get::<String, _>(0)))
+        .ok_or_else(|| AppError::not_found("room not found"))
+}
+
+pub async fn submit(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+    Path(room): Path<uuid::Uuid>,
+    Json(req): Json<SubmitJobRequest>,
+) -> ApiResult<JobView> {
+    if !room_role(&s, room, &user).await?.can_submit() {
+        return Err(AppError::forbidden("viewers cannot submit jobs"));
+    }
+    req.spec.validate().map_err(AppError::invalid)?;
+    if let Some(d) = req.submitter_device {
+        let owned = sqlx::query("SELECT 1 FROM devices WHERE id = $1 AND owner_id = $2")
+            .bind(d.0)
+            .bind(user.account_id.0)
+            .fetch_optional(&s.pool)
+            .await?
+            .is_some();
+        if !owned {
+            return Err(AppError::forbidden(
+                "submitter_device must be one of your devices",
+            ));
+        }
+    }
+    let id = JobId::new();
+    let mut tx = s.pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO jobs(id, room_id, submitter_id, submitter_device, name, spec, state, max_retries)
+         VALUES($1,$2,$3,$4,$5,$6,'PENDING',$7)",
+    )
+    .bind(id.0)
+    .bind(room)
+    .bind(user.account_id.0)
+    .bind(req.submitter_device.map(|d| d.0))
+    .bind(req.spec.name.trim())
+    .bind(serde_json::to_value(&req.spec).map_err(anyhow::Error::from)?)
+    .bind(req.spec.max_retries as i32)
+    .execute(&mut *tx)
+    .await?;
+    audit::append_tx(
+        &mut tx,
+        Event {
+            actor_account: Some(user.account_id),
+            actor_device: req.submitter_device,
+            action: "job.submit",
+            target: Some(format!("room:{room}")),
+            detail: serde_json::json!({ "job": id, "image": req.spec.image }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    // Place immediately (the background loop retries if nothing is eligible yet).
+    placement::try_place(&s, id).await?;
+    view(&s, id.0).await.map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct ListQuery {
+    limit: Option<i64>,
+}
+
+pub async fn list(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+    Path(room): Path<uuid::Uuid>,
+    Query(q): Query<ListQuery>,
+) -> ApiResult<Vec<JobView>> {
+    room_role(&s, room, &user).await?;
+    let ids: Vec<uuid::Uuid> =
+        sqlx::query("SELECT id FROM jobs WHERE room_id = $1 ORDER BY created_at DESC LIMIT $2")
+            .bind(room)
+            .bind(q.limit.unwrap_or(50).clamp(1, 200))
+            .fetch_all(&s.pool)
+            .await?
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        out.push(view(&s, id).await?);
+    }
+    Ok(Json(out))
+}
+
+pub async fn get(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+    Path(id): Path<uuid::Uuid>,
+) -> ApiResult<JobView> {
+    let room: uuid::Uuid = sqlx::query("SELECT room_id FROM jobs WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&s.pool)
+        .await?
+        .map(|r| r.get(0))
+        .ok_or_else(|| AppError::not_found("job not found"))?;
+    room_role(&s, room, &user).await?;
+    view(&s, id).await.map(Json)
+}
+
+pub async fn cancel(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+    Path(id): Path<uuid::Uuid>,
+) -> ApiResult<JobView> {
+    let row = sqlx::query(
+        "SELECT room_id, submitter_id, lease_holder, current_epoch FROM jobs WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&s.pool)
+    .await?
+    .ok_or_else(|| AppError::not_found("job not found"))?;
+    let (room, submitter, holder, epoch): (uuid::Uuid, uuid::Uuid, Option<uuid::Uuid>, i64) =
+        (row.get(0), row.get(1), row.get(2), row.get(3));
+    let role = room_role(&s, room, &user).await?;
+    if submitter != user.account_id.0 && !role.can_manage() {
+        return Err(AppError::forbidden(
+            "only the submitter or a room manager can cancel",
+        ));
+    }
+    let mut tx = s.pool.begin().await?;
+    let n = sqlx::query(
+        "UPDATE jobs SET state = 'CANCELLED', lease_holder = NULL, lease_expires_at = NULL,
+                finished_at = now(), updated_at = now()
+         WHERE id = $1 AND state NOT IN ('SUCCEEDED','FAILED','CANCELLED')",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n == 1 {
+        sqlx::query("UPDATE job_executions SET state = 'CANCELLED', ended_at = now(), reason = 'cancelled by user' WHERE job_id = $1 AND epoch = $2 AND state IN ('GRANTED','RUNNING')")
+            .bind(id)
+            .bind(epoch)
+            .execute(&mut *tx)
+            .await?;
+        audit::append_tx(
+            &mut tx,
+            Event {
+                actor_account: Some(user.account_id),
+                actor_device: None,
+                action: "job.cancel",
+                target: Some(format!("job:{id}")),
+                detail: serde_json::json!({ "epoch": epoch }),
+            },
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    if let Some(h) = holder {
+        s.notifier.wake(DeviceId(h)); // fast fencing via the long-poll `valid` set
+    }
+    view(&s, id).await.map(Json)
+}
+
+// ---------------------------------------------------------------- device side
+
+#[derive(Deserialize)]
+pub struct PollQuery {
+    wait: Option<u64>,
+}
+
+async fn assignments_now(
+    s: &AppState,
+    device: uuid::Uuid,
+) -> Result<AssignmentsResponse, AppError> {
+    let rows = sqlx::query(
+        "SELECT j.id, j.current_epoch, j.spec, e.gpu_index, e.state, j.lease_expires_at
+         FROM jobs j JOIN job_executions e ON e.job_id = j.id AND e.epoch = j.current_epoch
+         WHERE j.lease_holder = $1 AND j.state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING')",
+    )
+    .bind(device)
+    .fetch_all(&s.pool)
+    .await?;
+    let mut out = AssignmentsResponse {
+        assignments: Vec::new(),
+        valid: Vec::new(),
+    };
+    for r in rows {
+        let job = JobId(r.get(0));
+        let epoch = Epoch(r.get::<i64, _>(1) as u64);
+        out.valid.push(ExecutionRef { job_id: job, epoch });
+        if r.get::<String, _>(4) == "GRANTED" {
+            let expires: DateTime<Utc> = r.get(5);
+            out.assignments.push(Assignment {
+                job_id: job,
+                epoch,
+                spec: serde_json::from_value(r.get(2)).map_err(anyhow::Error::from)?,
+                gpu_index: r.get::<Option<i32>, _>(3).map(|g| g as u32),
+                lease_ttl_ms: (expires - Utc::now()).num_milliseconds().max(0) as u64,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Long-poll: returns immediately if there are new grants, otherwise waits up to `wait`
+/// seconds (capped) for a wake-up. Always returns the current `valid` set.
+pub async fn assignments(
+    State(s): State<Arc<AppState>>,
+    dev: DeviceAuth,
+    Path(id): Path<uuid::Uuid>,
+    Query(q): Query<PollQuery>,
+) -> ApiResult<AssignmentsResponse> {
+    if dev.device_id.0 != id {
+        return Err(AppError::forbidden("token does not belong to this device"));
+    }
+    let wait = std::time::Duration::from_secs(q.wait.unwrap_or(0)).min(s.config.long_poll);
+    let notify = s.notifier.handle(dev.device_id);
+    let first = assignments_now(&s, id).await?;
+    if !first.assignments.is_empty() || wait.is_zero() {
+        return Ok(Json(first));
+    }
+    let _ = tokio::time::timeout(wait, notify.notified()).await;
+    assignments_now(&s, id).await.map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct ExecPath {
+    job: uuid::Uuid,
+    epoch: i64,
+}
+
+fn merge_tail(existing: serde_json::Value, add: &[String]) -> serde_json::Value {
+    let mut v: Vec<String> = serde_json::from_value(existing).unwrap_or_default();
+    v.extend(add.iter().map(|l| l.chars().take(2000).collect::<String>()));
+    let skip = v.len().saturating_sub(LOG_TAIL);
+    serde_json::json!(v[skip..])
+}
+
+/// CAS-renew the lease; optionally mark the execution RUNNING.
+async fn renew_inner(
+    s: &AppState,
+    dev: &DeviceAuth,
+    p: &ExecPath,
+    req: &RenewRequest,
+    starting: bool,
+) -> Result<RenewResponse, AppError> {
+    let mut tx = s.pool.begin().await?;
+    let Some(row) = sqlx::query(
+        "SELECT log_tail FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
+           AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING') FOR UPDATE",
+    )
+    .bind(p.job)
+    .bind(p.epoch)
+    .bind(dev.device_id.0)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Err(stale());
+    };
+    let tail = merge_tail(row.get(0), &req.log_lines);
+    sqlx::query(
+        "UPDATE jobs SET lease_expires_at = now() + $2::interval,
+                state = CASE WHEN state = 'SCHEDULED' THEN 'RUNNING' ELSE state END,
+                started_at = COALESCE(started_at, CASE WHEN $5 THEN now() END),
+                progress = COALESCE($3, progress), log_tail = $4, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(p.job)
+    .bind(format!("{} seconds", s.config.lease_ttl.num_seconds()))
+    .bind(
+        req.progress
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(anyhow::Error::from)?,
+    )
+    .bind(tail)
+    .bind(starting)
+    .execute(&mut *tx)
+    .await?;
+    if starting {
+        sqlx::query("UPDATE job_executions SET state = 'RUNNING', started_at = now() WHERE job_id = $1 AND epoch = $2 AND state = 'GRANTED'")
+            .bind(p.job)
+            .bind(p.epoch)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(RenewResponse {
+        lease_ttl_ms: s.config.lease_ttl.num_milliseconds() as u64,
+    })
+}
+
+pub async fn start(
+    State(s): State<Arc<AppState>>,
+    dev: DeviceAuth,
+    Path(p): Path<ExecPath>,
+) -> ApiResult<RenewResponse> {
+    renew_inner(&s, &dev, &p, &RenewRequest::default(), true)
+        .await
+        .map(Json)
+}
+
+pub async fn renew(
+    State(s): State<Arc<AppState>>,
+    dev: DeviceAuth,
+    Path(p): Path<ExecPath>,
+    Json(req): Json<RenewRequest>,
+) -> ApiResult<RenewResponse> {
+    renew_inner(&s, &dev, &p, &req, false).await.map(Json)
+}
+
+pub async fn complete(
+    State(s): State<Arc<AppState>>,
+    dev: DeviceAuth,
+    Path(p): Path<ExecPath>,
+    Json(req): Json<CompleteRequest>,
+) -> ApiResult<JobView> {
+    let mut tx = s.pool.begin().await?;
+    let Some(row) = sqlx::query(
+        "SELECT attempts, max_retries, log_tail FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
+           AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING') FOR UPDATE",
+    )
+    .bind(p.job)
+    .bind(p.epoch)
+    .bind(dev.device_id.0)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Err(stale());
+    };
+    let (attempts, max_retries): (i32, i32) = (row.get(0), row.get(1));
+    let tail = merge_tail(row.get(2), &req.log_lines);
+    let ok = req.exit_code == 0 && !req.oom_killed;
+    let exit = serde_json::json!({
+        "exit_code": req.exit_code, "oom_killed": req.oom_killed, "error": req.error, "duration_ms": req.duration_ms
+    });
+    sqlx::query("UPDATE job_executions SET state = $3, ended_at = now(), exit = $4 WHERE job_id = $1 AND epoch = $2")
+        .bind(p.job)
+        .bind(p.epoch)
+        .bind(if ok { "SUCCEEDED" } else { "FAILED" })
+        .bind(&exit)
+        .execute(&mut *tx)
+        .await?;
+    let error = (!ok).then(|| {
+        if req.oom_killed {
+            "out of memory (container exceeded its memory limit)".to_string()
+        } else {
+            req.error
+                .clone()
+                .unwrap_or_else(|| format!("exited with code {}", req.exit_code))
+        }
+    });
+    let (state, retry) = if ok {
+        (JobState::Succeeded, false)
+    } else if attempts <= max_retries {
+        (JobState::Pending, true)
+    } else {
+        (JobState::Failed, false)
+    };
+    sqlx::query(
+        "UPDATE jobs SET state = $2, lease_holder = NULL, lease_expires_at = NULL, result = $3, error = $4,
+                log_tail = $5, updated_at = now(),
+                finished_at = CASE WHEN $6 THEN NULL ELSE now() END,
+                excluded_devices = CASE WHEN $7 THEN array_append(excluded_devices, $8) ELSE excluded_devices END,
+                waiting_reason = CASE WHEN $6 THEN 'retrying after failure' ELSE NULL END
+         WHERE id = $1",
+    )
+    .bind(p.job)
+    .bind(state.as_str())
+    .bind(&req.result)
+    .bind(&error)
+    .bind(tail)
+    .bind(retry)
+    .bind(req.oom_killed) // don't retry an OOM on the same device
+    .bind(dev.device_id.0)
+    .execute(&mut *tx)
+    .await?;
+    audit::append_tx(
+        &mut tx,
+        Event {
+            actor_account: None,
+            actor_device: Some(dev.device_id),
+            action: "job.complete",
+            target: Some(format!("job:{}", p.job)),
+            detail: serde_json::json!({ "epoch": p.epoch, "state": state.as_str(), "exit": exit }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    view(&s, p.job).await.map(Json)
+}
+
+/// The device refuses a grant (its owner's local policy or health disallows it).
+pub async fn reject(
+    State(s): State<Arc<AppState>>,
+    dev: DeviceAuth,
+    Path(p): Path<ExecPath>,
+    Json(req): Json<RejectRequest>,
+) -> ApiResult<JobView> {
+    let mut tx = s.pool.begin().await?;
+    let n = sqlx::query(
+        "UPDATE jobs SET state = 'PENDING', lease_holder = NULL, lease_expires_at = NULL,
+                attempts = greatest(attempts - 1, 0), excluded_devices = array_append(excluded_devices, $3),
+                waiting_reason = $4, updated_at = now()
+         WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3 AND state IN ('SCHEDULED','RUNNING')",
+    )
+    .bind(p.job)
+    .bind(p.epoch)
+    .bind(dev.device_id.0)
+    .bind(format!("rejected by device: {}", req.reason))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(stale());
+    }
+    sqlx::query("UPDATE job_executions SET state = 'REJECTED', ended_at = now(), reason = $3 WHERE job_id = $1 AND epoch = $2")
+        .bind(p.job)
+        .bind(p.epoch)
+        .bind(req.reason.chars().take(500).collect::<String>())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    view(&s, p.job).await.map(Json)
+}
+
+// ---------------------------------------------------------------- views
+
+pub(crate) async fn view(s: &AppState, id: uuid::Uuid) -> Result<JobView, AppError> {
+    let r = sqlx::query(
+        "SELECT j.room_id, a.email, j.name, j.state, j.current_epoch, j.lease_holder, d.name, j.attempts,
+                j.max_retries, j.progress, j.result, j.error, j.waiting_reason, j.log_tail, j.created_at,
+                j.started_at, j.finished_at, j.spec
+         FROM jobs j JOIN accounts a ON a.id = j.submitter_id LEFT JOIN devices d ON d.id = j.lease_holder
+         WHERE j.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&s.pool)
+    .await?
+    .ok_or_else(|| AppError::not_found("job not found"))?;
+    let executions = sqlx::query(
+        "SELECT e.epoch, e.device_id, d.name, e.state, e.gpu_index, e.granted_at, e.started_at, e.ended_at, e.exit, e.reason
+         FROM job_executions e JOIN devices d ON d.id = e.device_id WHERE e.job_id = $1 ORDER BY e.epoch",
+    )
+    .bind(id)
+    .fetch_all(&s.pool)
+    .await?
+    .into_iter()
+    .map(|e| ExecutionView {
+        epoch: Epoch(e.get::<i64, _>(0) as u64),
+        device_id: DeviceId(e.get(1)),
+        device_name: e.get(2),
+        state: e.get(3),
+        gpu_index: e.get::<Option<i32>, _>(4).map(|g| g as u32),
+        granted_at: e.get(5),
+        started_at: e.get(6),
+        ended_at: e.get(7),
+        exit: e.get(8),
+        reason: e.get(9),
+    })
+    .collect();
+    let decision: Option<serde_json::Value> = sqlx::query(
+        "SELECT decision FROM scheduler_decisions WHERE job_id = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&s.pool)
+    .await?
+    .map(|d| d.get(0));
+    Ok(JobView {
+        id: JobId(id),
+        room_id: RoomId(r.get(0)),
+        submitter_email: r.get(1),
+        name: r.get(2),
+        state: JobState::parse(&r.get::<String, _>(3)).unwrap_or(JobState::Failed),
+        epoch: Epoch(r.get::<i64, _>(4) as u64),
+        lease_holder: r.get::<Option<uuid::Uuid>, _>(5).map(DeviceId),
+        lease_holder_name: r.get(6),
+        attempts: r.get::<i32, _>(7) as u32,
+        max_retries: r.get::<i32, _>(8) as u32,
+        progress: r
+            .get::<Option<serde_json::Value>, _>(9)
+            .and_then(|v| serde_json::from_value(v).ok()),
+        result: r.get(10),
+        error: r.get(11),
+        waiting_reason: r.get(12),
+        log_tail: serde_json::from_value(r.get(13)).unwrap_or_default(),
+        created_at: r.get(14),
+        started_at: r.get(15),
+        finished_at: r.get(16),
+        spec: serde_json::from_value(r.get(17)).map_err(anyhow::Error::from)?,
+        decision,
+        executions,
+    })
+}

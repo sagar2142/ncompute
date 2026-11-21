@@ -2,6 +2,9 @@ import type {
   AuditEntry,
   DeviceView,
   HardwareInventory,
+  JobSpec,
+  JobView,
+  LocalTask,
   Notification,
   PeersResponse,
   RoomView,
@@ -71,6 +74,11 @@ export const api = {
   shareThisDevice: (roomId: string) => call<RoomView>("POST", `/v1/rooms/${roomId}/share-this-device`),
   removeFromRoom: (roomId: string, deviceId: string) => call<RoomView>("DELETE", `/v1/rooms/${roomId}/devices/${deviceId}`),
   peers: () => call<PeersResponse>("GET", "/v1/peers"),
+  jobs: (roomId: string) => call<JobView[]>("GET", `/v1/rooms/${roomId}/jobs`),
+  job: (id: string) => call<JobView>("GET", `/v1/jobs/${id}`),
+  submitJob: (roomId: string, spec: JobSpec) => call<JobView>("POST", `/v1/rooms/${roomId}/jobs`, spec),
+  cancelJob: (id: string) => call<JobView>("POST", `/v1/jobs/${id}/cancel`),
+  localTasks: () => call<LocalTask[]>("GET", "/v1/workloads/local"),
   pingPeer: (deviceId: string) => call<{ rtt_ms: number }>("POST", `/v1/peers/${deviceId}/ping`),
 };
 

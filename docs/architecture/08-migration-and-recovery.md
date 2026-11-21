@@ -17,6 +17,13 @@
   re-granted, so even a silent partition cannot produce two concurrent writers.
 - **Commits** (checkpoint registration, final result, progress) carry the epoch and are
   conditional on it. A worker that somehow kept running cannot commit anything.
+- **In-sandbox enforcement** ([ADR-0011](../adr/0011-in-sandbox-lease-supervisor.md)). The agent
+  mirrors its local deadline into a read-only `/nc/control/lease.json`. A supervisor inside the
+  container stops the workload when that deadline passes, so a workload stops even if the agent
+  process itself died. Measured: an orphan stopped 10.0 s after its agent was killed, and the job
+  was re-granted at 19.2 s (L = 15 s, grace = 5 s).
+- **Fast fencing.** The assignments long-poll returns the set of executions the device validly
+  holds. The agent stops anything not in it, so cancellation takes effect in about 0.5 s.
 
 ## 2. Migration state machine (`nc-migration`, persisted in `migrations` + `migration_events`)
 

@@ -28,7 +28,7 @@ const K_EMAIL: &str = "control.email";
 const K_SESSION: &str = "control.session_token";
 const K_DEVICE: &str = "control.device_id";
 
-fn client(s: &Shared) -> reqwest::Client {
+pub(crate) fn client(s: &Shared) -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(u64::from(
             s.config.control.request_timeout_s,
@@ -38,7 +38,9 @@ fn client(s: &Shared) -> reqwest::Client {
         .unwrap_or_default()
 }
 
-async fn decode<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, ControlError> {
+pub(crate) async fn decode<T: DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T, ControlError> {
     let status = resp.status();
     if status.is_success() {
         return Ok(resp.json().await?);
@@ -216,7 +218,10 @@ pub async fn user_delete(s: &Shared, path: &str) -> Result<serde_json::Value, Co
 }
 
 /// Challenge–response to obtain a short-lived device token.
-async fn device_token(s: &Shared, http: &reqwest::Client) -> Result<String, ControlError> {
+pub(crate) async fn device_token(
+    s: &Shared,
+    http: &reqwest::Client,
+) -> Result<String, ControlError> {
     {
         let c = s.control.read();
         if let (Some(t), Some(exp)) = (&c.device_token, c.device_token_expires) {
@@ -297,6 +302,9 @@ fn summarize(s: &Shared) -> Option<DeviceHeartbeat> {
             on_ac: sm.power.on_ac,
             battery_pct: sm.power.battery_pct,
             simulated: !sm.simulated_fields.is_empty(),
+            sandbox_available: s.executor.available(),
+            utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
+            cached_images: s.executor.cached_images(),
         },
         candidates: crate::peers::candidates(s),
     })
@@ -353,4 +361,20 @@ pub async fn heartbeat_loop(s: Shared, cancel: tokio_util::sync::CancellationTok
             }
         }
     }
+}
+
+/// Base URL + device id + a valid device token, for device-authenticated calls.
+pub(crate) async fn device_ctx(
+    s: &Shared,
+    http: &reqwest::Client,
+) -> Result<(String, nc_core::DeviceId, String), ControlError> {
+    let (base, id) = {
+        let c = s.control.read();
+        (
+            c.url.clone().ok_or(ControlError::NotSignedIn)?,
+            c.device_id.ok_or(ControlError::NotSignedIn)?,
+        )
+    };
+    let token = device_token(s, http).await?;
+    Ok((base, id, token))
 }

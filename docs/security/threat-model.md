@@ -36,9 +36,9 @@ Method: STRIDE per trust boundary. Review whenever a boundary changes.
 
 | # | Threat | Boundary | Mitigation | Status |
 |---|---|---|---|---|
-| T1 | Sandbox escape to host | B3 | OCI container inside the WSL2 VM (Windows) or a Linux namespace jail: `--cap-drop=ALL`, `no-new-privileges`, read-only rootfs, non-root UID, seccomp default profile, PID/CPU/memory limits, no Docker socket, no host mounts except the job workspace. Image allow-list. Linux: gVisor (`runsc`) or Kata runtime configurable for a VM-strength boundary | partial (gVisor/Kata are config options, not yet in CI) |
-| T2 | Host file exposure | B3 | workspace is a fresh per-job directory under the agent data dir. Inputs are materialized from CAS, never bind-mounted from user paths | implemented with executor |
-| T3 | Network abuse from workload | B3 | `--network none` by default. Enabling network needs policy `allow_network` and gets an egress-only bridge network | implemented with executor |
+| T1 | Sandbox escape to host | B3 | OCI container inside the WSL2 VM (Windows) or a Linux namespace jail: `--cap-drop=ALL`, `no-new-privileges`, read-only rootfs, non-root UID, seccomp default profile, PID/CPU/memory limits, no Docker socket, no host mounts except the job workspace. Image allow-list. Linux: gVisor (`runsc`) or Kata runtime configurable for a VM-strength boundary | implemented + verified from inside the container (uid 65534, CapEff 0, NoNewPrivs 1, read-only root); gVisor/Kata runtimes not yet wired |
+| T2 | Host file exposure | B3 | workspace is a fresh per-job directory under the agent data dir. Inputs are materialized from CAS, never bind-mounted from user paths; inline input paths are validated (no `..`, absolute or backslash paths) | implemented (Phase 3) |
+| T3 | Network abuse from workload | B3 | `--network none` by default (verified). Enabling network needs policy `allow_network`; it then gets the default bridge (egress filtering not yet implemented) | implemented (Phase 3), egress filtering planned |
 | T4 | Resource exhaustion / overheating | B3 | cgroup limits; health engine admission control; emergency stop | implemented |
 | T5 | Device impersonation | B4 | mutual TLS 1.3. Peer SPKI fingerprint pinned to the value from the control plane for that DeviceId; only devices sharing a room are pinned; un-pinning closes live connections | implemented (Phase 2), tested: wrong fingerprint, unpinned client, revocation |
 | T6 | Tampered chunks or checkpoints | B4 | BLAKE3 verification on receipt and before restore; manifest hash registered with the control plane under epoch | implemented with CAS |
@@ -47,7 +47,7 @@ Method: STRIDE per trust boundary. Review whenever a boundary changes.
 | T9 | Device key theft | B6 | key file in the per-user app data dir; Windows: DPAPI-protected (CryptProtectData). Linux: 0600 permissions. Hardware-backed keys (TPM) are planned | DPAPI planned in Phase 2 hardening |
 | T10 | Password or session theft | B1 | Argon2id, session tokens stored hashed, short-lived device tokens, TLS | implemented |
 | T11 | Audit tampering | control plane | hash-chained audit log; DB role without UPDATE/DELETE on `audit_log` | implemented |
-| T12 | Owner cannot stop usage | B2 | emergency stop works locally without the control plane; revocation stops containers within 10 s | implemented |
+| T12 | Owner cannot stop usage | B2 | emergency stop works locally without the control plane; revocation stops containers (measured 0.4 s); orphaned containers stop at the lease deadline even if the agent died (ADR-0011) | implemented |
 | T13 | Relay MITM | B4 | relay forwards ciphertext only; QUIC end-to-end with pinned certs | design |
 | T14 | Malicious checkpoint used to exploit the restoring host | B3 | restore runs inside the sandbox; deserialization (`torch.load`) happens only inside the container, with `weights_only=True` where supported | implemented in SDK |
 

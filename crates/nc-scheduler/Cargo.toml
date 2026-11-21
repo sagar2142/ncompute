@@ -1,0 +1,19 @@
+[package]
+name = "nc-scheduler"
+description = "Workload placement: hard compatibility filters, estimated-completion-time scoring, explanations. Pure logic."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nc-core.workspace = true
+serde.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

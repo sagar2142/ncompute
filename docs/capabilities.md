@@ -33,7 +33,7 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Stale or lost sensor → UNAVAILABLE | ✅ | |
 | Trend → seconds-to-critical | ✅ | least squares over 60 samples |
 | Admission control from health | ✅ | missing sensors → 50% cap + checkpointable-only |
-| Health actions → stop or migrate running workloads | ⏳ | actions are emitted, notified and audited today; enforced once the executor lands (Phase 3) |
+| Health actions → stop running workloads on CRITICAL | ✅ | migration on THROTTLING arrives with Phases 8/11 |
 | Controlled fault injection (SIMULATED samples) | ✅ | `--enable-fault-injection` + `POST /v1/test/telemetry-override`; every overridden field is labelled |
 
 ## Resources & sharing
@@ -44,9 +44,9 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Owner sharing policy (CPU, memory, per-GPU + VRAM + power cap, storage, thermal caps, battery, availability windows, image allow-list, network) | ✅ |
 | Policy is local-authoritative, persisted, versioned, audited | ✅ |
 | Reservation ledger that never over-reserves (property-tested) | ✅ |
-| Owner revocation evicts newest reservations first | ✅ (ledger level; container stop in Phase 3) |
+| Owner revocation evicts newest reservations first and stops their containers | ✅ (measured: container gone 0.4 s after the policy change) |
 | Emergency stop (works without the control plane) | ✅ |
-| Enforcement inside containers (cgroups, CPU/memory/PID quotas) | ⏳ Phase 3 |
+| Enforcement inside containers (CPU NanoCpus, memory without swap, PID limit) | ✅ (OOM kill verified) |
 
 ## Identity, accounts, rooms
 
@@ -74,8 +74,13 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Ciphertext relay fallback | ⏳ Phase 9 |
 | Network monitor: heartbeat RTT (EWMA, p50/p95/p99), RFC 3550 jitter, QUIC path RTT/loss/cwnd, transfer throughput, reconnects | ✅ |
 | Relay overhead measurement | ⏳ with relay |
-| Sandboxed CPU/GPU workloads (Docker; WSL2 VM boundary on Windows) | ⏳ Phase 3 — GPU passthrough verified on Device A |
-| Scheduler (hard filters + ECT scoring + explanations) | ⏳ Phase 4 |
+| Sandboxed CPU workloads (Docker; WSL2 VM boundary on Windows): non-root, read-only root, cap-drop ALL, no-new-privileges, no network by default, workspace-only mounts | ✅ (verified from inside the container) |
+| Execution leases with epoch fencing; self-fencing at L − margin; lease reaping; re-placement under a new epoch | ✅ |
+| In-sandbox lease supervisor (orphaned containers stop when the agent dies) | ✅ for Ncompute worker images (ADR-0011); third-party images rely on fencing + restart reconciliation |
+| Job submission, cancellation, retries, OOM exclusion, device rejection with exclusion | ✅ |
+| GPU workloads in the sandbox | ⏳ Phase 6 (`--gpus` device requests implemented; passthrough verified manually on Device A) |
+| Scheduler: hard filters (consent, availability window, image allow-list, network/GPU permission, sandbox, health, battery, reliability, capacity) + ECT scoring + per-candidate explanation | ✅ (p95 0.013 ms at 64 candidates) |
+| Network-aware placement (measured link throughput/RTT in ECT) | ⏳ Phase 9 (model implemented and tested; control plane does not yet feed links) |
 | Distributed CPU jobs, result aggregation | ⏳ Phase 5 |
 | CUDA/PyTorch GPU workers, native kernels | ⏳ Phase 6 |
 | Content-addressed store, checkpoints, PyTorch adapter | ⏳ Phase 7 |

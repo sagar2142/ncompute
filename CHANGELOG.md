@@ -5,6 +5,24 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ## [Unreleased]
 
+### Added — Phases 3–4 (sandboxed remote execution, leases, scheduling)
+- `nc-executor`: hardened Docker sandbox (non-root, read-only root, cap-drop ALL, no-new-privileges,
+  NanoCpus/memory-without-swap/PID limits, tini init, no network by default, workspace-only mounts),
+  owner-scoped container labels, OOM detection, usage sampling, `##NC` line protocol.
+- `nc-scheduler`: hard filters with reasons, ECT scoring with thermal/load/reliability/sensor penalties,
+  LOCAL/REMOTE/pin semantics, WARM admission (checkpointable or ≤ 10 min), placement p95 0.013 ms at 64 devices.
+- Control plane: jobs, execution leases with epoch fencing (CAS grant, renew, complete, reject), lease reaper,
+  long-poll assignments with a `valid` set for fast fencing, retries with OOM exclusion, decision log.
+- Agent: local admission (owner policy wins), lease renewal with local monotonic deadline (self-fencing),
+  lease file for the in-sandbox supervisor (ADR-0011), emergency stop / revocation / CRITICAL health now stop
+  containers, crash reconciliation.
+- Python SDK `ncompute` (progress, result, `ncompute.supervise`) and `ncompute/worker-python:3.12-cpu` image.
+- Desktop: Workloads page (submit, live jobs, executions per epoch, scheduler explanation, logs, result).
+
+### Fixed
+- WARM admission now matches the documented rule (checkpointable **or** short), in scheduler and agent.
+- A re-granted job no longer shows the previous execution's progress.
+
 ### Added — Phase 2 (secure peer networking)
 - `nc-proto`: generated `ncompute.v1` types; length-delimited framing with a pre-allocation size limit.
 - `nc-transport`: QUIC (Quinn) fabric with mutual TLS 1.3 and pinned SPKI fingerprints, one connection per peer

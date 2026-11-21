@@ -25,6 +25,8 @@ nc-health.workspace = true
 nc-resources.workspace = true
 nc-identity.workspace = true
 nc-transport.workspace = true
+nc-executor.workspace = true
+futures.workspace = true
 sysinfo.workspace = true
 
 tokio.workspace = true

@@ -12,3 +12,7 @@ fi
 : "${RUST_LOG:=info,nc=debug}"
 export RUST_LOG
 export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-never}"
+
+# Disk-constrained dev machines: incremental caches grow by GBs. Re-enable with CARGO_INCREMENTAL=1.
+: "${CARGO_INCREMENTAL:=0}"
+export CARGO_INCREMENTAL

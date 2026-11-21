@@ -290,6 +290,101 @@ export interface PeersResponse {
   peers: PeerLink[];
 }
 
+export type JobState = "PENDING" | "SCHEDULED" | "RUNNING" | "CHECKPOINTING" | "MIGRATING" | "SUCCEEDED" | "FAILED" | "CANCELLED" | "LOST";
+export type ExecutionMode = "AUTO" | "LOCAL" | "REMOTE" | "DISTRIBUTED";
+
+export interface JobSpec {
+  name: string;
+  image: string;
+  command: string[];
+  env: Record<string, string>;
+  resources: { cpu_millicores: number; memory_bytes: number; storage_bytes: number; gpu: { vram_bytes: number } | null };
+  checkpoint: { adapter: "none" | "app_protocol" | "pytorch" | "criu"; interval_seconds: number | null; replicas: number };
+  inputs: unknown[];
+  mode: ExecutionMode;
+  placement: { prefer_device: string | null; avoid_devices: string[]; pin_device: string | null };
+  estimate: { class: string; reference_runtime_s: number | null; work_units: number | null; long_running: boolean };
+  max_retries: number;
+  network: boolean;
+  partitions: number | null;
+  inline_files: Record<string, string>;
+}
+
+export interface JobProgress {
+  fraction: number;
+  step: number | null;
+  message: string | null;
+  at: string;
+}
+
+export interface ScoreTerms {
+  queue_s: number;
+  transfer_s: number;
+  startup_s: number;
+  compute_s: number;
+  ect_s: number;
+  thermal_penalty: number;
+  utilization_penalty: number;
+  reliability_penalty: number;
+  confidence_penalty: number;
+  preference_bonus: number;
+  score: number;
+}
+
+export interface Decision {
+  chosen: string | null;
+  mode: ExecutionMode;
+  summary: string;
+  candidates: { device_id: string; name: string; eligible: boolean; rejections: string[]; terms: ScoreTerms | null }[];
+}
+
+export interface ExecutionView {
+  epoch: number;
+  device_id: string;
+  device_name: string;
+  state: string;
+  gpu_index: number | null;
+  granted_at: string;
+  started_at: string | null;
+  ended_at: string | null;
+  exit: { exit_code: number; oom_killed: boolean; error: string | null; duration_ms: number } | null;
+  reason: string | null;
+}
+
+export interface JobView {
+  id: string;
+  room_id: string;
+  submitter_email: string;
+  name: string;
+  state: JobState;
+  epoch: number;
+  lease_holder: string | null;
+  lease_holder_name: string | null;
+  attempts: number;
+  max_retries: number;
+  progress: JobProgress | null;
+  result: unknown;
+  error: string | null;
+  waiting_reason: string | null;
+  log_tail: string[];
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  spec: JobSpec;
+  decision: Decision | null;
+  executions: ExecutionView[];
+}
+
+export interface LocalTask {
+  job_id: string;
+  epoch: number;
+  name: string;
+  image: string;
+  container_id: string | null;
+  running_for_s: number;
+  progress: JobProgress | null;
+}
+
 export interface ApiErrorBody {
   code: string;
   message: string;

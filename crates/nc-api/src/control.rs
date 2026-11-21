@@ -103,6 +103,15 @@ pub struct TelemetrySummary {
     pub on_ac: Option<bool>,
     pub battery_pct: Option<u8>,
     pub simulated: bool,
+    /// Docker engine reachable for sandboxed execution.
+    #[serde(default)]
+    pub sandbox_available: bool,
+    /// Device-local UTC offset, for evaluating the owner's availability windows.
+    #[serde(default)]
+    pub utc_offset_minutes: i32,
+    /// Workload images already present on the device (startup-time estimate).
+    #[serde(default)]
+    pub cached_images: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,4 +254,118 @@ pub struct AuditView {
     pub target: Option<String>,
     pub detail: serde_json::Value,
     pub hash_hex: String,
+}
+
+// ---------------------------------------------------------------- jobs & leases
+
+pub use nc_core::job::{JobSpec, JobState};
+pub use nc_core::{Epoch, JobId};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmitJobRequest {
+    pub spec: JobSpec,
+    /// The submitting device (must belong to the caller). Gives LOCAL/REMOTE meaning.
+    #[serde(default)]
+    pub submitter_device: Option<DeviceId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobProgress {
+    pub fraction: f64,
+    pub step: Option<u64>,
+    pub message: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionView {
+    pub epoch: Epoch,
+    pub device_id: DeviceId,
+    pub device_name: String,
+    pub state: String,
+    pub gpu_index: Option<u32>,
+    pub granted_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub exit: Option<serde_json::Value>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobView {
+    pub id: JobId,
+    pub room_id: RoomId,
+    pub submitter_email: String,
+    pub name: String,
+    pub state: JobState,
+    pub epoch: Epoch,
+    pub lease_holder: Option<DeviceId>,
+    pub lease_holder_name: Option<String>,
+    pub attempts: u32,
+    pub max_retries: u32,
+    pub progress: Option<JobProgress>,
+    pub result: Option<serde_json::Value>,
+    pub error: Option<String>,
+    pub waiting_reason: Option<String>,
+    pub log_tail: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub spec: JobSpec,
+    /// Latest scheduler decision (filters, scores, explanation).
+    pub decision: Option<serde_json::Value>,
+    pub executions: Vec<ExecutionView>,
+}
+
+/// An execution grant delivered to a device (long-poll).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Assignment {
+    pub job_id: JobId,
+    pub epoch: Epoch,
+    pub spec: JobSpec,
+    pub gpu_index: Option<u32>,
+    pub lease_ttl_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ExecutionRef {
+    pub job_id: JobId,
+    pub epoch: Epoch,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssignmentsResponse {
+    /// New grants not yet started by the device.
+    pub assignments: Vec<Assignment>,
+    /// Every execution this device currently holds a valid lease for. Anything running
+    /// locally that is not listed here is fenced and must be stopped.
+    pub valid: Vec<ExecutionRef>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RenewRequest {
+    pub progress: Option<JobProgress>,
+    #[serde(default)]
+    pub log_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenewResponse {
+    pub lease_ttl_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompleteRequest {
+    pub exit_code: i64,
+    pub oom_killed: bool,
+    pub error: Option<String>,
+    pub result: Option<serde_json::Value>,
+    #[serde(default)]
+    pub log_lines: Vec<String>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RejectRequest {
+    pub reason: String,
 }
