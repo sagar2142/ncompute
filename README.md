@@ -53,8 +53,13 @@ registers itself. Plain `http://` is accepted only for localhost; any other cont
 To run a second agent on the same machine (to test multi-device features):
 
 ```powershell
-cargo run -p nc-agent -- --data-dir C:\dev\ncompute-agent-b --api-port 47611 --device-name agent-b
+cargo run -p nc-agent -- --quic-bind 127.0.0.1:47620                       # agent A
+cargo run -p nc-agent -- --data-dir C:\dev\ncompute-agent-b --api-port 47611 `
+                         --quic-bind 127.0.0.1:47621 --device-name agent-b   # agent B
 ```
+
+Sign each agent in (agent B with a second account), share both into one compute room, and they connect to each
+other directly over pinned mutual-TLS QUIC. The **Dashboard → Network** card shows the measured link.
 
 ## Checks
 
