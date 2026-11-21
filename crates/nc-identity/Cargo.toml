@@ -1,0 +1,22 @@
+[package]
+name = "nc-identity"
+description = "Device identity: ECDSA P-256 keys, self-signed certificates, SPKI fingerprints, challenge signatures (ADR-0005)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rcgen.workspace = true
+ring.workspace = true
+x509-parser = "0.16"
+hex.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

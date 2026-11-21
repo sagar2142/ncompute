@@ -1,0 +1,401 @@
+//! Local agent API (ADR-0003). Loopback only, bearer token, Host-header check.
+
+use crate::control;
+use crate::state::Shared;
+use axum::extract::{Query, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use nc_api::local::*;
+use nc_api::{ApiError, codes};
+use nc_core::policy::SharingPolicy;
+use serde::Deserialize;
+use subtle::ConstantTimeEq;
+
+pub struct AppError(StatusCode, ApiError);
+
+impl AppError {
+    pub fn new(status: StatusCode, code: &str, msg: impl Into<String>) -> Self {
+        Self(status, ApiError::new(code, msg))
+    }
+    pub fn invalid(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, codes::INVALID, msg)
+    }
+    pub fn unavailable(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, codes::UNAVAILABLE, msg)
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (self.0, Json(self.1)).into_response()
+    }
+}
+
+impl From<anyhow::Error> for AppError {
+    fn from(e: anyhow::Error) -> Self {
+        tracing::error!(error = %format!("{e:#}"), "local api error");
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            codes::INTERNAL,
+            format!("{e:#}"),
+        )
+    }
+}
+
+impl From<control::ControlError> for AppError {
+    fn from(e: control::ControlError) -> Self {
+        match e {
+            control::ControlError::Api { status, error } => {
+                let s = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+                Self(s, error)
+            }
+            control::ControlError::NotSignedIn => Self::new(
+                StatusCode::CONFLICT,
+                codes::UNAUTHORIZED,
+                "agent is not signed in to a control plane",
+            ),
+            other => Self::new(
+                StatusCode::BAD_GATEWAY,
+                codes::UNAVAILABLE,
+                other.to_string(),
+            ),
+        }
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, AppError>;
+
+pub fn router(state: Shared, port: u16) -> Router {
+    let protected = Router::new()
+        .route("/v1/status", get(status))
+        .route("/v1/hardware", get(hardware))
+        .route("/v1/telemetry/latest", get(telemetry_latest))
+        .route("/v1/telemetry/history", get(telemetry_history))
+        .route("/v1/notifications", get(notifications))
+        .route("/v1/sharing", get(get_sharing).put(put_sharing))
+        .route("/v1/resources", get(resources))
+        .route("/v1/emergency-stop", post(emergency_stop))
+        .route("/v1/audit", get(audit))
+        .route("/v1/account/sign-in", post(sign_in))
+        .route("/v1/account/sign-out", post(sign_out))
+        .route("/v1/devices", get(list_devices))
+        .route("/v1/rooms", get(list_rooms).post(create_room))
+        .route("/v1/rooms/join", post(join_room))
+        .route("/v1/rooms/{room_id}/invites", post(create_invite))
+        .route("/v1/rooms/{room_id}/share-this-device", post(share_device))
+        .route(
+            "/v1/test/telemetry-override",
+            post(set_override).delete(clear_override),
+        )
+        .layer(middleware::from_fn_with_state((state.clone(), port), guard));
+    Router::new().merge(protected).with_state(state)
+}
+
+/// Bearer token (constant-time) + Host header must be loopback (blocks DNS rebinding).
+async fn guard(
+    State((state, port)): State<(Shared, u16)>,
+    headers: HeaderMap,
+    req: Request,
+    next: Next,
+) -> Response {
+    let host_ok = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|h| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}"));
+    if !host_ok {
+        return AppError::new(StatusCode::FORBIDDEN, codes::FORBIDDEN, "bad Host header")
+            .into_response();
+    }
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let ok: bool = presented
+        .as_bytes()
+        .ct_eq(state.api_token.as_bytes())
+        .into();
+    if !ok {
+        return AppError::new(
+            StatusCode::UNAUTHORIZED,
+            codes::UNAUTHORIZED,
+            "missing or invalid token",
+        )
+        .into_response();
+    }
+    next.run(req).await
+}
+
+async fn status(State(s): State<Shared>) -> ApiResult<StatusResponse> {
+    let c = s.control.read().clone();
+    Ok(Json(StatusResponse {
+        agent_version: env!("CARGO_PKG_VERSION").into(),
+        protocol_version: nc_core::PROTOCOL_VERSION.into(),
+        device_name: s.config.device_name.clone(),
+        device_id: c.device_id,
+        fingerprint: s.identity.fingerprint().to_hex(),
+        started_at: s.started_at,
+        uptime_s: (Utc::now() - s.started_at).num_seconds().max(0) as u64,
+        control_plane: ControlPlaneStatus {
+            url: c.url,
+            signed_in_as: c.account_email,
+            registered: c.device_id.is_some(),
+            connected: c.connected,
+            last_heartbeat_at: c.last_heartbeat_at,
+            last_error: c.last_error,
+        },
+        sandbox: SandboxStatus {
+            available: false,
+            engine_version: None,
+            gpu_runtime: false,
+            detail: Some("sandboxed execution arrives in Phase 3".into()),
+        },
+        fault_injection_enabled: s.fault_injection_enabled,
+    }))
+}
+
+async fn hardware(State(s): State<Shared>) -> ApiResult<HardwareResponse> {
+    Ok(Json(HardwareResponse {
+        inventory: s.inventory.read().clone(),
+    }))
+}
+
+async fn telemetry_latest(State(s): State<Shared>) -> ApiResult<TelemetryLatest> {
+    let live = s.live.read();
+    let l = live
+        .as_ref()
+        .ok_or_else(|| AppError::unavailable("first telemetry sample not taken yet"))?;
+    Ok(Json(TelemetryLatest {
+        sample: l.sample.clone(),
+        health: l.health.clone(),
+        capacity: l.capacity.clone(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    seconds: Option<u32>,
+}
+
+async fn telemetry_history(
+    State(s): State<Shared>,
+    Query(q): Query<HistoryQuery>,
+) -> ApiResult<TelemetryHistory> {
+    let h = s.history.read();
+    let cutoff = q
+        .seconds
+        .map(|sec| Utc::now() - chrono::Duration::seconds(i64::from(sec)));
+    let samples = h
+        .iter()
+        .filter(|x| cutoff.is_none_or(|c| x.at >= c))
+        .cloned()
+        .collect();
+    Ok(Json(TelemetryHistory { samples }))
+}
+
+async fn notifications(State(s): State<Shared>) -> ApiResult<Vec<crate::state::Notification>> {
+    Ok(Json(s.notifications.read().iter().rev().cloned().collect()))
+}
+
+async fn get_sharing(State(s): State<Shared>) -> ApiResult<SharingPolicy> {
+    Ok(Json(s.policy.read().clone()))
+}
+
+/// Owner changes sharing limits. Applies locally and immediately (the owner's copy wins).
+async fn put_sharing(
+    State(s): State<Shared>,
+    Json(mut p): Json<SharingPolicy>,
+) -> ApiResult<SharingPolicy> {
+    let current = s.policy.read().clone();
+    p.validate(&s.inventory.read())
+        .map_err(|e| AppError::invalid(e.to_string()))?;
+    p.version = current.version + 1;
+    s.db.save_policy(&p).await?;
+    *s.policy.write() = p.clone();
+    s.db
+        .audit("sharing.update", serde_json::json!({ "from_version": current.version, "to_version": p.version, "enabled": p.enabled }))
+        .await?;
+    tracing::info!(
+        version = p.version,
+        enabled = p.enabled,
+        "sharing policy updated"
+    );
+    // Revocation path: evict reservations that no longer fit (newest first).
+    let evict = {
+        let inv = s.inventory.read();
+        let live = s.live.read();
+        let util = s.utilization.read();
+        let ledger = s.ledger.lock();
+        let admission = live
+            .as_ref()
+            .map(|l| l.health.admission.clone())
+            .unwrap_or_else(nc_core::health::AdmissionPolicy::closed);
+        ledger.over_contribution(nc_resources::CapacityInputs {
+            inventory: &inv,
+            sample: live.as_ref().map(|l| &l.sample),
+            policy: &p,
+            admission: &admission,
+            utilized: &util,
+        })
+    };
+    if !evict.is_empty() {
+        s.notify(
+            nc_core::health::Severity::Warning,
+            format!(
+                "sharing reduced: {} workload(s) must stop or migrate",
+                evict.len()
+            ),
+        );
+        let mut ledger = s.ledger.lock();
+        for id in evict {
+            ledger.release(id);
+        }
+    }
+    Ok(Json(p))
+}
+
+async fn resources(State(s): State<Shared>) -> ApiResult<serde_json::Value> {
+    let live = s.live.read();
+    let l = live
+        .as_ref()
+        .ok_or_else(|| AppError::unavailable("no telemetry yet"))?;
+    let reservations: Vec<_> = s.ledger.lock().reservations().cloned().collect();
+    Ok(Json(
+        serde_json::json!({ "capacity": l.capacity, "reservations": reservations, "admission": l.health.admission }),
+    ))
+}
+
+/// Stop all remote workloads now and disable sharing. Works without the control plane.
+async fn emergency_stop(State(s): State<Shared>) -> ApiResult<EmergencyStopResponse> {
+    let mut p = s.policy.read().clone();
+    p.enabled = false;
+    p.version += 1;
+    s.db.save_policy(&p).await?;
+    *s.policy.write() = p;
+    let stopped = {
+        let mut ledger = s.ledger.lock();
+        let ids: Vec<_> = ledger.reservations().map(|r| r.id).collect();
+        for id in &ids {
+            ledger.release(*id);
+        }
+        ids.len() as u32
+    };
+    s.db.audit("emergency_stop", serde_json::json!({ "stopped": stopped }))
+        .await?;
+    s.notify(
+        nc_core::health::Severity::Critical,
+        "Emergency stop: sharing disabled, remote workloads stopped",
+    );
+    Ok(Json(EmergencyStopResponse {
+        stopped_workloads: stopped,
+        sharing_disabled: true,
+    }))
+}
+
+async fn audit(State(s): State<Shared>) -> ApiResult<Vec<AuditEntry>> {
+    Ok(Json(s.db.recent_audit(200).await?))
+}
+
+async fn sign_in(
+    State(s): State<Shared>,
+    Json(req): Json<SignInRequest>,
+) -> ApiResult<SignInResponse> {
+    Ok(Json(control::sign_in(&s, req).await?))
+}
+
+async fn sign_out(State(s): State<Shared>) -> Result<StatusCode, AppError> {
+    control::sign_out(&s).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_devices(State(s): State<Shared>) -> ApiResult<serde_json::Value> {
+    Ok(Json(control::user_get(&s, "/v1/devices").await?))
+}
+
+async fn list_rooms(State(s): State<Shared>) -> ApiResult<serde_json::Value> {
+    Ok(Json(control::user_get(&s, "/v1/rooms").await?))
+}
+
+async fn create_room(
+    State(s): State<Shared>,
+    Json(req): Json<CreateRoomRequest>,
+) -> ApiResult<serde_json::Value> {
+    let body = nc_api::control::CreateRoomRequest { name: req.name };
+    Ok(Json(control::user_post(&s, "/v1/rooms", &body).await?))
+}
+
+async fn join_room(
+    State(s): State<Shared>,
+    Json(req): Json<JoinRoomRequest>,
+) -> ApiResult<serde_json::Value> {
+    let body = nc_api::control::JoinRoomRequest {
+        code: req.invite_code,
+    };
+    Ok(Json(control::user_post(&s, "/v1/rooms/join", &body).await?))
+}
+
+async fn create_invite(
+    State(s): State<Shared>,
+    axum::extract::Path(room_id): axum::extract::Path<uuid::Uuid>,
+) -> ApiResult<serde_json::Value> {
+    Ok(Json(
+        control::user_post(
+            &s,
+            &format!("/v1/rooms/{room_id}/invites"),
+            &serde_json::json!({}),
+        )
+        .await?,
+    ))
+}
+
+async fn share_device(
+    State(s): State<Shared>,
+    axum::extract::Path(room_id): axum::extract::Path<uuid::Uuid>,
+) -> ApiResult<serde_json::Value> {
+    let device_id = s
+        .control
+        .read()
+        .device_id
+        .ok_or(control::ControlError::NotSignedIn)?;
+    let body = nc_api::control::AttachDeviceRequest { device_id };
+    let v = control::user_post(&s, &format!("/v1/rooms/{room_id}/devices"), &body).await?;
+    s.db.audit(
+        "room.share_device",
+        serde_json::json!({ "room_id": room_id }),
+    )
+    .await?;
+    Ok(Json(v))
+}
+
+async fn set_override(
+    State(s): State<Shared>,
+    Json(o): Json<nc_telemetry::SampleOverride>,
+) -> Result<StatusCode, AppError> {
+    if !s.fault_injection_enabled || !cfg!(feature = "fault-injection") {
+        return Err(AppError::new(
+            StatusCode::FORBIDDEN,
+            codes::FORBIDDEN,
+            "fault injection disabled (start agent with --enable-fault-injection)",
+        ));
+    }
+    s.db.audit(
+        "test.telemetry_override",
+        serde_json::to_value(&o).unwrap_or_default(),
+    )
+    .await?;
+    tracing::warn!(
+        ?o,
+        "telemetry override installed: samples are now partially SIMULATED"
+    );
+    *s.telemetry_override.lock() = if o.is_empty() { None } else { Some(o) };
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn clear_override(State(s): State<Shared>) -> Result<StatusCode, AppError> {
+    *s.telemetry_override.lock() = None;
+    Ok(StatusCode::NO_CONTENT)
+}

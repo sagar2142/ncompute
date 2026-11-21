@@ -1,0 +1,47 @@
+[package]
+name = "nc-control-plane"
+description = "Ncompute control plane: accounts, devices, rooms, leases, scheduling coordination, audit."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "nc-control-plane"
+path = "src/main.rs"
+
+[dependencies]
+nc-core.workspace = true
+nc-api.workspace = true
+nc-identity.workspace = true
+
+tokio.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+sqlx = { workspace = true, features = ["postgres"] }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+argon2.workspace = true
+blake3.workspace = true
+base64.workspace = true
+rand.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

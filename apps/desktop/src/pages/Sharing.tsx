@@ -1,0 +1,223 @@
+import { useEffect, useState } from "react";
+import { Button, Card, Field, Grid, inputClass, Notice, Page, Toggle } from "../components/ui";
+import { api, AgentError } from "../lib/api";
+import { bytes, GiB } from "../lib/format";
+import { useAgent } from "../lib/store";
+import type { SharingPolicy } from "../lib/types";
+
+const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const hhmm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+const toMin = (s: string) => {
+  const [h, m] = s.split(":").map(Number);
+  return (h ?? 0) * 60 + (m ?? 0);
+};
+
+export function Sharing() {
+  const { inventory, latest } = useAgent();
+  const [policy, setPolicy] = useState<SharingPolicy | null>(null);
+  const [saved, setSaved] = useState<SharingPolicy | null>(null);
+  const [msg, setMsg] = useState<{ tone: "info" | "error"; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    api.sharing().then((p) => {
+      setPolicy(p);
+      setSaved(p);
+    });
+  }, []);
+
+  if (!policy || !inventory) return <Page title="Resource sharing">Loading…</Page>;
+  const dirty = JSON.stringify(policy) !== JSON.stringify(saved);
+  const set = (f: (p: SharingPolicy) => void) =>
+    setPolicy((p) => {
+      const c = structuredClone(p!);
+      f(c);
+      return c;
+    });
+
+  const save = async () => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const p = await api.saveSharing(policy);
+      setPolicy(p);
+      setSaved(p);
+      setMsg({ tone: "info", text: `Saved (version ${p.version}). Limits apply on this computer immediately.` });
+    } catch (e) {
+      setMsg({ tone: "error", text: e instanceof AgentError ? e.message : String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stop = async () => {
+    if (!confirm("Stop all remote workloads now and turn sharing off?")) return;
+    const r = await api.emergencyStop();
+    const p = await api.sharing();
+    setPolicy(p);
+    setSaved(p);
+    setMsg({ tone: "info", text: `Emergency stop: ${r.stopped_workloads} workload(s) stopped, sharing disabled.` });
+  };
+
+  const memTotal = inventory.memory.total_bytes;
+  const admission = latest?.health.admission;
+
+  return (
+    <Page
+      title="Resource sharing"
+      subtitle="You decide what other members can use. Limits are enforced on this computer, even when it is offline."
+      actions={
+        <>
+          <Button variant="danger" onClick={stop}>Emergency stop</Button>
+          <Button variant="primary" onClick={save} disabled={!dirty || busy}>
+            {busy ? "Saving…" : "Save changes"}
+          </Button>
+        </>
+      }
+    >
+      {msg && <Notice tone={msg.tone === "error" ? "error" : "info"}>{msg.text}</Notice>}
+
+      <Card>
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <div className="text-[14px] font-semibold text-ink">Share this computer</div>
+            <div className="text-xs text-ink-2">
+              Off by default. While off, nothing runs here for anyone else, whatever the limits below say.
+            </div>
+          </div>
+          <Toggle label="Share this computer" checked={policy.enabled} onChange={(v) => set((p) => (p.enabled = v))} />
+        </div>
+        {admission && policy.enabled && !admission.allow_new_work && (
+          <div className="mt-3">
+            <Notice tone="warn">Hardware health is currently blocking new work on this computer. Your limits stay in place.</Notice>
+          </div>
+        )}
+      </Card>
+
+      <Grid cols={2}>
+        <Card title="CPU & memory">
+          <div className="flex flex-col gap-4">
+            <Field label={`CPU cores: ${policy.cpu.max_cores} of ${inventory.cpu.logical_cores}`}>
+              <input type="range" min={0} max={inventory.cpu.logical_cores} value={policy.cpu.max_cores} onChange={(e) => set((p) => (p.cpu.max_cores = +e.target.value))} className="accent-[var(--accent)]" />
+            </Field>
+            <Field label={`Maximum utilization of shared cores: ${policy.cpu.max_utilization_pct}%`} hint="Container CPU quota is scaled by this percentage.">
+              <input type="range" min={10} max={100} step={5} value={policy.cpu.max_utilization_pct} onChange={(e) => set((p) => (p.cpu.max_utilization_pct = +e.target.value))} className="accent-[var(--accent)]" />
+            </Field>
+            <Field label={`Memory: ${bytes(policy.memory.max_bytes)} of ${bytes(memTotal, 0)}`}>
+              <input type="range" min={0} max={Math.floor(memTotal / GiB)} value={Math.floor(policy.memory.max_bytes / GiB)} onChange={(e) => set((p) => (p.memory.max_bytes = +e.target.value * GiB))} className="accent-[var(--accent)]" />
+            </Field>
+            <Field label="Storage for artifacts & checkpoints (GiB)">
+              <input type="number" min={0} className={inputClass} value={Math.round(policy.storage.max_bytes / GiB)} onChange={(e) => set((p) => (p.storage.max_bytes = Math.max(0, +e.target.value) * GiB))} />
+            </Field>
+          </div>
+        </Card>
+
+        <Card title="GPUs">
+          {inventory.gpus.length === 0 ? (
+            <p className="text-xs text-ink-2">No NVIDIA GPU detected on this computer.</p>
+          ) : (
+            <div className="flex flex-col gap-4">
+              <div className="flex items-center justify-between">
+                <span className="text-[13px] text-ink">Allow GPU workloads</span>
+                <Toggle label="Allow GPU workloads" checked={policy.workloads.allow_gpu} onChange={(v) => set((p) => (p.workloads.allow_gpu = v))} />
+              </div>
+              {inventory.gpus.map((g) => {
+                const share = policy.gpus.find((x) => x.uuid === g.uuid);
+                const upsert = (f: (s: SharingPolicy["gpus"][number]) => void) =>
+                  set((p) => {
+                    let s = p.gpus.find((x) => x.uuid === g.uuid);
+                    if (!s) {
+                      s = { uuid: g.uuid, shared: false, max_vram_bytes: 0, max_power_w: null };
+                      p.gpus.push(s);
+                    }
+                    f(s);
+                  });
+                return (
+                  <div key={g.uuid} className="flex flex-col gap-3 rounded-md border border-line p-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[13px] font-medium text-ink">{g.name}</span>
+                      <Toggle label={`Share ${g.name}`} checked={!!share?.shared} onChange={(v) => upsert((s) => (s.shared = v))} />
+                    </div>
+                    <Field label={`VRAM: ${bytes(share?.max_vram_bytes ?? 0)} of ${bytes(g.vram_total_bytes, 0)}`}>
+                      <input type="range" min={0} max={g.vram_total_bytes} step={256 * 1024 * 1024} value={share?.max_vram_bytes ?? 0} onChange={(e) => upsert((s) => (s.max_vram_bytes = +e.target.value))} className="accent-[var(--accent)]" />
+                    </Field>
+                    <Field label="Power cap for Ncompute work (W)" hint={`Admission limit only; the driver limit (${g.power_limit_w ?? "—"} W) is never changed.`}>
+                      <input type="number" min={0} className={inputClass} placeholder="no cap" value={share?.max_power_w ?? ""} onChange={(e) => upsert((s) => (s.max_power_w = e.target.value === "" ? null : +e.target.value))} />
+                    </Field>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Card>
+      </Grid>
+
+      <Grid cols={2}>
+        <Card title="Thermal & power">
+          <div className="flex flex-col gap-4">
+            <Field label="Maximum GPU temperature (°C)" hint="Leave empty to use the GPU's own limits. A lower value makes Ncompute back off earlier.">
+              <input type="number" className={inputClass} placeholder="hardware limits" value={policy.thermal.max_gpu_temp_c ?? ""} onChange={(e) => set((p) => (p.thermal.max_gpu_temp_c = e.target.value === "" ? null : +e.target.value))} />
+            </Field>
+            <Field label="Maximum CPU temperature (°C)">
+              <input type="number" className={inputClass} placeholder="hardware limits" value={policy.thermal.max_cpu_temp_c ?? ""} onChange={(e) => set((p) => (p.thermal.max_cpu_temp_c = e.target.value === "" ? null : +e.target.value))} />
+            </Field>
+            <div className="flex items-center justify-between">
+              <span className="text-[13px] text-ink">Allow work while on battery</span>
+              <Toggle label="Allow on battery" checked={policy.power.allow_on_battery} onChange={(v) => set((p) => (p.power.allow_on_battery = v))} />
+            </div>
+            <Field label={`Stop below battery level: ${policy.power.min_battery_pct}%`}>
+              <input type="range" min={10} max={95} step={5} value={policy.power.min_battery_pct} onChange={(e) => set((p) => (p.power.min_battery_pct = +e.target.value))} className="accent-[var(--accent)]" />
+            </Field>
+          </div>
+        </Card>
+
+        <Card title="Availability & workloads">
+          <div className="flex flex-col gap-4">
+            <div>
+              <div className="mb-2 text-xs font-medium text-ink">Available hours (local time)</div>
+              {policy.availability.windows.length === 0 && <p className="mb-2 text-xs text-ink-2">Always available while sharing is on.</p>}
+              {policy.availability.windows.map((w, i) => (
+                <div key={i} className="mb-2 flex flex-wrap items-center gap-2">
+                  <div className="flex gap-1">
+                    {DAYS.map((d, di) => (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => set((p) => {
+                          const win = p.availability.windows[i]!;
+                          win.days = win.days.includes(di) ? win.days.filter((x) => x !== di) : [...win.days, di].sort();
+                        })}
+                        className={`h-7 w-9 rounded border text-[11px] ${w.days.includes(di) ? "border-accent bg-accent-soft text-ink" : "border-line-strong text-ink-2"}`}
+                      >
+                        {d}
+                      </button>
+                    ))}
+                  </div>
+                  <input type="time" className={inputClass} value={hhmm(w.start_minute)} onChange={(e) => set((p) => (p.availability.windows[i]!.start_minute = toMin(e.target.value)))} />
+                  <span className="text-xs text-ink-2">to</span>
+                  <input type="time" className={inputClass} value={hhmm(w.end_minute)} onChange={(e) => set((p) => (p.availability.windows[i]!.end_minute = toMin(e.target.value)))} />
+                  <Button variant="ghost" onClick={() => set((p) => p.availability.windows.splice(i, 1))}>Remove</Button>
+                </div>
+              ))}
+              <Button onClick={() => set((p) => p.availability.windows.push({ days: [0, 1, 2, 3, 4], start_minute: 22 * 60, end_minute: 7 * 60 }))}>Add window</Button>
+            </div>
+            <div className="flex items-center justify-between border-t border-line pt-3">
+              <div>
+                <div className="text-[13px] text-ink">Allow outbound network for workloads</div>
+                <div className="text-[11px] text-ink-3">Off: workloads run with no network at all.</div>
+              </div>
+              <Toggle label="Allow network" checked={policy.workloads.allow_network} onChange={(v) => set((p) => (p.workloads.allow_network = v))} />
+            </div>
+            <Field label="Allowed container images" hint="One per line. A trailing * matches any tag.">
+              <textarea
+                className={`${inputClass} h-20 py-1.5 font-mono text-xs`}
+                value={policy.workloads.allowed_images.join("\n")}
+                onChange={(e) => set((p) => (p.workloads.allowed_images = e.target.value.split("\n").map((x) => x.trim()).filter(Boolean)))}
+              />
+            </Field>
+          </div>
+        </Card>
+      </Grid>
+    </Page>
+  );
+}

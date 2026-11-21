@@ -1,0 +1,73 @@
+import { useEffect, useRef, useState } from "react";
+import { Button, Card, Empty, Grid, KV, Page, Stat } from "../components/ui";
+import { timedStatus } from "../lib/api";
+import { bytes } from "../lib/format";
+import { useAgent } from "../lib/store";
+
+function quantile(xs: number[], q: number): number {
+  if (!xs.length) return NaN;
+  const s = [...xs].sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.floor(q * s.length))]!;
+}
+
+/** Real measurements only. Every figure here is observed on this machine, now. */
+export function Performance() {
+  const { history } = useAgent();
+  const [lat, setLat] = useState<number[]>([]);
+  const [running, setRunning] = useState(false);
+  const stop = useRef(false);
+
+  const probe = async (n: number) => {
+    setRunning(true);
+    stop.current = false;
+    const out: number[] = [];
+    for (let i = 0; i < n && !stop.current; i++) {
+      try {
+        out.push((await timedStatus()).ms);
+      } catch {
+        break;
+      }
+    }
+    setLat(out);
+    setRunning(false);
+  };
+  useEffect(() => () => void (stop.current = true), []);
+
+  const agentCpu = history.map((s) => s.agent.cpu_pct);
+  const rss = history.length ? history[history.length - 1]!.agent.rss_bytes : null;
+  const lag = history.map((s) => s.sampler_lag_ms);
+  const fmt = (v: number, d = 2) => (Number.isFinite(v) ? v.toFixed(d) : "—");
+
+  return (
+    <Page title="Performance" subtitle="Measured overheads of the runtime on this computer. Nothing here is estimated.">
+      <Grid cols={4}>
+        <Stat label="Agent CPU (p50 over window)" value={`${fmt(quantile(agentCpu, 0.5))}%`} sub={`p95 ${fmt(quantile(agentCpu, 0.95))}% of one core · ${agentCpu.length} samples`} />
+        <Stat label="Agent memory" value={bytes(rss)} sub="resident set size" />
+        <Stat label="Sampler lag p95" value={`${fmt(quantile(lag, 0.95), 1)} ms`} sub="tick delay vs schedule" />
+        <Stat label="Local API p50" value={lat.length ? `${fmt(quantile(lat, 0.5))} ms` : "—"} sub={lat.length ? `p95 ${fmt(quantile(lat, 0.95))} · p99 ${fmt(quantile(lat, 0.99))} ms` : "run the probe below"} />
+      </Grid>
+      <Card title="Local API latency probe" aside={<Button onClick={() => probe(200)} disabled={running}>{running ? "Measuring…" : "Run 200 requests"}</Button>}>
+        {lat.length ? (
+          <KV
+            rows={[
+              ["Requests", lat.length],
+              ["p50 / p95 / p99", `${fmt(quantile(lat, 0.5))} / ${fmt(quantile(lat, 0.95))} / ${fmt(quantile(lat, 0.99))} ms`],
+              ["min / max", `${fmt(Math.min(...lat))} / ${fmt(Math.max(...lat))} ms`],
+              ["Path", "UI → Tauri IPC → loopback HTTP → agent → back (includes the UI's own overhead)"],
+            ]}
+          />
+        ) : (
+          <p className="text-xs text-ink-2">Measures the full round trip from this window to the local agent and back. The target is under 1 ms of agent-side overhead.</p>
+        )}
+      </Card>
+      <Grid cols={2}>
+        <Card title="Scheduler decisions">
+          <Empty title="No placement decisions yet">Placement decisions with per-candidate scores and filter reasons appear here once workloads are submitted.</Empty>
+        </Card>
+        <Card title="Migration overhead">
+          <Empty title="No migrations yet">Checkpoint creation, transfer, restore and total interruption times are recorded for each migration.</Empty>
+        </Card>
+      </Grid>
+    </Page>
+  );
+}

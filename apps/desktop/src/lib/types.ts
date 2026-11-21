@@ -1,0 +1,261 @@
+// TypeScript mirror of nc-core / nc-api JSON shapes. Keep in sync with
+// crates/nc-core/src/{hardware,health,resources,policy}.rs and crates/nc-api/src/*.rs.
+
+export type HealthState = "HEALTHY" | "WARM" | "THROTTLING" | "UNAVAILABLE" | "CRITICAL";
+export type Confidence = "none" | "low" | "medium" | "high";
+export type Severity = "info" | "warning" | "critical";
+
+export interface SensorStatus {
+  available: boolean;
+  source: string | null;
+  note: string | null;
+}
+
+export interface GpuThermalLimits {
+  slowdown_c: number | null;
+  shutdown_c: number | null;
+  target_c: number | null;
+  max_operating_c: number | null;
+}
+
+export interface GpuInfo {
+  index: number;
+  uuid: string;
+  name: string;
+  vendor: "nvidia";
+  vram_total_bytes: number;
+  compute_capability: { major: number; minor: number } | null;
+  driver_version: string | null;
+  cuda_driver_version: string | null;
+  pci_bus_id: string | null;
+  power_limit_w: number | null;
+  thermal_limits: GpuThermalLimits;
+  max_graphics_clock_mhz: number | null;
+  max_memory_clock_mhz: number | null;
+  fan_count: number | null;
+}
+
+export interface HardwareInventory {
+  collected_at: string;
+  os: { family: string; name: string; version: string | null; kernel: string | null; arch: string; hostname: string | null };
+  cpu: { brand: string; vendor: string; physical_cores: number | null; logical_cores: number; base_mhz: number | null };
+  memory: { total_bytes: number; swap_total_bytes: number };
+  gpus: GpuInfo[];
+  disks: { mount_point: string; file_system: string; total_bytes: number; available_bytes: number; removable: boolean; kind: string }[];
+  power: { has_battery: boolean };
+  sensors: Record<
+    "cpu_utilization" | "cpu_frequency" | "cpu_throttle" | "cpu_temperature" | "cpu_power" | "gpu" | "battery",
+    SensorStatus
+  >;
+}
+
+export interface GpuSample {
+  index: number;
+  uuid: string;
+  utilization_pct: number | null;
+  memory_utilization_pct: number | null;
+  vram_used_bytes: number | null;
+  vram_total_bytes: number | null;
+  temperature_c: number | null;
+  graphics_clock_mhz: number | null;
+  sm_clock_mhz: number | null;
+  memory_clock_mhz: number | null;
+  power_w: number | null;
+  power_limit_w: number | null;
+  fan_pct: number | null;
+  pstate: number | null;
+  throttle_reasons: string[];
+  error: string | null;
+}
+
+export interface TelemetrySample {
+  seq: number;
+  at: string;
+  interval_ms: number;
+  sampler_lag_ms: number;
+  cpu: {
+    utilization_pct: number;
+    per_core_pct: number[];
+    effective_mhz: number | null;
+    performance_limit_pct: number | null;
+    temperature_c: number | null;
+    temperature_source: string | null;
+    temperature_crit_c: number | null;
+    power_w: number | null;
+    throttle_events: number | null;
+    load_avg_1m: number | null;
+  };
+  memory: { total_bytes: number; used_bytes: number; available_bytes: number; swap_total_bytes: number; swap_used_bytes: number };
+  gpus: GpuSample[];
+  power: { battery_present: boolean; on_ac: boolean | null; battery_pct: number | null; battery_saver: boolean | null };
+  thermal_zones: { name: string; temperature_c: number; passive_limit_pct: number | null }[];
+  storage: { data_volume_total_bytes: number; data_volume_available_bytes: number };
+  agent: { cpu_pct: number; rss_bytes: number };
+  simulated_fields?: string[];
+}
+
+export type Subsystem =
+  | { kind: "cpu" }
+  | { kind: "gpu"; index: number; uuid: string }
+  | { kind: "memory" }
+  | { kind: "power" }
+  | { kind: "agent" };
+
+export interface SubsystemHealth {
+  subsystem: Subsystem;
+  state: HealthState;
+  confidence: Confidence;
+  raw_state: HealthState;
+  since: string;
+  reasons: string[];
+  metric: number | null;
+  limits: { warm_c: number; throttling_c: number; critical_c: number; basis: string } | null;
+  seconds_to_critical: number | null;
+}
+
+export interface AdmissionPolicy {
+  allow_new_work: boolean;
+  max_fraction_of_contribution: number;
+  only_checkpointable: boolean;
+  max_new_job_minutes: number | null;
+  concurrency_reduction: number;
+  blocked_gpus: number[];
+}
+
+export interface HealthReport {
+  at: string;
+  overall: HealthState;
+  overall_confidence: Confidence;
+  subsystems: SubsystemHealth[];
+  admission: AdmissionPolicy;
+}
+
+export interface Layers {
+  physical: number;
+  available: number;
+  contributed: number;
+  reserved: number;
+  utilized: number;
+}
+
+export interface GpuCapacity {
+  index: number;
+  uuid: string;
+  name: string;
+  shared: boolean;
+  slot: Layers;
+  vram_bytes: Layers;
+}
+
+export interface CapacityView {
+  cpu_millicores: Layers;
+  memory_bytes: Layers;
+  storage_bytes: Layers;
+  gpus: GpuCapacity[];
+}
+
+export interface TelemetryLatest {
+  sample: TelemetrySample;
+  health: HealthReport;
+  capacity: CapacityView;
+}
+
+export interface AvailabilityWindow {
+  days: number[];
+  start_minute: number;
+  end_minute: number;
+}
+
+export interface SharingPolicy {
+  version: number;
+  enabled: boolean;
+  cpu: { max_cores: number; max_utilization_pct: number };
+  memory: { max_bytes: number };
+  gpus: { uuid: string; shared: boolean; max_vram_bytes: number; max_power_w: number | null }[];
+  storage: { max_bytes: number };
+  network: { max_upload_mbps: number | null; allow_relay: boolean };
+  thermal: { max_cpu_temp_c: number | null; max_gpu_temp_c: number | null };
+  power: { allow_on_battery: boolean; min_battery_pct: number };
+  availability: { windows: AvailabilityWindow[] };
+  workloads: { allow_gpu: boolean; allow_network: boolean; allowed_images: string[] };
+}
+
+export interface StatusResponse {
+  agent_version: string;
+  protocol_version: string;
+  device_name: string;
+  device_id: string | null;
+  fingerprint: string;
+  started_at: string;
+  uptime_s: number;
+  control_plane: {
+    url: string | null;
+    signed_in_as: string | null;
+    registered: boolean;
+    connected: boolean;
+    last_heartbeat_at: string | null;
+    last_error: string | null;
+  };
+  sandbox: { available: boolean; engine_version: string | null; gpu_runtime: boolean; detail: string | null };
+  fault_injection_enabled: boolean;
+}
+
+export interface Notification {
+  at: string;
+  severity: Severity;
+  message: string;
+}
+
+export interface AuditEntry {
+  seq: number;
+  at: string;
+  action: string;
+  detail: unknown;
+}
+
+export interface TelemetrySummary {
+  cpu_utilization_pct: number;
+  cpu_temperature_c: number | null;
+  memory_used_bytes: number;
+  memory_total_bytes: number;
+  gpus: { index: number; uuid: string; utilization_pct: number | null; temperature_c: number | null; vram_used_bytes: number | null; vram_total_bytes: number | null; power_w: number | null }[];
+  on_ac: boolean | null;
+  battery_pct: number | null;
+  simulated: boolean;
+}
+
+export interface DeviceView {
+  id: string;
+  owner_id: string;
+  owner_email: string;
+  name: string;
+  fingerprint: string;
+  os: string;
+  arch: string;
+  agent_version: string;
+  registered_at: string;
+  last_seen_at: string | null;
+  online: boolean;
+  revoked: boolean;
+  health: HealthState | null;
+  capacity: CapacityView | null;
+  summary: TelemetrySummary | null;
+  inventory: HardwareInventory | null;
+}
+
+export type RoomRole = "owner" | "admin" | "member" | "viewer";
+
+export interface RoomView {
+  id: string;
+  name: string;
+  owner_id: string;
+  my_role: RoomRole;
+  created_at: string;
+  members: { account_id: string; email: string; display_name: string; role: RoomRole }[];
+  devices: DeviceView[];
+}
+
+export interface ApiErrorBody {
+  code: string;
+  message: string;
+}

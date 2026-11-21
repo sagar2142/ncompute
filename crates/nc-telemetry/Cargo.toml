@@ -1,0 +1,27 @@
+[package]
+name = "nc-telemetry"
+description = "Hardware discovery and real telemetry sampling (sysinfo, NVML, Windows PDH, Linux sysfs)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nc-core.workspace = true
+chrono.workspace = true
+serde.workspace = true
+sysinfo.workspace = true
+nvml-wrapper.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_System_Performance",
+  "Win32_System_Power",
+] }
+
+[lints]
+workspace = true

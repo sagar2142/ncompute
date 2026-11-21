@@ -1,0 +1,53 @@
+# Rust
+/target/
+**/target/
+*.pdb
+
+# Node / frontend
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Tauri
+apps/desktop/src-tauri/gen/schemas/
+apps/desktop/src-tauri/target/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+
+# Native builds
+native/**/build/
+*.obj
+*.o
+*.lib
+*.a
+*.exp
+
+# Local runtime state (never commit device keys, databases or checkpoints)
+.ncompute/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.pem
+*.key
+*.p12
+.env
+.env.*
+!.env.example
+
+# Benchmark raw output (summaries are committed under docs/benchmarks/)
+bench-out/
+
+# Editors / OS
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.DS_Store
+Thumbs.db

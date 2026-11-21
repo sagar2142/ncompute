@@ -1,0 +1,23 @@
+# Roadmap
+
+Each phase ships only when it compiles, its automated tests pass, its limitations are documented in
+`capabilities.md`, and benchmarks that apply are recorded in `benchmarks/`.
+
+| Phase | Scope | Status |
+|---|---|---|
+| 0 | Monorepo, architecture docs, ADRs, threat model, test strategy, CI | ✅ done |
+| 1 | Desktop app, Rust control plane, node agent, hardware discovery, real telemetry, health engine, resource ledger, sharing policy | ✅ done (see benchmarks/phase-1.md) |
+| 2 | Device identity ✅, authentication ✅, compute rooms ✅, secure direct networking (QUIC fabric, pinned mTLS, NAT traversal) ⏳ | in progress |
+| 3 | Remote CPU workloads in isolated workers (nc-executor, leases + fencing) | planned |
+| 4 | Resource-aware multi-device scheduling | planned |
+| 5 | Distributed CPU computing and result aggregation | planned |
+| 6 | CUDA/PyTorch GPU workers; native C++/CUDA where beneficial | planned |
+| 7 | Checkpointing (CAS, manifests, PyTorch adapter) | planned |
+| 8 | Manual workload migration (durable state machine) | planned |
+| 9 | Network-aware scheduling, transfer optimization | planned |
+| 10 | Temperature-aware load balancing | planned |
+| 11 | Automatic migration from resource pressure | planned |
+| 12 | Distributed object memory, advanced distributed AI | planned |
+
+Device B for the first real two-network test: **Linux with an NVIDIA GPU**
+(runbook: `runbooks/two-device-test.md`, written when Phase 8 lands).

@@ -1,0 +1,163 @@
+// Peer data-plane protocol (agent <-> agent over QUIC, ALPN "nc/1").
+// Compatibility rules: add fields only; never renumber or retype; reserve removed tags.
+// See docs/architecture/02-protocols.md.
+syntax = "proto3";
+
+package ncompute.v1;
+
+// ---------------------------------------------------------------- stream routing
+
+enum Channel {
+  CHANNEL_UNSPECIFIED = 0;
+  CHANNEL_CONTROL = 1;
+  CHANNEL_DISPATCH = 2;
+  CHANNEL_TELEMETRY = 3;
+  CHANNEL_ARTIFACT = 4;
+  CHANNEL_CHECKPOINT = 5;
+}
+
+// First frame on every stream.
+message StreamHello {
+  Channel channel = 1;
+  uint64 request_id = 2;
+  // Sender's agent protocol version (semver string) for diagnostics.
+  string agent_version = 3;
+}
+
+// ---------------------------------------------------------------- control channel
+
+message Envelope {
+  uint64 request_id = 1;
+  oneof body {
+    Ping ping = 10;
+    Pong pong = 11;
+    CapabilityQuery capability_query = 12;
+    CapabilityReport capability_report = 13;
+    ErrorReply error = 14;
+    // Dispatch
+    DispatchRequest dispatch_request = 20;
+    DispatchAccepted dispatch_accepted = 21;
+    TaskEvent task_event = 22;
+    // Transfer
+    TransferOffer transfer_offer = 30;
+    TransferWant transfer_want = 31;
+    ChunkHeader chunk_header = 32;
+    TransferDone transfer_done = 33;
+  }
+}
+
+message Ping { uint64 sent_unix_nanos = 1; }
+message Pong { uint64 echo_unix_nanos = 1; }
+
+message ErrorReply {
+  string code = 1;      // machine-readable, e.g. "STALE_EPOCH", "UNAUTHORIZED", "UNSUPPORTED"
+  string message = 2;
+}
+
+message CapabilityQuery {}
+
+message CapabilityReport {
+  uint32 cpu_logical = 1;
+  uint64 schedulable_memory_bytes = 2;
+  uint64 schedulable_cpu_millicores = 3;
+  repeated GpuCapability gpus = 4;
+  string health = 5;    // HEALTHY | WARM | THROTTLING | CRITICAL | UNAVAILABLE
+}
+
+message GpuCapability {
+  string uuid = 1;
+  string name = 2;
+  uint32 compute_major = 3;
+  uint32 compute_minor = 4;
+  uint64 schedulable_vram_bytes = 5;
+}
+
+// ---------------------------------------------------------------- heartbeat datagrams
+
+// Sent as a QUIC datagram (unreliable). Fixed small size.
+message HeartbeatDatagram {
+  uint64 seq = 1;
+  uint64 sent_unix_nanos = 2;
+  bool is_echo = 3;           // true when reflecting a peer's probe
+  uint64 echo_seq = 4;
+}
+
+// ---------------------------------------------------------------- dispatch
+
+message DispatchRequest {
+  string job_id = 1;          // UUID
+  uint64 execution_epoch = 2; // fencing token from the control plane
+  bytes job_spec_json = 3;    // nc_core::job::JobSpec, JSON (kept in sync with control API)
+  bytes input_manifest_hash = 4;
+  bytes restore_manifest_hash = 5; // empty when not restoring
+}
+
+message DispatchAccepted {
+  string job_id = 1;
+  uint64 execution_epoch = 2;
+}
+
+message TaskEvent {
+  string job_id = 1;
+  uint64 execution_epoch = 2;
+  oneof event {
+    Progress progress = 10;
+    LogLine log = 11;
+    Exited exited = 12;
+  }
+}
+
+message Progress {
+  double fraction = 1;  // 0..1, workload-reported
+  uint64 step = 2;
+  string message = 3;
+}
+
+message LogLine {
+  bool stderr = 1;
+  string line = 2;
+}
+
+message Exited {
+  int64 exit_code = 1;
+  bool oom_killed = 2;
+  string reason = 3;
+}
+
+// ---------------------------------------------------------------- transfer
+
+enum TransferKind {
+  TRANSFER_KIND_UNSPECIFIED = 0;
+  TRANSFER_KIND_ARTIFACT = 1;
+  TRANSFER_KIND_CHECKPOINT = 2;
+}
+
+message TransferOffer {
+  TransferKind kind = 1;
+  bytes manifest_hash = 2;   // BLAKE3, 32 bytes
+  bytes manifest_bytes = 3;  // canonical JSON manifest; receiver verifies hash
+  string job_id = 4;
+  uint64 execution_epoch = 5;
+}
+
+message TransferWant {
+  repeated bytes chunk_hashes = 1;
+}
+
+enum Compression {
+  COMPRESSION_NONE = 0;
+  COMPRESSION_ZSTD = 1;
+}
+
+// Followed on the stream by exactly `stored_len` raw bytes.
+message ChunkHeader {
+  bytes hash = 1;
+  uint64 raw_len = 2;
+  uint64 stored_len = 3;
+  Compression compression = 4;
+}
+
+message TransferDone {
+  uint32 stored = 1;
+  repeated bytes rejected = 2;
+}

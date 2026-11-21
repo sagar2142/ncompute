@@ -1,0 +1,45 @@
+# Ownership map. Team handles map to the Ncompute GitHub organization once the
+# repository is hosted. Every path must have an owning team; reviews from the
+# owning team are required for merge (see CONTRIBUTING.md).
+
+*                                   @ncompute/platform-leads
+
+# Architecture & decisions
+/docs/architecture/                 @ncompute/platform-leads
+/docs/adr/                          @ncompute/platform-leads
+/docs/security/                     @ncompute/security
+
+# Shared contracts — changes here are API changes
+/proto/                             @ncompute/platform-leads @ncompute/runtime
+/crates/nc-core/                    @ncompute/platform-leads
+/crates/nc-api/                     @ncompute/control-plane @ncompute/runtime
+
+# Runtime (node agent + data plane)
+/services/nc-agent/                 @ncompute/runtime
+/crates/nc-telemetry/               @ncompute/runtime
+/crates/nc-health/                  @ncompute/runtime
+/crates/nc-resources/               @ncompute/runtime
+/crates/nc-executor/                @ncompute/runtime @ncompute/security
+/crates/nc-transport/               @ncompute/networking
+/crates/nc-identity/                @ncompute/security @ncompute/networking
+/crates/nc-cas/                     @ncompute/storage
+/crates/nc-checkpoint/              @ncompute/storage @ncompute/runtime
+/crates/nc-migration/               @ncompute/runtime
+/crates/nc-scheduler/               @ncompute/scheduling
+
+# Control plane
+/services/nc-control-plane/         @ncompute/control-plane
+/services/nc-control-plane/migrations/  @ncompute/control-plane @ncompute/platform-leads
+
+# Native & AI
+/native/                            @ncompute/accelerators
+/python/                            @ncompute/ai-runtime
+/deploy/docker/                     @ncompute/accelerators @ncompute/security
+
+# Desktop
+/apps/desktop/                      @ncompute/desktop
+
+# Build & CI
+/.github/                           @ncompute/platform-leads
+/Cargo.toml                         @ncompute/platform-leads
+/deny.toml                          @ncompute/security

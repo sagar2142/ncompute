@@ -1,0 +1,19 @@
+Copyright (c) 2026 Ncompute. All rights reserved.
+
+This software and its source code, documentation, and associated files (the
+"Software") are proprietary and confidential to Ncompute.
+
+No license, express or implied, is granted to any person to use, copy, modify,
+merge, publish, distribute, sublicense, or sell copies of the Software, except
+under a separate written agreement signed by an authorized representative of
+Ncompute.
+
+Unauthorized copying of the Software, via any medium, is strictly prohibited.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL NCOMPUTE BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM THE SOFTWARE.
+
+Third-party components are distributed under their own licenses. See
+THIRD_PARTY_NOTICES.md (generated at release time by `cargo deny` / `cargo about`).

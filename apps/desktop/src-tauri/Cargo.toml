@@ -1,0 +1,27 @@
+[package]
+name = "nc-desktop"
+description = "Ncompute desktop app shell (Tauri 2). UI only; talks exclusively to the local agent."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "nc_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+nc-api.workspace = true
+tauri = { version = "2", features = [] }
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+directories.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

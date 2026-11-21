@@ -1,0 +1,26 @@
+# Local development dependencies.
+#   docker compose -f deploy/compose/dev.yml up -d postgres
+# Control plane:  NC_DATABASE_URL=postgres://ncompute:ncompute@localhost:55432/ncompute
+# Tests:          NC_TEST_DATABASE_URL=postgres://ncompute:ncompute@localhost:55432/ncompute
+name: ncompute-dev
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: ncompute-postgres
+    environment:
+      POSTGRES_USER: ncompute
+      POSTGRES_PASSWORD: ncompute   # local development only
+      POSTGRES_DB: ncompute
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - ncompute-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ncompute"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  ncompute-pg:

@@ -1,0 +1,121 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "services/*", "apps/desktop/src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "LicenseRef-Ncompute-Proprietary"
+publish = false
+
+[workspace.dependencies]
+# internal
+nc-core = { path = "crates/nc-core" }
+nc-api = { path = "crates/nc-api" }
+nc-telemetry = { path = "crates/nc-telemetry" }
+nc-health = { path = "crates/nc-health" }
+nc-resources = { path = "crates/nc-resources" }
+nc-identity = { path = "crates/nc-identity" }
+
+# async / runtime
+tokio = { version = "1.41", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+parking_lot = "0.12"
+
+# web / api
+axum = "0.8"
+tower-http = { version = "0.6", features = ["trace", "cors"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# data
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "macros", "migrate", "uuid", "chrono", "json"] }
+
+# observability / errors
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+thiserror = "2"
+anyhow = "1"
+
+# hardware
+sysinfo = { version = "0.33", default-features = false, features = ["system", "disk", "network"] }
+nvml-wrapper = "0.10"
+windows-sys = "0.59"
+
+# networking / crypto
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+ring = "0.17"
+argon2 = "0.5"
+subtle = "2"
+rand = "0.8"
+hex = "0.4"
+base64 = "0.22"
+
+# storage
+blake3 = "1"
+
+# execution
+
+# cli / config
+clap = { version = "4", features = ["derive", "env"] }
+directories = "5"
+
+# Planned for upcoming phases (uncomment as each crate starts using them,
+# so the workspace builds without unused-dependency warnings):
+# nc-proto = { path = "crates/nc-proto" }
+# nc-transport = { path = "crates/nc-transport" }
+# nc-scheduler = { path = "crates/nc-scheduler" }
+# nc-cas = { path = "crates/nc-cas" }
+# nc-checkpoint = { path = "crates/nc-checkpoint" }
+# nc-migration = { path = "crates/nc-migration" }
+# nc-executor = { path = "crates/nc-executor" }
+# nc-native = { path = "crates/nc-native" }
+# futures = "0.3"
+# async-trait = "0.1"
+# bytes = "1"
+# tower = { version = "0.5", features = ["util"] }
+# quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+# rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+# zstd = "0.13"
+# fastcdc = "3"
+# prost = "0.13"
+# prost-build = "0.13"
+# bollard = "0.18"
+# criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+# testing / benches
+proptest = "1"
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "allow"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+print_stdout = "warn"
+
+# Keep target/ small: this repo is developed on machines with limited disk.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.bench]
+debug = false

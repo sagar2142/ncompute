@@ -1,0 +1,115 @@
+//! Shared agent state. Readers (API handlers) take short `parking_lot` locks; the telemetry
+//! thread is the only writer of telemetry fields.
+
+use crate::config::AgentConfig;
+use crate::db::Db;
+use chrono::{DateTime, Utc};
+use nc_core::hardware::{HardwareInventory, TelemetrySample};
+use nc_core::health::{HealthAction, HealthReport, Severity};
+use nc_core::policy::SharingPolicy;
+use nc_core::resources::CapacityView;
+use nc_identity::DeviceIdentity;
+use nc_resources::{ResourceLedger, Utilization};
+use nc_telemetry::SampleOverride;
+use parking_lot::{Mutex, RwLock};
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Notification {
+    pub at: DateTime<Utc>,
+    pub severity: Severity,
+    pub message: String,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ControlState {
+    pub url: Option<String>,
+    pub account_email: Option<String>,
+    pub session_token: Option<String>,
+    pub device_id: Option<nc_core::DeviceId>,
+    pub device_token: Option<String>,
+    pub device_token_expires: Option<DateTime<Utc>>,
+    pub connected: bool,
+    pub last_heartbeat_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct Live {
+    pub sample: TelemetrySample,
+    pub health: HealthReport,
+    pub capacity: CapacityView,
+}
+
+pub struct AppState {
+    pub config: AgentConfig,
+    pub started_at: DateTime<Utc>,
+    pub api_token: String,
+    pub identity: DeviceIdentity,
+    pub db: Db,
+    pub inventory: RwLock<HardwareInventory>,
+    pub live: RwLock<Option<Live>>,
+    pub history: RwLock<VecDeque<TelemetrySample>>,
+    pub policy: RwLock<SharingPolicy>,
+    pub ledger: Mutex<ResourceLedger>,
+    pub utilization: RwLock<Utilization>,
+    pub notifications: RwLock<VecDeque<Notification>>,
+    pub control: RwLock<ControlState>,
+    pub fault_injection_enabled: bool,
+    pub telemetry_override: Mutex<Option<SampleOverride>>,
+    pub shutdown: AtomicBool,
+}
+
+pub type Shared = Arc<AppState>;
+
+const MAX_NOTIFICATIONS: usize = 200;
+
+impl AppState {
+    pub fn notify(&self, severity: Severity, message: impl Into<String>) {
+        let n = Notification {
+            at: Utc::now(),
+            severity,
+            message: message.into(),
+        };
+        match severity {
+            Severity::Critical => tracing::error!(message = %n.message, "health"),
+            Severity::Warning => tracing::warn!(message = %n.message, "health"),
+            Severity::Info => tracing::info!(message = %n.message, "health"),
+        }
+        let mut q = self.notifications.write();
+        q.push_back(n);
+        while q.len() > MAX_NOTIFICATIONS {
+            q.pop_front();
+        }
+    }
+
+    /// Handle actions emitted by the health engine. Workload-affecting actions are routed
+    /// to the executor once it exists (Phase 3); until then they are surfaced and audited.
+    pub fn apply_health_actions(&self, actions: &[HealthAction]) {
+        for a in actions {
+            match a {
+                HealthAction::Notify { severity, message } => {
+                    self.notify(*severity, message.clone())
+                }
+                HealthAction::StopWorkloads { subsystem, reason } => {
+                    self.db.audit_blocking(
+                        "health.stop_workloads",
+                        serde_json::json!({ "subsystem": subsystem.to_string(), "reason": reason }),
+                    );
+                }
+                HealthAction::EvaluateMigration { subsystem, urgency } => {
+                    tracing::info!(%subsystem, ?urgency, "health engine requests migration evaluation");
+                }
+                HealthAction::EvaluateCheckpoint { subsystem } => {
+                    tracing::info!(%subsystem, "health engine requests checkpoint evaluation");
+                }
+                HealthAction::ReduceConcurrency { by } => {
+                    tracing::info!(by, "health engine requests reduced concurrency");
+                }
+            }
+        }
+    }
+}
