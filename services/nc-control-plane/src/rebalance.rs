@@ -279,8 +279,20 @@ async fn consider_inner(
     let safety = det.trigger.is_safety();
 
     // 1. Destination: hard filters (incl. ≥ 10 °C headroom), source excluded.
+    // The move ships a fresh checkpoint from the source; CDC dedup means a device holding the
+    // previous one already has most of it.
     let mut tx = s.pool.begin().await?;
-    let mut candidates = crate::placement::load_candidates(&mut tx, s, j.room, &j.spec).await?;
+    let mut data = crate::placement::checkpoint_data(&mut tx, j.id)
+        .await?
+        .unwrap_or(crate::placement::DataSource {
+            holders: Vec::new(),
+            bytes: 0,
+        });
+    if !data.holders.contains(&j.holder) {
+        data.holders.push(j.holder);
+    }
+    let mut candidates =
+        crate::placement::load_candidates(&mut tx, s, j.room, &j.spec, Some(&data)).await?;
     tx.commit().await?;
     if !safety {
         // Moving for speed onto a device that is itself warming would invite ping-pong.
@@ -292,7 +304,7 @@ async fn consider_inner(
             spec: &j.spec,
             excluded: &excluded,
             submitter_device: None,
-            input_bytes: 0,
+            input_bytes: data.bytes,
         },
         &candidates,
     );
@@ -363,12 +375,9 @@ async fn consider_inner(
 
     // 3. Benefit model.
     let ckpt = sqlx::query(
-        "SELECT c.size_bytes, c.meta,
-                EXISTS (SELECT 1 FROM checkpoint_replicas cr WHERE cr.checkpoint_id = c.id AND cr.device_id = $2)
-         FROM checkpoints c WHERE c.job_id = $1 ORDER BY c.created_at DESC LIMIT 1",
+        "SELECT c.size_bytes, c.meta FROM checkpoints c WHERE c.job_id = $1 ORDER BY c.created_at DESC LIMIT 1",
     )
     .bind(j.id)
-    .bind(dest.0)
     .fetch_optional(&s.pool)
     .await?;
     let (checkpoint_s, checkpoint_basis, transfer_s, transfer_basis) = match &ckpt {
@@ -383,26 +392,7 @@ async fn consider_inner(
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0);
             let size = r.get::<i64, _>(0).max(0) as u64;
-            let on_dest: bool = r.get(2);
-            let (t, tb) = if on_dest {
-                (
-                    0.0,
-                    "latest checkpoint already replicated to the destination".to_string(),
-                )
-            } else {
-                // Phase 9 replaces this with measured peer links.
-                let link = LinkEstimate {
-                    rtt_ms: 100.0,
-                    ..LinkEstimate::LOCAL
-                };
-                (
-                    link.transfer_seconds(size, 3, nc_scheduler::FALLBACK_MBPS),
-                    format!(
-                        "{size} B at an assumed {} Mbit/s, 3 × 100 ms RTT (no measured peer link yet)",
-                        nc_scheduler::FALLBACK_MBPS
-                    ),
-                )
-            };
+            let (t, tb) = transfer_estimate(dest_c, size);
             if ms > 0.0 {
                 (
                     ms / 1000.0,
@@ -581,4 +571,46 @@ async fn record(s: &AppState, j: &RunningJob, det: &Detected, o: Outcome) -> any
     .execute(&s.pool)
     .await?;
     Ok(())
+}
+
+/// Seconds to get a checkpoint of `size` bytes to the destination, and how that was estimated.
+fn transfer_estimate(dest: Option<&nc_scheduler::Candidate>, size: u64) -> (f64, String) {
+    let fb = nc_scheduler::FALLBACK_MBPS;
+    match dest {
+        Some(c) if c.holds_inputs => (
+            0.0,
+            "latest checkpoint already replicated to the destination".to_string(),
+        ),
+        Some(c) => match c.link {
+            Some(l) if l.throughput_mbps.is_some() => (
+                l.transfer_seconds(size, 3, fb),
+                format!(
+                    "{size} B over the measured link: {:.0} Mbit/s, {:.1} ms RTT",
+                    l.throughput_mbps.unwrap_or(fb),
+                    l.rtt_ms
+                ),
+            ),
+            Some(l) => (
+                l.transfer_seconds(size, 3, fb),
+                format!(
+                    "{size} B: measured RTT {:.1} ms, assumed {fb} Mbit/s (no throughput sample yet)",
+                    l.rtt_ms
+                ),
+            ),
+            None => fallback_transfer(size),
+        },
+        None => fallback_transfer(size),
+    }
+}
+
+fn fallback_transfer(size: u64) -> (f64, String) {
+    let fb = nc_scheduler::FALLBACK_MBPS;
+    let link = LinkEstimate {
+        rtt_ms: 100.0,
+        ..LinkEstimate::LOCAL
+    };
+    (
+        link.transfer_seconds(size, 3, fb),
+        format!("{size} B at an assumed {fb} Mbit/s, 3 × 100 ms RTT (link not measured)"),
+    )
 }

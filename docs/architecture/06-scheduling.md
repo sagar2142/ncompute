@@ -76,6 +76,13 @@ calibration), with confidence lowered accordingly.
 `score = ECT × (1 + thermal_penalty + utilization_penalty + reliability_penalty + confidence_penalty − preference_bonus)`.
 Lower is better. Each term is reported.
 
+**Network-aware transfer term (Phase 9).** The data a job needs is its newest checkpoint
+(re-grants, migrations). A candidate holding a replica pays no transfer. Otherwise the
+transfer term uses the best link from any holder to the candidate as measured by the
+candidate's probes and transfers (heartbeat `links`). Only unmeasured links fall back to
+20 Mbit/s and 100 ms RTT, and each score records whether its link was measured
+(`link_measured`). The rebalancer's transfer cost uses the same link.
+
 **Temperature-aware placement (Phase 10).** Heartbeats carry each subsystem's distance to
 its critical threshold (`headroom = critical − current`, CPU plus the GPU the job would
 get). A device with < 10 °C of headroom is filtered out ("thermal headroom 6 °C < 10 °C to

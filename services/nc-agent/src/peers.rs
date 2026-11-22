@@ -1,14 +1,18 @@
 //! Peer fabric lifecycle: start the QUIC endpoint once the device has an id, advertise
-//! candidates in heartbeats, pin exactly the peers the control plane authorizes, and keep
-//! connections up (lower DeviceId dials).
+//! candidates in heartbeats, pin exactly the peers the control plane authorizes, keep
+//! connections up (lower DeviceId dials), and measure links (bandwidth probes).
 
 use crate::state::Shared;
-use nc_api::control::PeerView;
+use nc_api::control::{LinkReport, PeerView};
+use nc_core::DeviceId;
+use nc_core::net::LinkEstimate;
 use nc_identity::Fingerprint;
 use nc_transport::{Fabric, PeerInfo};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// Start the fabric if registered and not yet running.
@@ -21,9 +25,7 @@ fn ensure_fabric(s: &Shared) -> anyhow::Result<Option<Arc<Fabric>>> {
     };
     let bind: SocketAddr = s.config.quic_bind.parse()?;
     let fabric = Fabric::bind(s.identity.clone(), device_id, bind)?;
-    fabric.spawn_accept(Arc::new(crate::transfer::TransferServer {
-        cas: s.cas.clone(),
-    }));
+    fabric.spawn_accept(Arc::new(nc_transfer::TransferServer::new(s.cas.clone())));
     tracing::info!(addr = %fabric.local_addr()?, "peer fabric listening (QUIC)");
     *s.fabric.write() = Some(fabric.clone());
     Ok(Some(fabric))
@@ -96,21 +98,76 @@ pub fn apply(s: &Shared, peers: &[PeerView]) {
     }
 }
 
-/// Background: start the fabric as soon as the device is registered.
+/// Bytes per bandwidth probe. Small enough to cost little (4 MiB per peer per 15 min),
+/// large enough that the result reflects bandwidth rather than round-trip time.
+pub const PROBE_BYTES: u32 = 4 << 20;
+/// Re-measure each link this often.
+pub const PROBE_EVERY: Duration = Duration::from_secs(15 * 60);
+
+/// Background: start the fabric once the device is registered, then measure links. Probes
+/// run one at a time, only while this device shares compute (it is then a possible
+/// destination), at artifact priority, and the serving side rate-limits them.
 pub async fn maintain(s: Shared, cancel: CancellationToken) {
-    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut probed: HashMap<DeviceId, Instant> = HashMap::new();
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = tick.tick() => {}
         }
-        match ensure_fabric(&s) {
-            Ok(Some(_)) => break, // running; heartbeats drive peer updates from here on
-            Ok(None) => {}
+        let fabric = match ensure_fabric(&s) {
+            Ok(Some(f)) => f,
+            Ok(None) => continue,
             Err(e) => {
                 tracing::error!(error = %e, bind = %s.config.quic_bind, "cannot start peer fabric");
                 break;
             }
+        };
+        if !s.policy.read().enabled {
+            continue;
+        }
+        let due = fabric.snapshot().into_iter().find(|p| {
+            p.connected
+                && p.stats.connected_for_s.is_some_and(|c| c >= 2.0)
+                && probed
+                    .get(&p.device_id)
+                    .is_none_or(|t| t.elapsed() >= PROBE_EVERY)
+        });
+        if let Some(p) = due {
+            probed.insert(p.device_id, Instant::now());
+            match nc_transfer::probe(&fabric, p.device_id, PROBE_BYTES).await {
+                Ok(r) => {
+                    tracing::info!(peer = %p.device_id, mbps = format!("{:.0}", r.mbps), ms = format!("{:.0}", r.ms), "link probe")
+                }
+                Err(e) => tracing::debug!(peer = %p.device_id, error = %e, "link probe skipped"),
+            }
         }
     }
+}
+
+/// Measured links from connected peers to this device, for heartbeats.
+pub fn link_reports(s: &Shared) -> Vec<LinkReport> {
+    let Some(f) = s.fabric.read().clone() else {
+        return Vec::new();
+    };
+    f.snapshot()
+        .into_iter()
+        .filter(|p| p.connected)
+        .filter_map(|p| {
+            let st = &p.stats;
+            let rtt = st.rtt_p50_ms.or(st.quic_rtt_ms)?;
+            Some(LinkReport {
+                peer: p.device_id,
+                link: LinkEstimate {
+                    rtt_ms: rtt,
+                    rtt_p95_ms: st.rtt_p95_ms.unwrap_or(rtt),
+                    jitter_ms: st.jitter_ms.unwrap_or(0.0),
+                    loss: st.loss.unwrap_or(0.0),
+                    throughput_mbps: st.throughput_mbps,
+                    relayed: false,
+                    age_s: st.last_sample_age_s.unwrap_or(0.0),
+                },
+            })
+        })
+        .collect()
 }

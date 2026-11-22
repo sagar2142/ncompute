@@ -119,6 +119,16 @@ pub struct TelemetrySummary {
     /// cooling limit, divided by 100. `None` = the platform exposes neither.
     #[serde(default)]
     pub cpu_perf_factor: Option<f32>,
+    /// Measured links from each connected peer to this device (Phase 9: network-aware
+    /// placement and migration cost). Direction: data flowing *from* `peer` *to* this device.
+    #[serde(default)]
+    pub links: Vec<LinkReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkReport {
+    pub peer: DeviceId,
+    pub link: nc_core::net::LinkEstimate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

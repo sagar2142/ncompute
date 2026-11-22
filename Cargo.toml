@@ -22,6 +22,7 @@ nc-transport = { path = "crates/nc-transport" }
 nc-executor = { path = "crates/nc-executor" }
 nc-scheduler = { path = "crates/nc-scheduler" }
 nc-cas = { path = "crates/nc-cas" }
+nc-transfer = { path = "crates/nc-transfer" }
 nc-migration = { path = "crates/nc-migration" }
 
 # async / runtime

@@ -44,7 +44,8 @@ const trainSpec = (name, extra = {}) =>
     image: "ncompute/worker-pytorch:2.5-cpu",
     env: { TRAIN_STEP_SLEEP_S: "0.25" },
     resources: { cpu_millicores: 1000, memory_bytes: 1024 * 2 ** 20, storage_bytes: 0, gpu: null },
-    checkpoint: { adapter: "pytorch", interval_seconds: 10, replicas: 2 },
+    // REPLICAS=1 makes the destination pull the checkpoint (exercises the measured-link cost).
+    checkpoint: { adapter: "pytorch", interval_seconds: 10, replicas: Number(process.env.REPLICAS ?? 2) },
     estimate: { class: "train", reference_runtime_s: 110, work_units: null, long_running: false },
     ...extra,
   });

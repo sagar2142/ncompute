@@ -36,6 +36,7 @@ fn candidate(name: &str) -> Candidate {
         image_cached: Some(true),
         on_battery: false,
         link: None,
+        holds_inputs: false,
         relative_speed: None,
         reliability: 1.0,
         suspect: None,
@@ -299,4 +300,52 @@ fn gpu_headroom_counts_only_for_the_granted_gpu() {
     assert_eq!(h.relevant(Some(0)), Some(8.0));
     assert_eq!(h.relevant(Some(1)), Some(30.0));
     assert_eq!(Headroom::default().relevant(Some(0)), None);
+}
+
+#[test]
+fn data_locality_and_measured_links_drive_transfer_time() {
+    // 400 MiB checkpoint to restore. One device holds a replica, one has a fast measured
+    // link to the holder, one has nothing measured (20 Mbit/s fallback).
+    let mut holder = candidate("holder");
+    holder.holds_inputs = true;
+    holder.capacity.cpu_millicores = layers(8000, 6000); // busier, so locality must win
+    let mut fast = candidate("fast-link");
+    fast.link = Some(LinkEstimate {
+        rtt_ms: 2.0,
+        rtt_p95_ms: 3.0,
+        jitter_ms: 0.1,
+        loss: 0.0,
+        throughput_mbps: Some(900.0),
+        relayed: false,
+        age_s: 10.0,
+    });
+    let unknown = candidate("unmeasured");
+    let s = spec();
+    let mut r = req(&s);
+    r.input_bytes = 400 << 20;
+    let d = place(&r, &[unknown.clone(), fast.clone(), holder.clone()]);
+    let t = |id| {
+        d.candidates
+            .iter()
+            .find(|c| c.device_id == id)
+            .and_then(|c| c.terms.clone())
+            .unwrap()
+    };
+    assert_eq!(t(holder.device_id).transfer_s, 0.0);
+    assert!(t(fast.device_id).link_measured);
+    assert!(
+        t(fast.device_id).transfer_s < 5.0,
+        "{}",
+        t(fast.device_id).transfer_s
+    );
+    assert!(!t(unknown.device_id).link_measured);
+    assert!(
+        t(unknown.device_id).transfer_s > 150.0,
+        "{}",
+        t(unknown.device_id).transfer_s
+    );
+    assert_eq!(d.chosen, Some(holder.device_id));
+    // Without the replica, the measured fast link beats the unmeasured device.
+    let d = place(&r, &[unknown.clone(), fast.clone()]);
+    assert_eq!(d.chosen, Some(fast.device_id));
 }

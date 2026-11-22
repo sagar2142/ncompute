@@ -138,14 +138,16 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
     let submitter: Option<DeviceId> = row.get::<Option<uuid::Uuid>, _>(4).map(DeviceId);
     let prev_reason: Option<String> = row.get(5);
 
-    let candidates = load_candidates(&mut tx, s, room, &spec).await?;
+    // A job resuming from a checkpoint needs that checkpoint on the chosen device.
+    let data = checkpoint_data(&mut tx, job.0).await?;
+    let candidates = load_candidates(&mut tx, s, room, &spec, data.as_ref()).await?;
     let t0 = std::time::Instant::now();
     let decision = place(
         &JobRequest {
             spec: &spec,
             excluded: &excluded,
             submitter_device: submitter,
-            input_bytes: 0,
+            input_bytes: data.as_ref().map_or(0, |d| d.bytes),
         },
         &candidates,
     );
@@ -220,11 +222,60 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
     Ok(Some(chosen))
 }
 
+/// Where a job's data lives and how large it is (the transfer term of ECT).
+#[derive(Debug, Clone)]
+pub(crate) struct DataSource {
+    pub holders: Vec<DeviceId>,
+    pub bytes: u64,
+}
+
+/// The newest checkpoint of a job and the devices holding a replica, if any.
+pub(crate) async fn checkpoint_data(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: uuid::Uuid,
+) -> anyhow::Result<Option<DataSource>> {
+    let r = sqlx::query(
+        "SELECT c.size_bytes, COALESCE(array_agg(cr.device_id) FILTER (WHERE cr.device_id IS NOT NULL), '{}')
+         FROM checkpoints c LEFT JOIN checkpoint_replicas cr ON cr.checkpoint_id = c.id
+         WHERE c.job_id = $1 GROUP BY c.id, c.created_at ORDER BY c.created_at DESC LIMIT 1",
+    )
+    .bind(job)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(r.map(|r| DataSource {
+        bytes: r.get::<i64, _>(0).max(0) as u64,
+        holders: r
+            .get::<Vec<uuid::Uuid>, _>(1)
+            .into_iter()
+            .map(DeviceId)
+            .collect(),
+    }))
+}
+
+/// Best measured link from any of `holders` to the device whose heartbeat is `summary`.
+fn best_link(
+    summary: &nc_api::control::TelemetrySummary,
+    holders: &[DeviceId],
+) -> Option<nc_core::net::LinkEstimate> {
+    summary
+        .links
+        .iter()
+        .filter(|l| holders.contains(&l.peer))
+        .map(|l| l.link)
+        .max_by(|a, b| {
+            a.throughput_mbps
+                .unwrap_or(0.0)
+                .total_cmp(&b.throughput_mbps.unwrap_or(0.0))
+                .then(b.rtt_ms.total_cmp(&a.rtt_ms))
+        })
+}
+
 pub(crate) async fn load_candidates(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     s: &AppState,
     room: uuid::Uuid,
     spec: &JobSpec,
+    data: Option<&DataSource>,
 ) -> anyhow::Result<Vec<Candidate>> {
     let rows = sqlx::query(
         "SELECT d.id, d.name, d.last_seen_at, sn.health, sn.health_confidence, sn.capacity, sn.summary, sp.policy
@@ -352,7 +403,8 @@ pub(crate) async fn load_candidates(
             sandbox_available: summary.sandbox_available,
             image_cached: Some(summary.cached_images.iter().any(|i| i == &spec.image)),
             on_battery: summary.on_ac == Some(false),
-            link: None,
+            link: data.and_then(|d| best_link(&summary, &d.holders)),
+            holds_inputs: data.is_some_and(|d| d.holders.contains(&DeviceId(id))),
             relative_speed: None,
             reliability: reliability.get(&id).copied().unwrap_or(1.0),
             suspect: lost_at

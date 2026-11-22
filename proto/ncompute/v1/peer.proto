@@ -44,6 +44,10 @@ message Envelope {
     ChunkHeader chunk_header = 32;
     TransferDone transfer_done = 33;
     FetchManifest fetch_manifest = 34;
+    FetchChunks fetch_chunks = 35;
+    // Link measurement
+    BandwidthProbe bandwidth_probe = 36;
+    ProbeData probe_data = 37;
   }
 }
 
@@ -52,6 +56,25 @@ message Envelope {
 // streams ChunkHeader + bytes for each.
 message FetchManifest {
   bytes manifest_hash = 1;
+}
+
+// Pull specific chunks (the receiver already has the manifest). The holder streams
+// ChunkHeader + bytes for each chunk it has, in order, and ends the stream; a chunk it does
+// not have ends the stream early with ErrorReply{code: "MISSING"}. Used by multi-source
+// fetch: workers on several holders take batches from one shared queue.
+message FetchChunks {
+  repeated bytes chunk_hashes = 1;   // at most 256 per request
+}
+
+// Bandwidth probe: the receiver asks for `bytes` (at most 8 MiB) and times their arrival.
+// The holder answers ProbeData followed by exactly `bytes` raw bytes, or ErrorReply
+// {code: "RATE_LIMITED"} (one probe per peer per interval).
+message BandwidthProbe {
+  uint32 bytes = 1;
+}
+
+message ProbeData {
+  uint32 bytes = 1;
 }
 
 message Ping { uint64 sent_unix_nanos = 1; }

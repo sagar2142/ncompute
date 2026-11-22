@@ -2550,6 +2550,7 @@ dependencies = [
  "nc-proto",
  "nc-resources",
  "nc-telemetry",
+ "nc-transfer",
  "nc-transport",
  "parking_lot",
  "quinn",
@@ -2745,6 +2746,28 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "nc-transfer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "nc-cas",
+ "nc-core",
+ "nc-identity",
+ "nc-proto",
+ "nc-transport",
+ "parking_lot",
+ "quinn",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -307,6 +307,7 @@ fn summarize(s: &Shared) -> Option<DeviceHeartbeat> {
             cached_images: s.executor.cached_images(),
             subsystems: l.health.subsystems.iter().map(Into::into).collect(),
             cpu_perf_factor: cpu_perf_factor(sm),
+            links: crate::peers::link_reports(s),
         },
         candidates: crate::peers::candidates(s),
     })

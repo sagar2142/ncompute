@@ -14,7 +14,7 @@ Each phase ships only when it compiles, its automated tests pass, its limitation
 | 6 | CUDA/PyTorch GPU workers; native C++/CUDA where beneficial | planned |
 | 7 | Checkpointing (CAS, manifests, PyTorch adapter, replication) | ✅ done (see benchmarks/phase-7-8.md) |
 | 8 | Manual workload migration (durable state machine, rollback) | ✅ done: bitwise-identical continuation verified |
-| 9 | Network-aware scheduling, transfer optimization | planned |
+| 9 | Network-aware scheduling, transfer optimization | 🔶 part 1 done: measured links in placement and migration cost, multi-source transfers (benchmarks/phase-9.md). Next: STUN, relay fallback |
 | 10 | Temperature-aware load balancing | ✅ done: headroom filter + graded penalty; health digests in heartbeats |
 | 11 | Automatic migration from resource pressure | ✅ done (see benchmarks/phase-10-11.md): rebalancer for throttling, predicted critical, low battery; drain on revocation/CRITICAL. Imbalance/memory/link triggers later |
 | 12 | Distributed object memory, advanced distributed AI | planned |

@@ -58,8 +58,11 @@ pub struct Candidate {
     pub sandbox_available: bool,
     pub image_cached: Option<bool>,
     pub on_battery: bool,
-    /// Link from the data source (submitter) to this device, if measured.
+    /// Measured link from the job's data (its checkpoint holders) to this device, as
+    /// reported by this device's probes and transfers. `None` = not measured.
     pub link: Option<LinkEstimate>,
+    /// This device already holds the job's data (e.g. a checkpoint replica): no transfer.
+    pub holds_inputs: bool,
     /// Relative speed for this workload class (1.0 = reference). `None` = unknown.
     pub relative_speed: Option<f64>,
     /// Fraction of recent executions that ended without infrastructure failure (0..=1).
@@ -81,7 +84,8 @@ pub struct JobRequest<'a> {
     pub excluded: &'a [DeviceId],
     /// Device that submitted the job (LOCAL / REMOTE semantics).
     pub submitter_device: Option<DeviceId>,
-    /// Bytes of inputs that must be moved to the executing device.
+    /// Bytes of data (inputs or the checkpoint to restore) that must reach the executing
+    /// device unless it already holds them.
     pub input_bytes: u64,
 }
 
@@ -98,6 +102,8 @@ pub struct ScoreTerms {
     pub confidence_penalty: f64,
     pub preference_bonus: f64,
     pub score: f64,
+    /// The transfer term used a measured link (otherwise the fallback assumption).
+    pub link_measured: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -218,7 +224,8 @@ fn score(req: &JobRequest<'_>, c: &Candidate, gpu: Option<u32>) -> ScoreTerms {
     let compute_s = reference.map_or(0.0, |r| r / speed);
     let queue_s = f64::from(c.active_jobs) * reference.unwrap_or(30.0) * 0.5;
     let is_local = req.submitter_device == Some(c.device_id);
-    let transfer_s = if is_local || req.input_bytes == 0 {
+    let link_measured = c.link.is_some_and(|l| l.throughput_mbps.is_some());
+    let transfer_s = if is_local || c.holds_inputs || req.input_bytes == 0 {
         0.0
     } else {
         c.link
@@ -280,6 +287,7 @@ fn score(req: &JobRequest<'_>, c: &Candidate, gpu: Option<u32>) -> ScoreTerms {
         confidence_penalty,
         preference_bonus,
         score: ect_s.max(0.1) * factor,
+        link_measured,
     }
 }
 

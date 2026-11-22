@@ -650,13 +650,25 @@ pub(crate) async fn start_migration(
     let mut pinned = spec.clone();
     pinned.placement.pin_device = dest;
     let excluded = [src];
-    let candidates = crate::placement::load_candidates(&mut tx, s, room, &spec).await?;
+    // The checkpoint will be created on the source; prefer destinations with a replica or a
+    // fast measured link to it.
+    let mut data = crate::placement::checkpoint_data(&mut tx, job)
+        .await?
+        .unwrap_or(crate::placement::DataSource {
+            holders: Vec::new(),
+            bytes: 0,
+        });
+    if !data.holders.contains(&src) {
+        data.holders.push(src);
+    }
+    let candidates =
+        crate::placement::load_candidates(&mut tx, s, room, &spec, Some(&data)).await?;
     let decision = nc_scheduler::place(
         &nc_scheduler::JobRequest {
             spec: &pinned,
             excluded: &excluded,
             submitter_device: None,
-            input_bytes: 0,
+            input_bytes: data.bytes,
         },
         &candidates,
     );

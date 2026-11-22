@@ -13,7 +13,6 @@
 
 use crate::control::{self, ControlError};
 use crate::state::Shared;
-use crate::transfer;
 use chrono::Utc;
 use nc_api::control::{
     AssignmentsResponse, CheckpointRegistration, CheckpointView, CommandAck, CommandEnvelope,
@@ -641,9 +640,9 @@ async fn materialize_checkpoint(
     s: &Shared,
     src: &RestoreSource,
     ws: &Path,
-) -> Result<transfer::FetchStats, String> {
+) -> Result<nc_transfer::FetchStats, String> {
     let fabric = s.fabric.read().clone().ok_or("peer fabric not running")?;
-    let stats = transfer::fetch(&fabric, &s.cas, &src.holders, &src.manifest_hash)
+    let stats = nc_transfer::fetch(&fabric, &s.cas, &src.holders, &src.manifest_hash)
         .await
         .map_err(|e| format!("checkpoint transfer: {e}"))?;
     let cas = s.cas.clone();
@@ -1314,7 +1313,7 @@ async fn handle_command(s: Shared, c: CommandEnvelope) {
         } => {
             let fabric = s.fabric.read().clone();
             let r = match fabric {
-                Some(f) => transfer::fetch(&f, &s.cas, &[from], &manifest_hash)
+                Some(f) => nc_transfer::fetch(&f, &s.cas, &[from], &manifest_hash)
                     .await
                     .map_err(|e| e.to_string()),
                 None => Err("peer fabric not running".into()),

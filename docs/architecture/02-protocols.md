@@ -81,18 +81,36 @@ chunk   := ChunkHeader frame ‖ raw bytes (ChunkHeader.compressed_len)
   fields are `reserved`.
 - ALPN `nc/1`. A future incompatible protocol uses `nc/2` and peers negotiate it.
 
-### Transfer protocol (artifacts and checkpoints)
+### Transfer protocol (artifacts and checkpoints) — `nc-transfer`, ADR-0013
 
-1. Sender: `TransferOffer { manifest_hash, manifest_bytes }`.
-2. Receiver verifies `blake3(manifest_bytes) == manifest_hash`, computes which chunks it is
-   missing from its own CAS, and replies `TransferWant { chunk_hashes }`. This step provides
-   both **deduplication** and **resumption**: a transfer interrupted at chunk 700/1000 resumes
-   by asking only for the 300 still missing.
-3. Sender streams the requested chunks. Each carries `ChunkHeader { hash, raw_len,
-   compression }`. The receiver hashes after decompression and rejects any mismatch.
-4. Receiver: `TransferDone { stored, rejected }`. Rejected chunks are re-requested up to a
-   bounded retry count.
+Pull model: the receiver asks, holders answer.
 
-Sender concurrency adapts to measured throughput and RTT: it starts at 2 chunks in flight and
-grows while throughput rises, up to a cap of 16. Receiver memory is bounded by
-`in_flight × chunk_size`.
+1. **Manifest.** Receiver → any holder: `FetchManifest { manifest_hash }`. Holder:
+   `TransferOffer { manifest_bytes }`. The receiver checks `blake3(manifest_bytes) ==
+   manifest_hash` and closes the exchange with an empty `TransferWant`.
+2. **Missing set.** The receiver computes which chunks its own CAS lacks. This gives
+   **deduplication** (consecutive checkpoints share most chunks) and **resumption** (an
+   interrupted transfer asks only for what is still missing).
+3. **Multi-source chunks.** All missing chunks go into one queue. Workers (default 2 per
+   holder) on every reachable holder take batches and send `FetchChunks { chunk_hashes }`
+   (≤ 256). The holder streams `ChunkHeader { hash, raw_len, stored_len, compression }` + bytes
+   for each, or ends with `ErrorReply { MISSING }`. Work stealing balances holders by speed.
+4. **Verification.** The receiver decodes and checks BLAKE3 of every chunk before keeping it.
+   A batch that fails (holder gone, chunk missing, chunk corrupt) is requeued for another
+   holder, and the failing holder stops taking work. The fetch fails only when no holder can
+   supply a chunk.
+5. **Adaptive batches.** Each worker doubles its batch while requests finish in < 250 ms and
+   halves it above 1 s, aiming for ~500 ms per request. Receiver memory is bounded by
+   `workers × one chunk` (chunks are read one at a time).
+
+The original single-stream exchange (`TransferWant` with chunk hashes after the offer) is
+still served for compatibility.
+
+### Link measurement
+
+`BandwidthProbe { bytes ≤ 8 MiB }` on the artifact channel (priority 10): the holder answers
+`ProbeData { bytes }` and that many bytes, or `ErrorReply { RATE_LIMITED }` (one probe per
+peer per 2 min). Agents probe each connected peer with 4 MiB on connect and every 15 min,
+only while they share compute. Results (and every real transfer ≥ 256 KiB) feed the link
+monitor; heartbeats carry the per-peer estimate (RTT p50/p95, jitter, loss, throughput),
+direction *peer → this device*.

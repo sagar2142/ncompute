@@ -8,7 +8,6 @@ mod executor;
 mod peers;
 mod state;
 mod telemetry_loop;
-mod transfer;
 
 use anyhow::Context;
 use clap::Parser;

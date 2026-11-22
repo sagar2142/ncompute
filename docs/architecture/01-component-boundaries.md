@@ -25,6 +25,8 @@ existing binary cannot host the responsibility ([ADR-0002](../adr/0002-modular-m
      ▲          │        ▲        ▲            │            ▲         │
      │          │        │        │            │       nc-transport ──┘
      │          │        │        │            │       (quinn)
+     │          │        └──── nc-transfer ────┼────────────┘
+     │          │        (multi-source fetch, probes; nc-cas + nc-transport)
      │      nc-executor (Docker/bollard, quotas, stdout protocol)
      │          ▲        ▲        ▲            ▲            ▲
      └──────────┴──── services/nc-agent ───────┴────────────┘
@@ -38,7 +40,7 @@ Rules:
    enums, and workload specs.
 2. Decision logic stays **pure** (`nc-health`, `nc-resources`, `nc-scheduler`, `nc-migration`)
    and does no IO, which makes it deterministic and unit-testable. IO lives in adapters
-   (`nc-telemetry`, `nc-executor`, `nc-transport`, `nc-cas`, the services).
+   (`nc-telemetry`, `nc-executor`, `nc-transport`, `nc-cas`, `nc-transfer`, the services).
 3. Services own persistence. Libraries take state in and return decisions or effects out.
 4. The desktop app never links backend crates. Its contract is the local agent API defined in
    `nc-api::local` ([ADR-0003](../adr/0003-desktop-local-agent-api.md)).

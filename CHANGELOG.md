@@ -5,6 +5,18 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ## [Unreleased]
 
+### Added — Phase 9, part 1 (measured links, faster transfers)
+- `nc-transfer` crate (moved out of the agent, now unit-tested with real QUIC fabrics and CAS stores):
+  multi-source fetch with a shared work-stealing queue, per-batch BLAKE3 verification, requeue on corrupt,
+  missing, or vanished holders, adaptive batch size, 2 requests in flight per holder.
+- Peer protocol: `FetchChunks`, `BandwidthProbe`, `ProbeData` (ADR-0013).
+- Agents probe each connected peer (4 MiB, lowest priority, on connect and every 15 min, only while sharing;
+  holders rate-limit to one probe per peer per 2 min) and report measured links in heartbeats.
+- Placement and migration use measured links: a device holding the checkpoint pays no transfer, others pay
+  for the best measured link from a holder (`link_measured` in every score); re-grants count the checkpoint
+  size. The rebalancer's transfer cost states its basis (replica, measured link, or fallback).
+- e2e `12-links.mjs` (probes reach the control plane); `10-auto-migration.mjs` honours `REPLICAS`.
+
 ### Added — Phases 10–11 (temperature-aware balancing, automatic migration)
 - Heartbeats carry a per-subsystem health digest (state, since, metric, critical threshold, seconds-to-critical)
   and a CPU slowdown factor; the agent sends one immediately when the health engine asks for a migration evaluation.

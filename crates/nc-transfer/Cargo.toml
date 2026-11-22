@@ -1,0 +1,31 @@
+[package]
+name = "nc-transfer"
+description = "Peer-to-peer checkpoint/artifact transfer over the QUIC fabric: multi-source verified fetch, bandwidth probes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nc-core.workspace = true
+nc-cas.workspace = true
+nc-proto.workspace = true
+nc-transport.workspace = true
+quinn.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+nc-identity.workspace = true
+tempfile.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

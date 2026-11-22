@@ -81,7 +81,8 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Job submission, cancellation, retries, OOM exclusion, device rejection with exclusion | ✅ |
 | GPU workloads in the sandbox | ⏳ Phase 6 (`--gpus` device requests implemented; passthrough verified manually on Device A) |
 | Scheduler: hard filters (consent, availability window, image allow-list, network/GPU permission, sandbox, health, battery, reliability, capacity) + ECT scoring + per-candidate explanation | ✅ (p95 0.013 ms at 64 candidates) |
-| Network-aware placement (measured link throughput/RTT in ECT) | ⏳ Phase 9 (model implemented and tested; control plane does not yet feed links) |
+| Network-aware placement (measured link throughput/RTT in ECT; data locality: replica holders pay no transfer) | ✅ (links from probes and transfers, reported in heartbeats; verified on live agents) |
+| Active link probes (4 MiB, lowest priority, 15 min, rate-limited by the holder) | ✅ |
 | Temperature-aware placement: < 10 °C headroom to critical filtered; graded penalty below 25 °C | ✅ (CPU + the granted GPU; devices without temperatures get no headroom penalty) |
 | Distributed CPU jobs, result aggregation | ⏳ Phase 5 |
 | CUDA/PyTorch GPU workers, native kernels | ⏳ Phase 6 |
@@ -89,7 +90,9 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Cooperative checkpoints (control-file protocol, atomic `<seq>.tmp` → `<seq>`, state digest), periodic + on demand | ✅ |
 | PyTorch adapter (model, optimizer, scheduler, GradScaler, Python/NumPy/Torch/CUDA RNG, sampler position, steps; `weights_only` load) | ✅ verified bitwise-identical continuation |
 | Checkpoint replication to other room devices; restore from replica when the creator is gone | ✅ |
-| Checkpoint transfer peer-to-peer over QUIC with dedup + resume (have/want) | ✅ (sequential chunks; adaptive concurrency not yet) |
+| Checkpoint transfer peer-to-peer over QUIC with dedup + resume | ✅ |
+| Multi-source transfer (all replica holders at once, work stealing, adaptive batches, corrupt/partial holders routed around) | ✅ (loopback: 1,085 → 1,945 Mbit/s with two holders; WAN gain not yet measured) |
+| Owner upload cap (`max_upload_mbps`) enforced on transfers | ⏳ |
 | CAS quotas / LRU eviction | ⏳ (stores grow until cleaned) |
 | Incremental checkpoints | ✅ via CDC dedup (complete logical trees, no patch chains) |
 | Manual migration: 13-state durable state machine, epoch-CAS ownership transfer, held destination, rollback that resumes the paused source | ✅ (interruption 5.8–6.5 s measured, dominated by destination cold start) |
