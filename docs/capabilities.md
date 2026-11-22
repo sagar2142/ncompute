@@ -71,10 +71,11 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Prioritized channels (control 100 … checkpoint 5), heartbeat datagrams | ✅ |
 | Length-delimited Protobuf framing with a pre-allocation size limit | ✅ |
 | Direct connection to advertised candidates (LAN / reachable addresses) | ✅ |
-| STUN server-reflexive candidates, hole punching | ⏳ Phase 9 (peers behind two NATs cannot connect yet) |
-| Ciphertext relay fallback | ⏳ Phase 9 |
+| STUN server-reflexive candidates (from the QUIC socket itself) | ✅ (RFC 5769 test vector; live agents against `nc-relay`) |
+| Hole punching (dialer sends Initials, the other side punches) | 🧪 implemented; **not yet verified across real NATs** (needs two networks) |
+| Ciphertext relay fallback (`nc-relay`, signed per-pair tickets, end-to-end pinned TLS, per-session rate cap) | ✅ (live agents relay-only: migration bitwise identical) |
 | Network monitor: heartbeat RTT (EWMA, p50/p95/p99), RFC 3550 jitter, QUIC path RTT/loss/cwnd, transfer throughput, reconnects | ✅ |
-| Relay overhead measurement | ⏳ with relay |
+| Relay overhead measurement | ✅ loopback: RTT 1.3 → 2.0 ms, throughput −15–25% (debug builds); WAN not yet measured |
 | Sandboxed CPU workloads (Docker; WSL2 VM boundary on Windows): non-root, read-only root, cap-drop ALL, no-new-privileges, no network by default, workspace-only mounts | ✅ (verified from inside the container) |
 | Execution leases with epoch fencing; self-fencing at L − margin; lease reaping; re-placement under a new epoch | ✅ |
 | In-sandbox lease supervisor (orphaned containers stop when the agent dies) | ✅ for Ncompute worker images (ADR-0011); third-party images rely on fencing + restart reconciliation |

@@ -364,7 +364,7 @@ pub async fn heartbeat_loop(s: Shared, cancel: tokio_util::sync::CancellationTok
                     c.last_heartbeat_at = Some(Utc::now());
                     c.last_error = None;
                 }
-                crate::peers::apply(&s, &resp.peers);
+                crate::peers::apply(&s, &resp.peers, &resp.stun);
             }
             Err(e) => {
                 let mut c = s.control.write();

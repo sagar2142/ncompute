@@ -81,6 +81,22 @@ chunk   := ChunkHeader frame ‖ raw bytes (ChunkHeader.compressed_len)
   fields are `reserved`.
 - ALPN `nc/1`. A future incompatible protocol uses `nc/2` and peers negotiate it.
 
+### Reachability (ADR-0014)
+
+The fabric owns its UDP socket. QUIC runs with `grease_quic_bit(false)`, so a datagram whose
+two top bits are zero is never QUIC; those go to a side channel on the same port (RFC 7983):
+
+| First byte | Message | Purpose |
+|---|---|---|
+| 0x00–0x01 | STUN Binding (RFC 5389) | learn the server-reflexive address of the QUIC socket |
+| 0x3A `NCR` | relay control: `ALLOCATE`, `ALLOCATED`, `ERROR`, `BIND`, `BOUND` | open/join a relay session, bind this side |
+| 0x3B `NCP` | punch | open this side's NAT for the dialer's QUIC Initials; ignored on receipt |
+
+Order: host and server-reflexive candidates (direct, with punching) → after 8 s, the relay if
+a ticket was offered and the owner allows it. Relay tickets (`v1.<hex json>.<hex mac>`) name
+the device pair and the holder; the relay verifies them with a secret shared with the control
+plane and forwards only between the two bound sides. QUIC/TLS are end-to-end.
+
 ### Transfer protocol (artifacts and checkpoints) — `nc-transfer`, ADR-0013
 
 Pull model: the receiver asks, holders answer.

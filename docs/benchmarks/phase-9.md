@@ -1,4 +1,4 @@
-# Phase 9 results, part 1: measured links, multi-source transfers — 2026-11-22
+# Phase 9 results: measured links, multi-source transfers, NAT traversal — 2026-11-22
 
 Environment: Device A (see [phase-1.md](phase-1.md)), Docker Desktop (WSL2). Agents on one laptop over pinned-mTLS
 QUIC on **loopback**: these numbers describe the software path (QUIC, BLAKE3 verification, fsync'd writes), **not** a
@@ -53,7 +53,38 @@ Debug builds are ~5× slower than release here; the numbers are for verification
 | No holder has a chunk | clean error naming the holders and reasons |
 | Probe twice within the interval | second one `RATE_LIMITED`; oversized requests clamped to 8 MiB |
 
-## Not done in part 1
+## Part 2: NAT traversal (STUN, relay)
 
-STUN server-reflexive candidates, hole punching, relay fallback, the owner's upload cap on transfers, and WAN
-measurements.
+Setup: `nc-relay` on 127.0.0.1:3478, the control plane offering it, and both agents started with `--force-relay`
+(test flag: skip direct candidates), so the **only** path between them is the relay.
+
+| Check | Result |
+|---|---|
+| STUN from the QUIC socket | both agents learned their mapped address (`127.0.0.1:47620/47621` on loopback, as expected) |
+| Relay session | one session per pair (both tickets map to it); both agents "connected through relay" ~7 s after start |
+| Pinned mutual TLS end to end | unchanged: the relay never sees keys; `relayed: true` reported on both sides and in heartbeats |
+| Migration over the relay (`06-migration-ondemand.mjs`) | 36,535 B in 29 ms, interruption 4.87 s, **bitwise identical**, resumed at step 132 |
+
+Relay overhead (loopback, debug builds; same machine, same scenario, direct numbers from part 1):
+
+| Link | RTT p50 | RTT p95 | Throughput (4 MiB probe) |
+|---|---|---|---|
+| direct | 1.31–1.38 ms | 2.20–2.28 ms | 387–395 Mbit/s |
+| via relay | 1.98–2.12 ms | 2.24–2.49 ms | 290–331 Mbit/s |
+
+The relay counted 7 dropped datagrams in the first minute: QUIC Initials that arrived before the second side had
+bound. QUIC retransmits them. On the internet the relay adds its own path: device → relay → device instead of
+device → device.
+
+Automated coverage: STUN encode/decode (RFC 5769 sample), relay control round trip, tickets (sign, verify,
+tamper, expiry, shared session), relay server (STUN answer, allocation, forged ticket refused, forwarding only
+between bound sides, stranger dropped, rate cap, port range), side channel coexisting with live QUIC, STUN from
+the fabric socket, relay-only connection with pinned TLS and 4 MiB bulk transfer, control-plane tickets per
+holder.
+
+## Not done
+
+- **Hole punching across real NATs**: implemented, not verified. It needs two networks.
+- WAN measurements of all of the above.
+- Upgrading a relayed connection to a direct one when a direct path appears later.
+- The owner's upload cap on transfers; per-source rate limiting of STUN on the relay.

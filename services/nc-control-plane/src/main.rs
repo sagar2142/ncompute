@@ -36,6 +36,12 @@ struct Cli {
     /// otherwise 20% of running jobs).
     #[arg(long)]
     migration_budget_min_per_hour: Option<u32>,
+    /// Public `host:port` of the relay (UDP) offered to devices; requires --relay-secret.
+    #[arg(long, env = "NC_RELAY_ADDR")]
+    relay_addr: Option<String>,
+    /// Secret shared with the relay for signing tickets (at least 16 bytes).
+    #[arg(long, env = "NC_RELAY_SECRET", hide_env_values = true)]
+    relay_secret: Option<String>,
 }
 
 #[tokio::main]
@@ -79,6 +85,21 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(v) = cli.migration_budget_min_per_hour {
         config.rebalance.budget_min_per_hour = v;
+    }
+    if let Some(addr) = cli.relay_addr {
+        let secret = cli
+            .relay_secret
+            .context("--relay-addr needs --relay-secret (NC_RELAY_SECRET)")?;
+        anyhow::ensure!(
+            secret.len() >= 16,
+            "NC_RELAY_SECRET must be at least 16 bytes"
+        );
+        tracing::info!(%addr, "offering relay to devices");
+        config.relay = Some(nc_control_plane::RelayIssuer {
+            addr,
+            secret: secret.into_bytes(),
+            ticket_ttl: chrono::Duration::hours(1),
+        });
     }
     let state = AppState::new(pool, config);
     let _bg = spawn_background(state.clone());

@@ -20,6 +20,7 @@ nc-api.workspace = true
 nc-identity.workspace = true
 nc-scheduler.workspace = true
 nc-migration.workspace = true
+nc-relay.workspace = true
 parking_lot.workspace = true
 
 tokio.workspace = true

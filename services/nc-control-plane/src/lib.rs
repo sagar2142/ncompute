@@ -34,6 +34,26 @@ pub struct Config {
     pub tick: std::time::Duration,
     /// Automatic migration (Phases 10–11).
     pub rebalance: RebalanceConfig,
+    /// Relay for devices without a direct path (ADR-0014). `None` = no relay offered.
+    pub relay: Option<RelayIssuer>,
+}
+
+/// The control plane signs relay tickets; the relay verifies them with the same secret.
+#[derive(Clone)]
+pub struct RelayIssuer {
+    /// Public `host:port` of the relay (UDP), as devices must reach it.
+    pub addr: String,
+    pub secret: Vec<u8>,
+    pub ticket_ttl: chrono::Duration,
+}
+
+impl std::fmt::Debug for RelayIssuer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayIssuer")
+            .field("addr", &self.addr)
+            .field("ticket_ttl", &self.ticket_ttl)
+            .finish_non_exhaustive() // never print the secret
+    }
 }
 
 /// Rebalancer settings (`06-scheduling.md` §4). Defaults follow the architecture docs;
@@ -77,6 +97,7 @@ impl Default for Config {
             long_poll: std::time::Duration::from_secs(20),
             tick: std::time::Duration::from_secs(1),
             rebalance: RebalanceConfig::default(),
+            relay: None,
         }
     }
 }

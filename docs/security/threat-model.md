@@ -48,7 +48,9 @@ Method: STRIDE per trust boundary. Review whenever a boundary changes.
 | T10 | Password or session theft | B1 | Argon2id, session tokens stored hashed, short-lived device tokens, TLS | implemented |
 | T11 | Audit tampering | control plane | hash-chained audit log; DB role without UPDATE/DELETE on `audit_log` | implemented |
 | T12 | Owner cannot stop usage | B2 | emergency stop works locally without the control plane; revocation stops containers (measured 0.4 s); orphaned containers stop at the lease deadline even if the agent died (ADR-0011) | implemented |
-| T13 | Relay MITM | B4 | relay forwards ciphertext only; QUIC end-to-end with pinned certs | design |
+| T13 | Relay MITM | B4 | relay forwards ciphertext only; QUIC end-to-end with pinned certs | implemented, tested (relay-only connection keeps pinned mTLS) |
+| T13a | Relay abuse with a forged or stolen ticket | B4 | tickets MAC'd with a secret shared only by control plane and relay; per pair and holder, 1 h TTL; the relay forwards only between the two bound sides; a thief gets ciphertext it cannot decrypt and cannot complete a handshake | implemented, tested |
+| T13b | Relay as an open proxy or amplifier | B4 | no forwarding without a valid ticket; per-session rate cap; session limit; idle timeout. Residual: a STUN answer (32–44 B) is up to 2.2× its 20 B request, so spoofed-source STUN is a small amplifier; ALLOCATE replies are smaller than requests. Per-source rate limiting on the main port is not implemented yet | implemented (residual open) |
 | T14 | Malicious checkpoint used to exploit the restoring host | B3 | restore runs inside the sandbox; deserialization (`torch.load`) happens only inside the container, with `weights_only=True` where supported | implemented in SDK |
 
 ## Residual risks (documented, accepted for now)

@@ -9,8 +9,12 @@
 //! top of `connect` in later milestones. Today peers dial the candidates the control plane
 //! returns (LAN, loopback, or publicly reachable addresses).
 
+pub mod demux;
 pub mod monitor;
+mod reach;
 pub mod tls;
+
+pub use reach::{REBIND_EVERY, RelayTicket};
 
 use async_trait::async_trait;
 use monitor::{LinkMonitor, LinkStats};
@@ -60,6 +64,8 @@ pub enum TransportError {
     Protocol,
     #[error("timed out")]
     Timeout,
+    #[error("{0}")]
+    Side(String),
 }
 
 /// What the control plane tells us about a peer.
@@ -122,6 +128,8 @@ pub struct PeerSnapshot {
     pub fingerprint: String,
     pub connected: bool,
     pub remote_addr: Option<String>,
+    /// Reached through a relay session (ciphertext forwarded by the relay).
+    pub relayed: bool,
     pub stats: LinkStats,
 }
 
@@ -137,6 +145,11 @@ pub struct Fabric {
     next_request: AtomicU64,
     epoch: Instant,
     cancel: CancellationToken,
+    /// The endpoint's socket, shared with the side channel (STUN, relay, punching).
+    demux: Arc<demux::DemuxSocket>,
+    side: Arc<reach::SideState>,
+    /// Relay session address per peer, when one was set up.
+    relay_paths: RwLock<HashMap<DeviceId, SocketAddr>>,
 }
 
 impl std::fmt::Debug for Fabric {
@@ -168,7 +181,18 @@ impl Fabric {
             .map_err(|e| rustls::Error::General(e.to_string()))?;
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(qcfg));
         server.transport_config(transport_config());
-        let endpoint = quinn::Endpoint::server(server, bind)?;
+        // Own the socket so STUN/relay/punch datagrams share the QUIC port (see `demux`).
+        // With the fixed bit never greased, top bits 00 always mean "not QUIC".
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| std::io::Error::other("no async runtime for QUIC"))?;
+        let sock = runtime.wrap_udp_socket(std::net::UdpSocket::bind(bind)?)?;
+        let (demux, side_rx) = demux::DemuxSocket::new(sock);
+        let mut ecfg = quinn::EndpointConfig::default();
+        ecfg.grease_quic_bit(false);
+        let endpoint =
+            quinn::Endpoint::new_with_abstract_socket(ecfg, Some(server), demux.clone(), runtime)?;
+        let side = Arc::new(reach::SideState::default());
+        reach::spawn_dispatch(side.clone(), side_rx);
         Ok(Arc::new(Self {
             endpoint,
             identity,
@@ -180,7 +204,20 @@ impl Fabric {
             next_request: AtomicU64::new(1),
             epoch: Instant::now(),
             cancel: CancellationToken::new(),
+            demux,
+            side,
+            relay_paths: RwLock::new(HashMap::new()),
         }))
+    }
+
+    /// Remote address of the live connection to `peer`, if any.
+    pub fn peer_addr(&self, peer: DeviceId) -> Option<SocketAddr> {
+        self.peers
+            .read()
+            .get(&peer)
+            .and_then(|p| p.conn.as_ref())
+            .filter(|c| c.close_reason().is_none())
+            .map(|c| c.remote_address())
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -523,6 +560,9 @@ impl Fabric {
                     fingerprint: p.info.fingerprint.to_hex(),
                     connected: live.is_some(),
                     remote_addr: p.addr.map(|a| a.to_string()),
+                    relayed: live.is_some()
+                        && p.addr.is_some()
+                        && self.relay_paths.read().get(id).copied() == p.addr,
                     stats: p.monitor.snapshot(live),
                 }
             })

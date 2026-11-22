@@ -40,5 +40,18 @@ Sign agent A in as the room owner and agent B as a second account. Join B to A's
 
 Environment overrides: `NC_E2E_A_DIR`, `NC_E2E_B_DIR`, `NC_E2E_C_DIR`, `NC_E2E_CP_BIN`, `NC_E2E_CP_LOG`.
 
+### Relay (NAT traversal) on one machine
+
+```powershell
+$env:NC_RELAY_SECRET = "<random, ≥ 16 bytes>"
+.\target\debug\nc-relay.exe --bind 127.0.0.1:3478
+.\target\debug\nc-control-plane.exe --lease-ttl-s 15 --lease-grace-s 5 --relay-addr 127.0.0.1:3478
+.\target\debug\nc-agent.exe --quic-bind 127.0.0.1:47620 --force-relay
+.\target\debug\nc-agent.exe --data-dir … --api-port 47611 --quic-bind 127.0.0.1:47621 --device-name agent-b --force-relay
+```
+
+Then `EXPECT_RELAY=1 node 12-links.mjs` (every link relayed) and `06-migration-ondemand.mjs` (migration over the
+relay). `--force-relay` is a test flag: agents skip direct candidates.
+
 The test owners allow work **on battery only at ≥ 40% charge**. Restore your own device's sharing policy
 afterwards (Resource sharing page).

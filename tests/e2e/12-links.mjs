@@ -7,6 +7,9 @@
 //
 // Checks: every agent has a throughput sample for every peer, and the control plane holds
 // the same links (read back through GET /v1/devices, the owner's view).
+//
+// EXPECT_RELAY=1: agents run with --force-relay and the control plane offers nc-relay; every
+// link must then be relayed (and still pinned end to end).
 import { agent, A_DIR, B_DIR, sleep } from "./agent.mjs";
 
 const agents = { A: agent(A_DIR), B: agent(B_DIR) };
@@ -31,6 +34,7 @@ while (Date.now() - t0 < 60000 && !ok) {
   for (const api of Object.values(agents)) {
     const peers = (await api.get("/v1/peers")).peers;
     if (!peers.length || !peers.every((p) => p.connected && p.stats.throughput_mbps != null)) ok = false;
+    if (process.env.EXPECT_RELAY && !peers.every((p) => p.relayed)) ok = false;
   }
 }
 console.log(ok ? `every link probed within ${((Date.now() - t0) / 1000).toFixed(1)} s of enabling sharing` : "PROBES MISSING after 60 s");
@@ -40,7 +44,7 @@ for (const [name, api] of Object.entries(agents)) {
   for (const p of (await api.get("/v1/peers")).peers) {
     const s = p.stats;
     console.log(
-      `  ${name} ← ${p.name.padEnd(8)} rtt p50 ${s.rtt_p50_ms?.toFixed(2)} ms, p95 ${s.rtt_p95_ms?.toFixed(2)} ms, jitter ${s.jitter_ms?.toFixed(3)} ms, ` +
+      `  ${name} ← ${p.name.padEnd(8)} ${p.relayed ? "RELAY " : "direct"} ${p.remote_addr}  rtt p50 ${s.rtt_p50_ms?.toFixed(2)} ms, p95 ${s.rtt_p95_ms?.toFixed(2)} ms, jitter ${s.jitter_ms?.toFixed(3)} ms, ` +
         `loss ${((s.loss ?? 0) * 100).toFixed(2)}%, throughput ${s.throughput_mbps?.toFixed(0)} Mbit/s`,
     );
   }
@@ -56,7 +60,7 @@ for (const [name, api] of Object.entries(agents)) {
   const links = me?.summary?.links ?? [];
   if (!links.length || !links.every((l) => l.link.throughput_mbps != null)) cpOk = false;
   for (const l of links) {
-    console.log(`  ${name}: from ${l.peer.slice(0, 8)}… rtt ${l.link.rtt_ms.toFixed(2)} ms, ${l.link.throughput_mbps?.toFixed(0)} Mbit/s, age ${l.link.age_s.toFixed(1)} s`);
+    console.log(`  ${name}: from ${l.peer.slice(0, 8)}… ${l.link.relayed ? "relayed" : "direct"}, rtt ${l.link.rtt_ms.toFixed(2)} ms, ${l.link.throughput_mbps?.toFixed(0)} Mbit/s, age ${l.link.age_s.toFixed(1)} s`);
   }
 }
 console.log(ok && cpOk ? "VERIFIED: links probed by the agents and held by the control plane" : "NOT VERIFIED");

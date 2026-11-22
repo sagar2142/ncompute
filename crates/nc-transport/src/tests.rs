@@ -197,3 +197,127 @@ async fn unsupported_channels_are_refused_and_bulk_does_not_block_control() {
     let snap = a.fabric.snapshot();
     assert!(snap[0].stats.throughput_mbps.is_some());
 }
+
+// ---------------------------------------------------------------- reachability (ADR-0014)
+
+async fn wait_connected(f: &Fabric, peer: DeviceId) -> bool {
+    for _ in 0..200 {
+        if f.is_connected(peer) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn side_channel_shares_the_quic_port() {
+    let (a, b) = pair();
+    a.fabric.set_peers(std::slice::from_ref(&b.info));
+    b.fabric.set_peers(std::slice::from_ref(&a.info));
+    a.fabric.spawn_accept(Arc::new(RefuseHandler));
+    b.fabric.spawn_accept(Arc::new(RefuseHandler));
+    a.fabric.connect(&b.info).await.unwrap();
+    // Punch datagrams (and other non-QUIC bytes) to a live QUIC socket are diverted, not
+    // fed to QUIC: the connection keeps working.
+    for _ in 0..20 {
+        a.fabric.punch(&b.info.candidates);
+    }
+    let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    raw.send_to(&[0x00, 0x01, 0x02], b.info.candidates[0])
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(b.fabric.punches_received() >= 20);
+    a.fabric.ping(b.info.device_id).await.unwrap();
+    assert!(wait_connected(&b.fabric, a.info.device_id).await);
+    b.fabric.ping(a.info.device_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn stun_reports_this_sockets_address() {
+    let (relay, stats, _h) = nc_relay::spawn(nc_relay::RelayConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        b"k".to_vec(),
+    ))
+    .await
+    .unwrap();
+    let a = node("a");
+    let mapped = a.fabric.stun(relay).await.unwrap();
+    assert_eq!(mapped, a.fabric.local_addr().unwrap());
+    assert_eq!(stats.stun_answered.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn relay_only_connection_is_end_to_end_pinned() {
+    let secret = b"relay-secret".to_vec();
+    let (relay, stats, _h) = nc_relay::spawn(nc_relay::RelayConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        secret.clone(),
+    ))
+    .await
+    .unwrap();
+    let (a, b) = pair();
+    // No direct candidates at all: the only way is the relay.
+    let a_info = PeerInfo {
+        candidates: vec![],
+        ..a.info.clone()
+    };
+    let b_info = PeerInfo {
+        candidates: vec![],
+        ..b.info.clone()
+    };
+    a.fabric.set_peers(std::slice::from_ref(&b_info));
+    b.fabric.set_peers(std::slice::from_ref(&a_info));
+    let sink = Arc::new(AtomicU64::new(0));
+    a.fabric.spawn_accept(Arc::new(RefuseHandler));
+    b.fabric.spawn_accept(Arc::new(Sink(sink.clone())));
+    assert!(a.fabric.connect(&b_info).await.is_err(), "no direct path");
+
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 300;
+    let ticket = |holder: &Node, peer: &Node| RelayTicket {
+        relay,
+        token: nc_relay::Ticket::new(holder.info.device_id, peer.info.device_id, exp).sign(&secret),
+    };
+    let (ta, tb) = (ticket(&a, &b), ticket(&b, &a));
+    let wait = Duration::from_secs(10);
+    let (ra, rb) = tokio::join!(
+        a.fabric.connect_relayed(&b_info, &ta, wait),
+        b.fabric.connect_relayed(&a_info, &tb, wait)
+    );
+    ra.unwrap();
+    rb.unwrap();
+    let rtt = a.fabric.ping(b.info.device_id).await.unwrap();
+    assert!(rtt < Duration::from_secs(1));
+    for (f, peer) in [(&a.fabric, b.info.device_id), (&b.fabric, a.info.device_id)] {
+        let s = f.snapshot();
+        let p = s.iter().find(|p| p.device_id == peer).unwrap();
+        assert!(p.connected && p.relayed, "{p:?}");
+        assert!(f.relay_path(peer).is_some());
+    }
+    // Bulk data through the relay.
+    let (mut send, mut recv, _) = a
+        .fabric
+        .open(b.info.device_id, Channel::Artifact, priority::ARTIFACT)
+        .await
+        .unwrap();
+    let block = vec![7u8; 64 * 1024];
+    for _ in 0..64 {
+        send.write_all(&block).await.unwrap();
+    }
+    send.finish().unwrap();
+    let _: Envelope = read_msg(&mut recv).await.unwrap();
+    assert_eq!(sink.load(Ordering::Relaxed), 4 << 20);
+    assert!(stats.forwarded_bytes.load(Ordering::Relaxed) > 4 << 20);
+
+    // A ticket signed with another key is refused by the relay.
+    let forged = RelayTicket {
+        relay,
+        token: nc_relay::Ticket::new(a.info.device_id, b.info.device_id, exp).sign(b"other"),
+    };
+    let err = a.fabric.relay_bind(&forged).await.unwrap_err().to_string();
+    assert!(err.contains("signature"), "{err}");
+}

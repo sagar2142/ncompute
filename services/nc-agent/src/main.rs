@@ -37,6 +37,10 @@ struct Cli {
     /// SIMULATED everywhere they appear.
     #[arg(long)]
     enable_fault_injection: bool,
+    /// Test only: reach peers exclusively through the relay (verifies the relay path on
+    /// one machine). Never use in production.
+    #[arg(long, hide = true)]
+    force_relay: bool,
     /// Emit JSON logs.
     #[arg(long)]
     json_logs: bool,
@@ -116,6 +120,8 @@ async fn main() -> anyhow::Result<()> {
         executor,
         cas: Arc::new(nc_cas::Cas::open(data_dir.join("cas")).context("opening CAS")?),
         runtime: tokio::runtime::Handle::current(),
+        force_relay: cli.force_relay,
+        reach: parking_lot::Mutex::new(Default::default()),
         heartbeat_now: tokio::sync::Notify::new(),
     });
     if cli.enable_fault_injection {

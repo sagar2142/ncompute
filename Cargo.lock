@@ -2613,6 +2613,7 @@ dependencies = [
  "nc-core",
  "nc-identity",
  "nc-migration",
+ "nc-relay",
  "nc-scheduler",
  "parking_lot",
  "rand 0.8.8",
@@ -2713,6 +2714,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "nc-relay"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "nc-core",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "nc-relay-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "nc-relay",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "nc-resources"
 version = "0.1.0"
 dependencies = [
@@ -2779,9 +2807,11 @@ dependencies = [
  "nc-core",
  "nc-identity",
  "nc-proto",
+ "nc-relay",
  "parking_lot",
  "prost",
  "quinn",
+ "rand 0.8.8",
  "rustls",
  "serde",
  "tempfile",

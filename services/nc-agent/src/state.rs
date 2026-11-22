@@ -73,6 +73,10 @@ pub struct AppState {
     pub runtime: tokio::runtime::Handle,
     /// Send a heartbeat now (e.g. a temperature trend predicts a critical state).
     pub heartbeat_now: tokio::sync::Notify,
+    /// Test only: peers are reached exclusively through the relay.
+    pub force_relay: bool,
+    /// NAT traversal state: server-reflexive address, per-peer outage and relay attempts.
+    pub reach: Mutex<crate::peers::Reach>,
 }
 
 pub type Shared = Arc<AppState>;

@@ -5,6 +5,19 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ## [Unreleased]
 
+### Added — Phase 9, part 2 (NAT traversal)
+- `nc-transport`: the fabric owns its UDP socket and demultiplexes it (QUIC with the fixed bit never greased;
+  STUN, relay control and punch datagrams on a side channel), STUN client, hole punching, relayed connections
+  with end-to-end pinned TLS, `relayed` flag on links.
+- `nc-relay` crate (STUN Binding, relay control, signed per-pair tickets, relay server) and the `nc-relay`
+  service (`services/nc-relay`): session per device pair, forwarding only between bound sides, rate cap,
+  session limit, idle timeout, fixed session port range.
+- Control plane: `--relay-addr` / `NC_RELAY_SECRET`; heartbeat responses carry per-peer relay tickets and STUN
+  servers (ADR-0014).
+- Agent: server-reflexive candidates, punching, relay fallback after 8 s (owner's `allow_relay`), test flag
+  `--force-relay`. Desktop shows direct vs relayed links.
+- Runbook `docs/runbooks/relay.md`.
+
 ### Added — Phase 9, part 1 (measured links, faster transfers)
 - `nc-transfer` crate (moved out of the agent, now unit-tested with real QUIC fabrics and CAS stores):
   multi-source fetch with a shared work-stealing queue, per-batch BLAKE3 verification, requeue on corrupt,

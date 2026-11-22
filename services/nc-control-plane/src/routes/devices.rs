@@ -258,11 +258,23 @@ pub async fn heartbeat(
     .fetch_all(&mut *tx)
     .await?
     .into_iter()
-    .map(|r| PeerView {
-        device_id: DeviceId(r.get(0)),
-        name: r.get(1),
-        fingerprint: hex::encode(r.get::<Vec<u8>, _>(2)),
-        candidates: serde_json::from_value(r.get(3)).unwrap_or_default(),
+    .map(|r| {
+        let peer = DeviceId(r.get(0));
+        PeerView {
+            device_id: peer,
+            name: r.get(1),
+            fingerprint: hex::encode(r.get::<Vec<u8>, _>(2)),
+            candidates: serde_json::from_value(r.get(3)).unwrap_or_default(),
+            relay: s.config.relay.as_ref().map(|rl| {
+                let exp = Utc::now() + rl.ticket_ttl;
+                RelayTicketView {
+                    addr: rl.addr.clone(),
+                    token: nc_relay::Ticket::new(dev.device_id, peer, exp.timestamp().max(0) as u64)
+                        .sign(&rl.secret),
+                    expires_at: exp,
+                }
+            }),
+        }
     })
     .collect();
     tx.commit().await?;
@@ -270,6 +282,7 @@ pub async fn heartbeat(
         server_time: Utc::now(),
         rooms,
         peers,
+        stun: s.config.relay.iter().map(|r| r.addr.clone()).collect(),
     }))
 }
 

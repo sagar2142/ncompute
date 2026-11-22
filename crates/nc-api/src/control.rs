@@ -151,6 +151,9 @@ pub struct HeartbeatResponse {
     /// the only peers the agent pins and connects to.
     #[serde(default)]
     pub peers: Vec<PeerView>,
+    /// STUN servers for address discovery (the relay answers STUN).
+    #[serde(default)]
+    pub stun: Vec<String>,
 }
 
 /// A peer the device may connect to over the QUIC fabric.
@@ -160,8 +163,21 @@ pub struct PeerView {
     pub name: String,
     /// Hex SHA-256 SPKI fingerprint to pin (ADR-0005).
     pub fingerprint: String,
-    /// `ip:port` QUIC candidates the peer reported in its last heartbeat.
+    /// `ip:port` QUIC candidates the peer reported in its last heartbeat (host and
+    /// server-reflexive).
     pub candidates: Vec<String>,
+    /// How to reach this peer through the relay when no direct path works (ADR-0014).
+    #[serde(default)]
+    pub relay: Option<RelayTicketView>,
+}
+
+/// A relay ticket for one peer, held by the receiving device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayTicketView {
+    /// Relay main address (`host:port`, UDP).
+    pub addr: String,
+    pub token: String,
+    pub expires_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

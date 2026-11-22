@@ -1,12 +1,21 @@
 //! Peer fabric lifecycle: start the QUIC endpoint once the device has an id, advertise
 //! candidates in heartbeats, pin exactly the peers the control plane authorizes, keep
 //! connections up (lower DeviceId dials), and measure links (bandwidth probes).
+//!
+//! Reaching peers behind NATs (ADR-0014), in order of preference:
+//! 1. **Direct**: host candidates and the server-reflexive candidate learned by STUN from
+//!    the fabric's own socket. The dialer (lower id) sends QUIC Initials; the other side
+//!    sends punch datagrams to the dialer's candidates so its NAT lets them in.
+//! 2. **Relay**: after `RELAY_AFTER` without a connection, if the control plane offered a
+//!    ticket and this device's owner allows relaying, both sides bind a relay session and
+//!    connect through it. TLS stays end-to-end and pinned; the relay forwards ciphertext.
 
 use crate::state::Shared;
 use nc_api::control::{LinkReport, PeerView};
 use nc_core::DeviceId;
 use nc_core::net::LinkEstimate;
 use nc_identity::Fingerprint;
+use nc_transport::RelayTicket;
 use nc_transport::{Fabric, PeerInfo};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -31,9 +40,36 @@ fn ensure_fabric(s: &Shared) -> anyhow::Result<Option<Arc<Fabric>>> {
     Ok(Some(fabric))
 }
 
+/// Without a direct connection for this long, fall back to the relay.
+pub const RELAY_AFTER: Duration = Duration::from_secs(8);
+/// Minimum time between relay attempts for one peer.
+pub const RELAY_RETRY: Duration = Duration::from_secs(20);
+/// Refresh the server-reflexive address this often (NAT mappings change).
+pub const STUN_EVERY: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Default)]
+pub struct Reach {
+    /// This socket's address as the STUN server saw it.
+    pub srflx: Option<SocketAddr>,
+    last_stun: Option<Instant>,
+    down_since: HashMap<DeviceId, Instant>,
+    relay_attempt: HashMap<DeviceId, Instant>,
+}
+
 /// QUIC candidates to advertise: the bound address if specific, otherwise this machine's
-/// non-loopback IPv4 interface addresses (private ranges first).
+/// non-loopback IPv4 interface addresses (private ranges first), plus the server-reflexive
+/// address from STUN.
 pub fn candidates(s: &Shared) -> Vec<String> {
+    let mut c = host_candidates(s);
+    if let Some(x) = s.reach.lock().srflx.map(|a| a.to_string()) {
+        if !c.contains(&x) {
+            c.push(x);
+        }
+    }
+    c
+}
+
+fn host_candidates(s: &Shared) -> Vec<String> {
     let Some(f) = s.fabric.read().clone() else {
         return Vec::new();
     };
@@ -63,11 +99,47 @@ pub fn candidates(s: &Shared) -> Vec<String> {
         .collect()
 }
 
-/// Apply the authorized peer list from a heartbeat response.
-pub fn apply(s: &Shared, peers: &[PeerView]) {
+async fn resolve(addr: &str) -> Option<SocketAddr> {
+    if let Ok(a) = addr.parse() {
+        return Some(a);
+    }
+    tokio::net::lookup_host(addr)
+        .await
+        .ok()?
+        .find(SocketAddr::is_ipv4)
+}
+
+/// Apply the authorized peer list (and STUN servers) from a heartbeat response.
+pub fn apply(s: &Shared, peers: &[PeerView], stun: &[String]) {
     let Ok(Some(fabric)) = ensure_fabric(s) else {
         return;
     };
+    // Server-reflexive candidate, refreshed every STUN_EVERY.
+    if let Some(server) = stun.first().cloned() {
+        let due = {
+            let mut r = s.reach.lock();
+            let due = r.last_stun.is_none_or(|t| t.elapsed() >= STUN_EVERY);
+            if due {
+                r.last_stun = Some(Instant::now());
+            }
+            due
+        };
+        if due {
+            let (s2, f) = (s.clone(), fabric.clone());
+            tokio::spawn(async move {
+                let Some(addr) = resolve(&server).await else {
+                    return;
+                };
+                match f.stun(addr).await {
+                    Ok(mapped) => {
+                        tracing::info!(%mapped, "server-reflexive address (STUN)");
+                        s2.reach.lock().srflx = Some(mapped);
+                    }
+                    Err(e) => tracing::debug!(error = %e, "STUN query failed"),
+                }
+            });
+        }
+    }
     let infos: Vec<PeerInfo> = peers
         .iter()
         .filter_map(|p| {
@@ -83,18 +155,74 @@ pub fn apply(s: &Shared, peers: &[PeerView]) {
         .iter()
         .map(|p| (p.device_id, p.name.clone()))
         .collect();
+    let tickets: HashMap<DeviceId, _> = peers
+        .iter()
+        .filter_map(|p| p.relay.clone().map(|t| (p.device_id, t)))
+        .collect();
+    let allow_relay = s.policy.read().network.allow_relay;
     for info in infos {
-        if fabric.should_dial(info.device_id)
-            && !fabric.is_connected(info.device_id)
-            && !info.candidates.is_empty()
-        {
-            let f = fabric.clone();
-            tokio::spawn(async move {
-                if let Err(e) = f.connect(&info).await {
-                    tracing::debug!(peer = %info.device_id, error = %e, "peer dial failed; will retry");
-                }
-            });
+        let id = info.device_id;
+        if fabric.is_connected(id) {
+            let mut r = s.reach.lock();
+            r.down_since.remove(&id);
+            continue;
         }
+        let down_for = s
+            .reach
+            .lock()
+            .down_since
+            .entry(id)
+            .or_insert_with(Instant::now)
+            .elapsed();
+        if !s.force_relay && !info.candidates.is_empty() {
+            if fabric.should_dial(id) {
+                let (f, info) = (fabric.clone(), info.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = f.connect(&info).await {
+                        tracing::debug!(peer = %info.device_id, error = %e, "peer dial failed; will retry");
+                    }
+                });
+            } else {
+                // Open our NAT for the dialer's Initials (no-op on open networks).
+                fabric.punch(&info.candidates);
+            }
+        }
+        let Some(t) = tickets.get(&id).cloned() else {
+            continue;
+        };
+        if !allow_relay || !(s.force_relay || down_for >= RELAY_AFTER) {
+            continue;
+        }
+        {
+            let mut r = s.reach.lock();
+            if r.relay_attempt
+                .get(&id)
+                .is_some_and(|at| at.elapsed() < RELAY_RETRY)
+            {
+                continue;
+            }
+            r.relay_attempt.insert(id, Instant::now());
+        }
+        let f = fabric.clone();
+        tokio::spawn(async move {
+            let Some(relay) = resolve(&t.addr).await else {
+                tracing::warn!(addr = %t.addr, "relay address does not resolve");
+                return;
+            };
+            let ticket = RelayTicket {
+                relay,
+                token: t.token,
+            };
+            match f
+                .connect_relayed(&info, &ticket, Duration::from_secs(15))
+                .await
+            {
+                Ok(()) => tracing::info!(peer = %id, %relay, "peer connected through relay"),
+                Err(e) => {
+                    tracing::debug!(peer = %id, error = %e, "relay connection failed; will retry")
+                }
+            }
+        });
     }
 }
 
@@ -164,7 +292,7 @@ pub fn link_reports(s: &Shared) -> Vec<LinkReport> {
                     jitter_ms: st.jitter_ms.unwrap_or(0.0),
                     loss: st.loss.unwrap_or(0.0),
                     throughput_mbps: st.throughput_mbps,
-                    relayed: false,
+                    relayed: p.relayed,
                     age_s: st.last_sample_age_s.unwrap_or(0.0),
                 },
             })

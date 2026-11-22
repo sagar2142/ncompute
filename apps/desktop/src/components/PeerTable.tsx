@@ -30,7 +30,7 @@ export function PeerTable({ peers }: { peers: PeerLink[] }) {
               </span>
             </td>
             <td className="py-1.5 text-xs text-ink-2">
-              {p.connected ? `direct · ${p.remote_addr ?? "?"}` : "not connected"}
+              {p.connected ? `${p.relayed ? "via relay (end-to-end encrypted)" : "direct"} · ${p.remote_addr ?? "?"}` : "not connected"}
             </td>
             <td className="py-1.5 text-right text-ink" title={`QUIC smoothed RTT ${ms(p.stats.quic_rtt_ms)}`}>{ms(p.stats.rtt_ms)}</td>
             <td className="py-1.5 text-right text-ink-2">{ms(p.stats.rtt_p95_ms)}</td>

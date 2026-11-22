@@ -280,6 +280,8 @@ export interface PeerLink {
   fingerprint: string;
   connected: boolean;
   remote_addr: string | null;
+  /** Reached through the relay; the relay forwards ciphertext only. */
+  relayed?: boolean;
   stats: LinkStats;
 }
 
