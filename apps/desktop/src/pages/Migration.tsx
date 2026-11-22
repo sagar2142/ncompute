@@ -3,7 +3,7 @@ import { Button, Card, Empty, Notice, Page, inputClass } from "../components/ui"
 import { AgentError, api } from "../lib/api";
 import { ago, bytes } from "../lib/format";
 import { useAgent, usePoll } from "../lib/store";
-import type { JobView, MigrationView, RoomView } from "../lib/types";
+import type { JobView, MigrationView, RebalanceDecisionView, RebalanceDetail, RoomView } from "../lib/types";
 
 const STEPS = [
   "REQUESTED", "AUTHORIZED", "DEST_VALIDATED", "DEST_RESERVED", "CHECKPOINTING", "TRANSFERRING",
@@ -11,6 +11,13 @@ const STEPS = [
 ];
 
 const ms = (v: number | undefined) => (v == null ? "—" : v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${v} ms`);
+const secs = (v: number | null | undefined) => (v == null ? "unknown" : v >= 120 ? `${(v / 60).toFixed(1)} min` : `${v.toFixed(1)} s`);
+
+const TRIGGER: Record<RebalanceDecisionView["trigger"], string> = {
+  sustained_throttling: "Sustained throttling",
+  predicted_critical: "Heading to critical",
+  low_battery: "Low battery",
+};
 
 export function Migration({ go }: { go: (p: string) => void }) {
   const { status } = useAgent();
@@ -19,6 +26,7 @@ export function Migration({ go }: { go: (p: string) => void }) {
   const room = rooms.data?.[0];
   const jobs = usePoll(() => (room ? api.jobs(room.id) : Promise.resolve([] as JobView[])), 3000, [room?.id]);
   const migrations = usePoll(() => (room ? api.migrations(room.id) : Promise.resolve([] as MigrationView[])), 2000, [room?.id]);
+  const decisions = usePoll(() => (room ? api.rebalance(room.id) : Promise.resolve([] as RebalanceDecisionView[])), 5000, [room?.id]);
 
   if (!signedIn || !room) {
     return (
@@ -48,6 +56,8 @@ export function Migration({ go }: { go: (p: string) => void }) {
           </ul>
         )}
       </Card>
+
+      <RebalanceLog rows={decisions.data ?? []} />
 
       {migrations.data?.length === 0 && <Empty title="No migrations yet" />}
       {migrations.data?.map((m) => <MigrationCard key={m.id} m={m} />)}
@@ -107,9 +117,19 @@ function MigrationCard({ m }: { m: MigrationView }) {
   return (
     <Card
       title={<span>{m.job_name}: {m.source_name} → {m.dest_name}</span>}
-      aside={<span className="num">{m.state.replace(/_/g, " ").toLowerCase()} · {ago(m.created_at)}</span>}
+      aside={
+        <>
+          <OriginTag automatic={!!m.automatic} />
+          <span className="num">{m.state.replace(/_/g, " ").toLowerCase()} · {ago(m.created_at)}</span>
+        </>
+      }
     >
       <div className="flex flex-col gap-4">
+        {m.automatic && m.metrics.rebalance ? (
+          <CostLine d={m.metrics.rebalance} />
+        ) : (
+          m.reason && <div className="text-xs text-ink-2">Reason: {m.reason}</div>
+        )}
         <ol className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs sm:grid-cols-4 lg:grid-cols-7">
           {STEPS.map((s, i) => (
             <li key={s} className="flex items-center gap-1.5">
@@ -129,6 +149,84 @@ function MigrationCard({ m }: { m: MigrationView }) {
           Ownership: epoch {m.from_epoch} on {m.source_name}{m.to_epoch ? ` → epoch ${m.to_epoch} on ${m.dest_name}` : ""}
         </div>
       </div>
+    </Card>
+  );
+}
+
+function OriginTag({ automatic }: { automatic: boolean }) {
+  return (
+    <span
+      className="rounded border border-line-strong px-1.5 py-px text-[10px] font-semibold tracking-wide text-ink-2"
+      title={automatic ? "Started by the control plane's rebalancer" : "Requested by a person"}
+    >
+      {automatic ? "AUTOMATIC" : "MANUAL"}
+    </span>
+  );
+}
+
+/** Why an automatic move happened, in the cost model's own terms. */
+function CostLine({ d }: { d: RebalanceDetail }) {
+  const i = d.inputs;
+  return (
+    <div className="flex flex-col gap-1 rounded-[var(--radius)] border border-line bg-surface-2 px-3 py-2 text-xs text-ink">
+      <div>
+        <span className="font-medium">Trigger:</span> {d.trigger_detail ?? "—"}
+      </div>
+      {i && (
+        <div className="num text-ink-2">
+          Cost {secs(d.decision?.cost_s)} = checkpoint {secs(i.checkpoint_s)} + transfer {secs(i.transfer_s)} + restore {secs(i.restore_s)}
+          {" · "}work left here {secs(i.remaining_work_s_at_source)} vs. there {secs(i.remaining_work_s_at_dest)}
+          {i.dest_thermal_headroom_c != null && ` · destination headroom ${i.dest_thermal_headroom_c.toFixed(0)} °C`}
+        </div>
+      )}
+      {d.decision && <div className="text-ink-2">Decision: {d.decision.reason}</div>}
+    </div>
+  );
+}
+
+function RebalanceLog({ rows }: { rows: RebalanceDecisionView[] }) {
+  return (
+    <Card title="Automatic rebalancing" aside={<span>{rows.length ? `last ${rows.length} decisions` : "no decisions yet"}</span>}>
+      <p className="mb-3 text-xs text-ink-2">
+        The control plane moves checkpoint-capable work off a computer that has throttled for a sustained period, whose
+        temperature trend reaches critical within two minutes, or that runs on battery below its owner&apos;s floor. It only
+        moves to a healthy computer with at least 10 °C of thermal headroom, and a move for speed must gain more than 1.25×
+        its cost. One move per job per 10 minutes. A computer that is already critical stops its work immediately instead.
+      </p>
+      {rows.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="text-ink-2">
+              <tr className="border-b border-line">
+                <th className="py-1.5 pr-3 font-medium">When</th>
+                <th className="py-1.5 pr-3 font-medium">Job</th>
+                <th className="py-1.5 pr-3 font-medium">On</th>
+                <th className="py-1.5 pr-3 font-medium">Trigger</th>
+                <th className="py-1.5 pr-3 font-medium">Outcome</th>
+                <th className="py-1.5 font-medium">Why</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-line">
+              {rows.map((r) => (
+                <tr key={r.id} className="align-top">
+                  <td className="num whitespace-nowrap py-1.5 pr-3 text-ink-2">{ago(r.at)}</td>
+                  <td className="py-1.5 pr-3 text-ink">{r.job_name}</td>
+                  <td className="py-1.5 pr-3 text-ink">{r.source_name}</td>
+                  <td className="whitespace-nowrap py-1.5 pr-3 text-ink">{TRIGGER[r.trigger] ?? r.trigger}</td>
+                  <td className="whitespace-nowrap py-1.5 pr-3">
+                    {r.outcome === "migrate" ? (
+                      <span className="font-medium text-accent">Moved{r.detail.destination ? ` → ${r.detail.destination}` : ""}</span>
+                    ) : (
+                      <span className="text-ink-2">Held</span>
+                    )}
+                  </td>
+                  <td className="py-1.5 text-ink-2">{r.reason}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </Card>
   );
 }

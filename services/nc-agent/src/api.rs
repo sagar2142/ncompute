@@ -103,6 +103,7 @@ pub fn router(state: Shared, port: u16) -> Router {
         .route("/v1/jobs/{job_id}/cancel", post(cancel_job))
         .route("/v1/jobs/{job_id}/migrate", post(migrate_job))
         .route("/v1/rooms/{room_id}/migrations", get(room_migrations))
+        .route("/v1/rooms/{room_id}/rebalance", get(room_rebalance))
         .layer(middleware::from_fn_with_state((state.clone(), port), guard));
     Router::new().merge(protected).with_state(state)
 }
@@ -265,8 +266,9 @@ async fn put_sharing(
                 evict.len()
             ),
         );
-        // Stop the affected containers; each task releases its reservation on exit and
-        // hands the job back to the control plane for re-placement.
+        // Stop the affected containers, saving progress first where it fits in the
+        // revocation window; each task releases its reservation on exit and hands the job
+        // back to the control plane, which resumes it elsewhere from that checkpoint.
         let jobs: Vec<nc_core::JobId> = {
             let ledger = s.ledger.lock();
             evict
@@ -274,8 +276,13 @@ async fn put_sharing(
                 .filter_map(|id| ledger.get(*id).map(|r| r.job_id))
                 .collect()
         };
-        s.executor
-            .stop_jobs_local(&jobs, "owner reduced sharing limits");
+        crate::executor::drain(
+            &s,
+            jobs,
+            "owner reduced sharing limits",
+            crate::executor::REVOCATION_DRAIN,
+            false,
+        );
     }
     Ok(Json(p))
 }
@@ -543,5 +550,15 @@ async fn room_migrations(
 ) -> ApiResult<serde_json::Value> {
     Ok(Json(
         control::user_get(&s, &format!("/v1/rooms/{room_id}/migrations")).await?,
+    ))
+}
+
+/// The control plane rebalancer's decision log for a room.
+async fn room_rebalance(
+    State(s): State<Shared>,
+    axum::extract::Path(room_id): axum::extract::Path<uuid::Uuid>,
+) -> ApiResult<serde_json::Value> {
+    Ok(Json(
+        control::user_get(&s, &format!("/v1/rooms/{room_id}/rebalance")).await?,
     ))
 }

@@ -69,6 +69,11 @@ current state. Agents deduplicate them by key.
 
 ## 3. When to migrate automatically
 
+> Implemented in Phase 11 (ADR-0012). Implemented triggers: sustained THROTTLING
+> (configurable, default 60 s), `seconds_to_critical < 120`, battery below the owner's
+> floor (or on battery when the owner disallows it). Owner revocation and CRITICAL take
+> the device-side drain path below. The others listed here are not triggers yet.
+
 Triggers: sustained THROTTLING (≥ 60 s), `seconds_to_critical < 120`, the owner lowering
 limits below current use, battery below `min_battery_pct`, memory forecast exceeding
 available, or a healthier compatible device becoming available while the job runs degraded.
@@ -83,8 +88,8 @@ migrate ⇔ gain > 1.25 × cost  ∧  dest thermal headroom ≥ 10 °C  ∧  des
 
 Overrides:
 
-- **CRITICAL:** stop immediately. A checkpoint is taken only if the adapter's recent
-  checkpoint time is under 5 s. We never start a transfer while the device is critical. The
+- **CRITICAL:** stop immediately. A checkpoint is taken only if the workload's last measured
+  checkpoint took under 5 s; the request also pauses the workload, which cuts its heat at once. We never start a transfer while the device is critical. The
   job resumes elsewhere from its last registered checkpoint.
 - **Owner revocation:** the device stops within a bounded time (default 10 s), with a
   checkpoint if one fits in that window. It then migrates if a destination exists, otherwise

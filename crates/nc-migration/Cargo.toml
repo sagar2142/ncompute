@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+chrono.workspace = true
+nc-core.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

@@ -116,6 +116,8 @@ async fn main() -> anyhow::Result<()> {
         shutdown: AtomicBool::new(false),
         executor,
         cas: Arc::new(nc_cas::Cas::open(data_dir.join("cas")).context("opening CAS")?),
+        runtime: tokio::runtime::Handle::current(),
+        heartbeat_now: tokio::sync::Notify::new(),
     });
     if cli.enable_fault_injection {
         tracing::warn!("fault injection ENABLED — for controlled tests only");

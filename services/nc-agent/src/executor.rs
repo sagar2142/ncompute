@@ -85,6 +85,10 @@ struct Task {
     checkpointing: bool,
     /// The workload announced its checkpoint handler (safe to signal).
     ckpt_ready: bool,
+    /// The job's adapter supports checkpoint/restore.
+    migratable: bool,
+    /// Duration of the last checkpoint request until the workload saved (ms).
+    last_ckpt_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -205,12 +209,71 @@ impl Executor {
             .count() as u32
     }
 
-    /// Stop the tasks behind specific reservations (owner revocation path).
-    pub fn stop_jobs_local(&self, jobs: &[JobId], msg: &str) {
-        for j in jobs {
-            self.stop(*j, StopReason::Local, msg);
-        }
+    /// Every task on this device.
+    pub fn local_jobs(&self) -> Vec<JobId> {
+        self.tasks.lock().keys().copied().collect()
     }
+}
+
+/// Time a revoked device may spend saving progress before its work stops (08 §3).
+pub const REVOCATION_DRAIN: Duration = Duration::from_secs(10);
+/// CRITICAL: a checkpoint is attempted only if the workload's last one took less than this.
+pub const CRITICAL_DRAIN: Duration = Duration::from_secs(5);
+
+/// Stop tasks, first saving a checkpoint (and pausing the workload, which also cuts its
+/// heat) for checkpointable workloads when that fits in `budget`
+/// (`08-migration-and-recovery.md` §3). With `measured_only`, only workloads whose last
+/// checkpoint was measured faster than `budget` try (the CRITICAL path never gambles).
+/// The checkpoint is registered before the stop, so the re-placed job resumes from it.
+/// Returns the number of tasks being stopped.
+pub fn drain(
+    s: &Shared,
+    jobs: Vec<JobId>,
+    msg: &str,
+    budget: Duration,
+    measured_only: bool,
+) -> u32 {
+    let plan: Vec<(JobId, bool)> = {
+        let tasks = s.executor.tasks.lock();
+        jobs.into_iter()
+            .filter_map(|j| {
+                tasks.get(&j).map(|t| {
+                    let fits = !measured_only
+                        || t.last_ckpt_ms
+                            .is_some_and(|ms| u128::from(ms) < budget.as_millis());
+                    let save =
+                        t.migratable && t.ckpt_ready && !t.held && t.stop_reason.is_none() && fits;
+                    (j, save)
+                })
+            })
+            .collect()
+    };
+    let n = plan.len() as u32;
+    for (job, save) in plan {
+        if !save {
+            s.executor.stop(job, StopReason::Local, msg);
+            continue;
+        }
+        let (s2, msg) = (s.clone(), msg.to_string());
+        s.runtime.spawn(async move {
+            let t0 = Instant::now();
+            let note = match tokio::time::timeout(budget, checkpoint_now(&s2, job, true)).await {
+                Ok(Ok(v)) => format!(
+                    "{msg}; progress saved first (checkpoint seq {}, {} ms)",
+                    v["seq"],
+                    t0.elapsed().as_millis()
+                ),
+                Ok(Err(e)) => format!("{msg}; no final checkpoint ({e})"),
+                Err(_) => format!(
+                    "{msg}; final checkpoint did not fit in {} s",
+                    budget.as_secs()
+                ),
+            };
+            tracing::info!(%job, note = %note, "drained");
+            s2.executor.stop(job, StopReason::Local, &note);
+        });
+    }
+    n
 }
 
 // ---------------------------------------------------------------- control-plane I/O
@@ -501,6 +564,8 @@ async fn run(
             paused_seq: None,
             checkpointing: false,
             ckpt_ready: false,
+            migratable: spec.checkpoint.adapter.is_migratable(),
+            last_ckpt_ms: None,
         },
     );
     let outcome = execute(&s, &http, job, epoch, &spec, gpu_index, &mode, &ws, stop).await;
@@ -1101,8 +1166,9 @@ async fn checkpoint_now(s: &Shared, job: JobId, pause: bool) -> Result<serde_jso
             .map_err(|_| "workload did not checkpoint in time (does it call Checkpointer.should_checkpoint()?)".to_string())?
             .map_err(|_| "execution ended before checkpointing".to_string())?;
         saved.create_ms = t0.elapsed().as_millis() as u64;
-        if pause {
-            if let Some(t) = s.executor.tasks.lock().get_mut(&job) {
+        if let Some(t) = s.executor.tasks.lock().get_mut(&job) {
+            t.last_ckpt_ms = Some(saved.create_ms);
+            if pause {
                 t.paused_seq = Some(seq);
             }
         }

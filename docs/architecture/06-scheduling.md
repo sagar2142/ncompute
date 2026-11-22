@@ -73,8 +73,16 @@ calibration), with confidence lowered accordingly.
 
 ### Score
 
-`score = ECT × (1 + thermal_penalty + utilization_penalty + reliability_penalty + confidence_penalty)`.
-Lower is better. Each term is reported. The **explanation** lists every filtered device
+`score = ECT × (1 + thermal_penalty + utilization_penalty + reliability_penalty + confidence_penalty − preference_bonus)`.
+Lower is better. Each term is reported.
+
+**Temperature-aware placement (Phase 10).** Heartbeats carry each subsystem's distance to
+its critical threshold (`headroom = critical − current`, CPU plus the GPU the job would
+get). A device with < 10 °C of headroom is filtered out ("thermal headroom 6 °C < 10 °C to
+critical"). Above that, `thermal_penalty = max(0.25 if WARM, 0.5 × (25 − headroom) / 15)`,
+clamped to [0, 0.5]. So of two otherwise equal devices the cooler one wins, and a device
+running close to its limit gets new work only when nothing cooler fits. A device that
+exposes no temperatures gets no headroom penalty; the confidence penalty covers it. The **explanation** lists every filtered device
 with its reason and the top three candidates with every score term, and it is stored in
 `scheduler_decisions`.
 
@@ -93,6 +101,12 @@ with its reason and the top three candidates with every score term, and it is st
 Target: p95 placement latency < 10 ms for pools ≤ 64 devices (bench: `nc-scheduler/benches`).
 
 ## 4. Adaptive load balancer
+
+Implemented as the control plane's **rebalancer** (`services/nc-control-plane/src/rebalance.rs`,
+policy in `nc-migration::policy`, decision record in ADR-0012). Implemented triggers:
+sustained THROTTLING, predicted critical, low battery. Utilization imbalance, memory
+pressure and link congestion are not triggers yet. Every outcome change is recorded in
+`rebalance_decisions` and shown on the desktop Migration page.
 
 Runs every 15 s on the control plane over a cluster snapshot. It detects utilization
 imbalance (CPU/GPU spread > 40 points), memory pressure > 90%, THROTTLING, link

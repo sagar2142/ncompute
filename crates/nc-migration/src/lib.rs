@@ -151,55 +151,8 @@ pub fn recovery_for(failed_in: State) -> Recovery {
     }
 }
 
-/// Benefit model for *automatic* migration (§3): migrate only if the expected gain beats
-/// the full cost by 25%, and the destination has thermal headroom.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct CostInputs {
-    pub checkpoint_s: f64,
-    pub transfer_s: f64,
-    pub restore_s: f64,
-    pub remaining_work_s_at_source: f64,
-    pub remaining_work_s_at_dest: f64,
-    pub dest_thermal_headroom_c: f64,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct CostDecision {
-    pub migrate: bool,
-    pub cost_s: f64,
-    pub gain_s: f64,
-    pub reason: String,
-}
-
-pub fn evaluate(c: &CostInputs) -> CostDecision {
-    let cost_s = c.checkpoint_s + c.transfer_s + c.restore_s;
-    let gain_s = c.remaining_work_s_at_source - c.remaining_work_s_at_dest;
-    let (migrate, reason) = if c.dest_thermal_headroom_c < 10.0 {
-        (
-            false,
-            format!(
-                "destination thermal headroom {:.0} °C < 10 °C",
-                c.dest_thermal_headroom_c
-            ),
-        )
-    } else if gain_s > 1.25 * cost_s {
-        (
-            true,
-            format!("gain {gain_s:.0} s > 1.25 × cost {cost_s:.0} s"),
-        )
-    } else {
-        (
-            false,
-            format!("gain {gain_s:.0} s does not justify cost {cost_s:.0} s"),
-        )
-    };
-    CostDecision {
-        migrate,
-        cost_s,
-        gain_s,
-        reason,
-    }
-}
+pub mod policy;
+pub use policy::{CostDecision, CostInputs, Trigger, evaluate};
 
 #[cfg(test)]
 mod tests {
@@ -240,33 +193,6 @@ mod tests {
         assert_eq!(
             recovery_for(State::OwnershipTransferred),
             Recovery::LeaseRecovery
-        );
-    }
-
-    #[test]
-    fn cost_model() {
-        let c = CostInputs {
-            checkpoint_s: 5.0,
-            transfer_s: 20.0,
-            restore_s: 5.0,
-            remaining_work_s_at_source: 600.0,
-            remaining_work_s_at_dest: 300.0,
-            dest_thermal_headroom_c: 25.0,
-        };
-        assert!(evaluate(&c).migrate);
-        assert!(
-            !evaluate(&CostInputs {
-                remaining_work_s_at_source: 330.0,
-                ..c
-            })
-            .migrate
-        );
-        assert!(
-            !evaluate(&CostInputs {
-                dest_thermal_headroom_c: 5.0,
-                ..c
-            })
-            .migrate
         );
     }
 }

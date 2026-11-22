@@ -25,6 +25,7 @@ fn run(state: Shared, collector: &mut Collector) {
     let mut interval = Duration::from_millis(u64::from(cfg.fast_interval_ms));
     let mut next = Instant::now();
     let mut healthy_idle_since: Option<Instant> = None;
+    let mut last_overall: Option<HealthState> = None;
 
     while !state.shutdown.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -41,6 +42,12 @@ fn run(state: Shared, collector: &mut Collector) {
         let policy = state.policy.read().clone();
         let report = engine.observe(&sample, &policy);
         state.apply_health_actions(&report.actions);
+        // Tell the control plane about health changes at once (both directions), so placement
+        // and the rebalancer do not act on a state up to one heartbeat interval old.
+        if last_overall.is_some_and(|prev| prev != report.overall) {
+            state.heartbeat_now.notify_one();
+        }
+        last_overall = Some(report.overall);
 
         let capacity = {
             let inv = state.inventory.read();

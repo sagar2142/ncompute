@@ -2694,6 +2694,8 @@ dependencies = [
 name = "nc-migration"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "nc-core",
  "serde",
  "thiserror 2.0.21",
 ]

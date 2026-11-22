@@ -362,7 +362,22 @@ pub(crate) async fn load_candidates(
             active_jobs: g.jobs,
             local_time: (now + Duration::minutes(i64::from(summary.utc_offset_minutes)))
                 .naive_utc(),
+            headroom: headroom_of(&summary),
         });
     }
     Ok(out)
+}
+
+/// Thermal headroom per subsystem from a heartbeat's health digest.
+pub(crate) fn headroom_of(summary: &nc_api::control::TelemetrySummary) -> nc_scheduler::Headroom {
+    let mut h = nc_scheduler::Headroom::default();
+    for d in &summary.subsystems {
+        let Some(room) = d.headroom_c() else { continue };
+        if d.subsystem == "cpu" {
+            h.cpu_c = Some(room);
+        } else if let Some(i) = d.subsystem.strip_prefix("gpu").and_then(|i| i.parse().ok()) {
+            h.gpus_c.push((i, room));
+        }
+    }
+    h
 }

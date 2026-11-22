@@ -7,60 +7,11 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use nc_api::control::*;
-use nc_control_plane::{AppState, Config, MIGRATOR, router};
+mod common;
+
+use common::{TestDb, inventory};
+use nc_control_plane::{AppState, Config, router};
 use serde_json::json;
-use sqlx::postgres::PgPoolOptions;
-
-struct TestDb {
-    admin_url: String,
-    name: String,
-    pool: sqlx::PgPool,
-}
-
-impl TestDb {
-    async fn new() -> Option<Self> {
-        let Ok(admin_url) = std::env::var("NC_TEST_DATABASE_URL") else {
-            eprintln!("NC_TEST_DATABASE_URL not set; skipping control-plane integration test");
-            return None;
-        };
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&admin_url)
-            .await
-            .expect("admin connect");
-        let name = format!("nc_t_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE DATABASE {name}"))
-            .execute(&admin)
-            .await
-            .expect("create db");
-        admin.close().await;
-        let (base, _) = admin_url.rsplit_once('/').expect("db url");
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .connect(&format!("{base}/{name}"))
-            .await
-            .expect("connect");
-        MIGRATOR.run(&pool).await.expect("migrate");
-        Some(Self {
-            admin_url,
-            name,
-            pool,
-        })
-    }
-
-    async fn drop(self) {
-        self.pool.close().await;
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&self.admin_url)
-            .await
-            .expect("admin");
-        sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
-            .execute(&admin)
-            .await
-            .expect("drop");
-    }
-}
 
 async fn serve(pool: sqlx::PgPool) -> String {
     let state = AppState::new(pool, Config::default());
@@ -83,40 +34,9 @@ async fn account(http: &reqwest::Client, base: &str, email: &str) -> SessionResp
     r.json().await.unwrap()
 }
 
-/// Minimal synthetic inventory (control-plane tests don't need real hardware).
-fn inventory() -> nc_core::hardware::HardwareInventory {
-    use nc_core::hardware::*;
-    HardwareInventory {
-        collected_at: chrono::Utc::now(),
-        os: OsInfo {
-            family: OsFamily::Linux,
-            name: "TestOS".into(),
-            version: None,
-            kernel: None,
-            arch: "x86_64".into(),
-            hostname: None,
-        },
-        cpu: CpuInfo {
-            brand: "cpu".into(),
-            vendor: "v".into(),
-            physical_cores: Some(4),
-            logical_cores: 8,
-            base_mhz: None,
-        },
-        memory: MemoryInfo {
-            total_bytes: 16 << 30,
-            swap_total_bytes: 0,
-        },
-        gpus: vec![],
-        disks: vec![],
-        power: PowerInfo { has_battery: false },
-        sensors: SensorAvailability::default(),
-    }
-}
-
 #[tokio::test]
 async fn device_lifecycle_rooms_and_audit() {
-    let Some(db) = TestDb::new().await else {
+    let Some(db) = TestDb::new("t").await else {
         return;
     };
     let base = serve(db.pool.clone()).await;

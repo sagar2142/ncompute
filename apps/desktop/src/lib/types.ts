@@ -381,10 +381,45 @@ export interface MigrationView {
     checkpoint?: { seq: number; size_bytes: number; new_bytes: number; create_ms: number };
     restore?: { restore_ms: number; transfer?: { bytes_on_wire: number; chunks_fetched: number; chunks_already_present: number; ms: number; logical_bytes: number } };
     interruption_upper_bound_ms?: number;
+    rebalance?: RebalanceDetail;
   };
   created_at: string;
   finished_at: string | null;
   events: { at: string; from_state: string | null; to_state: string; detail: unknown }[];
+  /** Started by the control plane's rebalancer rather than a person. */
+  automatic?: boolean;
+}
+
+/** Cost-model record kept with automatic migrations and rebalancer decisions. */
+export interface RebalanceDetail {
+  trigger_detail?: string;
+  inputs?: {
+    checkpoint_s: number;
+    transfer_s: number;
+    restore_s: number;
+    remaining_work_s_at_source: number | null;
+    remaining_work_s_at_dest: number | null;
+    dest_thermal_headroom_c: number | null;
+    safety: boolean;
+  };
+  decision?: { migrate: boolean; cost_s: number; gain_s: number | null; reason: string };
+  basis?: Record<string, string | number | null>;
+  destination?: string | null;
+}
+
+export interface RebalanceDecisionView {
+  id: number;
+  at: string;
+  job_id: string;
+  job_name: string;
+  source_device: string;
+  source_name: string;
+  trigger: "sustained_throttling" | "predicted_critical" | "low_battery";
+  outcome: "migrate" | "hold";
+  reason: string;
+  dest_device: string | null;
+  migration_id: string | null;
+  detail: RebalanceDetail;
 }
 
 export interface JobView {

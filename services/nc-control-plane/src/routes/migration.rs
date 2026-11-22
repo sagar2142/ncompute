@@ -596,52 +596,61 @@ pub async fn ack_command(
 
 // ---------------------------------------------------------------- migration request
 
-pub async fn migrate(
-    State(s): State<Arc<AppState>>,
-    user: UserAuth,
-    Path(job): Path<uuid::Uuid>,
-    Json(req): Json<MigrateRequest>,
-) -> ApiResult<MigrationView> {
+/// Who asked for a migration, and why it is allowed.
+pub(crate) struct Requester {
+    /// `None` = the rebalancer.
+    pub account: Option<nc_core::AccountId>,
+    /// Detail for the REQUESTED event.
+    pub requested: serde_json::Value,
+    /// Detail for the AUTHORIZED event.
+    pub authorized: serde_json::Value,
+}
+
+pub(crate) struct Started {
+    pub id: uuid::Uuid,
+    pub dest: DeviceId,
+}
+
+/// Validate and start a migration: REQUESTED → … → CHECKPOINTING. Shared by manual
+/// requests and the rebalancer, so both pass the same checks: migratable adapter, RUNNING
+/// job, destination through the scheduler's hard filters, one active migration per job.
+pub(crate) async fn start_migration(
+    s: &AppState,
+    job: uuid::Uuid,
+    dest: Option<DeviceId>,
+    reason: String,
+    by: Requester,
+    extra_metrics: Option<serde_json::Value>,
+) -> Result<Started, AppError> {
+    let mut tx = s.pool.begin().await?;
     let r = sqlx::query(
-        "SELECT j.room_id, j.submitter_id, j.state, j.current_epoch, j.lease_holder, j.spec, m.role
-         FROM jobs j LEFT JOIN room_members m ON m.room_id = j.room_id AND m.account_id = $2 WHERE j.id = $1",
+        "SELECT room_id, state, current_epoch, lease_holder, spec FROM jobs WHERE id = $1 FOR UPDATE",
     )
     .bind(job)
-    .bind(user.account_id.0)
-    .fetch_optional(&s.pool)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::not_found("job not found"))?;
-    let role = r
-        .get::<Option<String>, _>(6)
-        .and_then(|x| RoomRole::parse(&x))
-        .ok_or_else(|| AppError::not_found("job not found"))?;
-    if r.get::<uuid::Uuid, _>(1) != user.account_id.0 && !role.can_manage() {
-        return Err(AppError::forbidden(
-            "only the submitter or a room manager can migrate a job",
-        ));
-    }
-    let spec: JobSpec = serde_json::from_value(r.get(5)).map_err(anyhow::Error::from)?;
+    let spec: JobSpec = serde_json::from_value(r.get(4)).map_err(anyhow::Error::from)?;
     if !spec.checkpoint.adapter.is_migratable() {
         return Err(AppError::conflict(
             "this job does not support checkpointing (adapter none); it cannot migrate",
         ));
     }
-    if r.get::<String, _>(2) != "RUNNING" {
+    if r.get::<String, _>(1) != "RUNNING" {
         return Err(AppError::conflict("only RUNNING jobs can migrate"));
     }
-    let from: i64 = r.get(3);
+    let from: i64 = r.get(2);
     let src = DeviceId(
-        r.get::<Option<uuid::Uuid>, _>(4)
+        r.get::<Option<uuid::Uuid>, _>(3)
             .ok_or_else(|| AppError::conflict("job has no lease holder"))?,
     );
     let room: uuid::Uuid = r.get(0);
 
     // Destination validation through the scheduler's hard filters (+ scoring if unspecified).
-    let mut tx = s.pool.begin().await?;
     let mut pinned = spec.clone();
-    pinned.placement.pin_device = req.dest_device;
+    pinned.placement.pin_device = dest;
     let excluded = [src];
-    let candidates = crate::placement::load_candidates(&mut tx, &s, room, &spec).await?;
+    let candidates = crate::placement::load_candidates(&mut tx, s, room, &spec).await?;
     let decision = nc_scheduler::place(
         &nc_scheduler::JobRequest {
             spec: &pinned,
@@ -651,11 +660,11 @@ pub async fn migrate(
         },
         &candidates,
     );
-    let Some(dest) = decision.chosen else {
+    let Some(chosen) = decision.chosen else {
         let why = decision
             .candidates
             .iter()
-            .find(|c| Some(c.device_id) == req.dest_device)
+            .find(|c| Some(c.device_id) == dest)
             .map(|c| c.rejections.join("; "))
             .unwrap_or_else(|| decision.summary.clone());
         return Err(AppError::conflict(format!(
@@ -664,16 +673,17 @@ pub async fn migrate(
     };
     let id = uuid::Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO migrations(id, job_id, source_device, dest_device, from_epoch, state, reason, requested_by)
-         VALUES($1,$2,$3,$4,$5,'REQUESTED',$6,$7)",
+        "INSERT INTO migrations(id, job_id, source_device, dest_device, from_epoch, state, reason, requested_by, metrics)
+         VALUES($1,$2,$3,$4,$5,'REQUESTED',$6,$7,$8)",
     )
     .bind(id)
     .bind(job)
     .bind(src.0)
-    .bind(dest.0)
+    .bind(chosen.0)
     .bind(from)
-    .bind(req.reason.clone().unwrap_or_else(|| "manual".into()))
-    .bind(user.account_id.0)
+    .bind(&reason)
+    .bind(by.account.map(|a| a.0))
+    .bind(extra_metrics.unwrap_or_else(|| serde_json::json!({})))
     .execute(&mut *tx)
     .await
     .map_err(|e| match AppError::from(e) {
@@ -682,16 +692,10 @@ pub async fn migrate(
     })?;
     sqlx::query("INSERT INTO migration_events(migration_id, from_state, to_state, detail) VALUES($1, NULL, 'REQUESTED', $2)")
         .bind(id)
-        .bind(serde_json::json!({ "by": user.email }))
+        .bind(&by.requested)
         .execute(&mut *tx)
         .await?;
-    advance(
-        &mut tx,
-        id,
-        M::Authorized,
-        serde_json::json!({ "role": role.as_str() }),
-    )
-    .await?;
+    advance(&mut tx, id, M::Authorized, by.authorized).await?;
     advance(
         &mut tx,
         id,
@@ -706,11 +710,20 @@ pub async fn migrate(
         serde_json::json!({ "resources": spec.resources }),
     )
     .await?;
-    sqlx::query("UPDATE jobs SET state = 'MIGRATING', updated_at = now() WHERE id = $1 AND current_epoch = $2")
-        .bind(job)
-        .bind(from)
-        .execute(&mut *tx)
-        .await?;
+    let moved = sqlx::query(
+        "UPDATE jobs SET state = 'MIGRATING', updated_at = now()
+         WHERE id = $1 AND current_epoch = $2 AND state = 'RUNNING'",
+    )
+    .bind(job)
+    .bind(from)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if moved != 1 {
+        return Err(AppError::conflict(
+            "job changed state while starting the migration",
+        ));
+    }
     enqueue(
         &mut tx,
         src,
@@ -732,17 +745,62 @@ pub async fn migrate(
     audit::append_tx(
         &mut tx,
         Event {
-            actor_account: Some(user.account_id),
+            actor_account: by.account,
             actor_device: None,
-            action: "job.migrate",
+            action: if by.account.is_some() {
+                "job.migrate"
+            } else {
+                "job.auto_migrate"
+            },
             target: Some(format!("job:{job}")),
-            detail: serde_json::json!({ "migration": id, "from": src, "to": dest }),
+            detail: serde_json::json!({ "migration": id, "from": src, "to": chosen, "reason": reason }),
         },
     )
     .await?;
     tx.commit().await?;
     s.notifier.wake(src);
-    migration_view(&s, id).await.map(Json)
+    Ok(Started { id, dest: chosen })
+}
+
+/// Manual migration requested by the job's submitter or a room manager.
+pub async fn migrate(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+    Path(job): Path<uuid::Uuid>,
+    Json(req): Json<MigrateRequest>,
+) -> ApiResult<MigrationView> {
+    let r = sqlx::query(
+        "SELECT j.submitter_id, m.role
+         FROM jobs j LEFT JOIN room_members m ON m.room_id = j.room_id AND m.account_id = $2 WHERE j.id = $1",
+    )
+    .bind(job)
+    .bind(user.account_id.0)
+    .fetch_optional(&s.pool)
+    .await?
+    .ok_or_else(|| AppError::not_found("job not found"))?;
+    let role = r
+        .get::<Option<String>, _>(1)
+        .and_then(|x| RoomRole::parse(&x))
+        .ok_or_else(|| AppError::not_found("job not found"))?;
+    if r.get::<uuid::Uuid, _>(0) != user.account_id.0 && !role.can_manage() {
+        return Err(AppError::forbidden(
+            "only the submitter or a room manager can migrate a job",
+        ));
+    }
+    let started = start_migration(
+        &s,
+        job,
+        req.dest_device,
+        req.reason.clone().unwrap_or_else(|| "manual".into()),
+        Requester {
+            account: Some(user.account_id),
+            requested: serde_json::json!({ "by": user.email }),
+            authorized: serde_json::json!({ "role": role.as_str() }),
+        },
+        None,
+    )
+    .await?;
+    migration_view(&s, started.id).await.map(Json)
 }
 
 /// Fail + roll back pre-ownership migrations that stalled.
@@ -774,7 +832,7 @@ pub(crate) async fn migration_view(
 ) -> Result<MigrationView, AppError> {
     let r = sqlx::query(
         "SELECT m.job_id, j.name, m.source_device, ds.name, m.dest_device, dd.name, m.from_epoch, m.to_epoch,
-                m.state, m.reason, m.error, m.metrics, m.created_at, m.finished_at
+                m.state, m.reason, m.error, m.metrics, m.created_at, m.finished_at, m.requested_by IS NULL
          FROM migrations m JOIN jobs j ON j.id = m.job_id
          JOIN devices ds ON ds.id = m.source_device JOIN devices dd ON dd.id = m.dest_device WHERE m.id = $1",
     )
@@ -805,6 +863,7 @@ pub(crate) async fn migration_view(
         created_at: r.get(12),
         finished_at: r.get(13),
         events,
+        automatic: r.get(14),
     })
 }
 
@@ -836,4 +895,48 @@ pub async fn room_migrations(
         out.push(migration_view(&s, id).await?);
     }
     Ok(Json(out))
+}
+
+/// The rebalancer's decision log for a room: why work moved, and why it did not.
+pub async fn room_rebalance(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+    Path(room): Path<uuid::Uuid>,
+) -> ApiResult<Vec<RebalanceDecisionView>> {
+    let member = sqlx::query("SELECT 1 FROM room_members WHERE room_id = $1 AND account_id = $2")
+        .bind(room)
+        .bind(user.account_id.0)
+        .fetch_optional(&s.pool)
+        .await?
+        .is_some();
+    if !member {
+        return Err(AppError::not_found("room not found"));
+    }
+    let rows = sqlx::query(
+        "SELECT r.id, r.at, r.job_id, j.name, r.source_device, d.name, r.trigger, r.outcome, r.reason,
+                r.dest_device, r.migration_id, r.detail
+         FROM rebalance_decisions r JOIN jobs j ON j.id = r.job_id JOIN devices d ON d.id = r.source_device
+         WHERE r.room_id = $1 ORDER BY r.id DESC LIMIT 50",
+    )
+    .bind(room)
+    .fetch_all(&s.pool)
+    .await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| RebalanceDecisionView {
+                id: r.get(0),
+                at: r.get(1),
+                job_id: JobId(r.get(2)),
+                job_name: r.get(3),
+                source_device: DeviceId(r.get(4)),
+                source_name: r.get(5),
+                trigger: r.get(6),
+                outcome: r.get(7),
+                reason: r.get(8),
+                dest_device: r.get::<Option<uuid::Uuid>, _>(9).map(DeviceId),
+                migration_id: r.get(10),
+                detail: r.get(11),
+            })
+            .collect(),
+    ))
 }

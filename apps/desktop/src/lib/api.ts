@@ -6,6 +6,7 @@ import type {
   JobView,
   LocalTask,
   MigrationView,
+  RebalanceDecisionView,
   Notification,
   PeersResponse,
   RoomView,
@@ -82,6 +83,7 @@ export const api = {
   localTasks: () => call<LocalTask[]>("GET", "/v1/workloads/local"),
   migrate: (jobId: string, dest: string | null) => call<MigrationView>("POST", `/v1/jobs/${jobId}/migrate`, { dest_device: dest, reason: "manual (desktop)" }),
   migrations: (roomId: string) => call<MigrationView[]>("GET", `/v1/rooms/${roomId}/migrations`),
+  rebalance: (roomId: string) => call<RebalanceDecisionView[]>("GET", `/v1/rooms/${roomId}/rebalance`),
   pingPeer: (deviceId: string) => call<{ rtt_ms: number }>("POST", `/v1/peers/${deviceId}/ping`),
 };
 

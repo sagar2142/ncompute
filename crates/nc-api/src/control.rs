@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use nc_core::hardware::HardwareInventory;
-use nc_core::health::{Confidence, HealthState};
+use nc_core::health::{Confidence, HealthState, SubsystemDigest};
 use nc_core::policy::SharingPolicy;
 use nc_core::resources::CapacityView;
 use nc_core::{AccountId, DeviceId, RoomId};
@@ -112,6 +112,13 @@ pub struct TelemetrySummary {
     /// Workload images already present on the device (startup-time estimate).
     #[serde(default)]
     pub cached_images: Vec<String>,
+    /// Per-subsystem health (rebalancer triggers, thermal headroom for placement).
+    #[serde(default)]
+    pub subsystems: Vec<SubsystemDigest>,
+    /// CPU speed factor in (0, 1]: the lower of the OS performance limit and firmware passive
+    /// cooling limit, divided by 100. `None` = the platform exposes neither.
+    #[serde(default)]
+    pub cpu_perf_factor: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -512,4 +519,28 @@ pub struct MigrationView {
     pub created_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
     pub events: Vec<MigrationEventView>,
+    /// Started by the control plane's rebalancer rather than a person.
+    #[serde(default)]
+    pub automatic: bool,
+}
+
+/// One rebalancer evaluation outcome for a running job. Recorded when the outcome or its
+/// reason changes, so the log shows why work moved, and why it did not.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RebalanceDecisionView {
+    pub id: i64,
+    pub at: DateTime<Utc>,
+    pub job_id: JobId,
+    pub job_name: String,
+    pub source_device: DeviceId,
+    pub source_name: String,
+    /// `sustained_throttling`, `predicted_critical`, `low_battery`.
+    pub trigger: String,
+    /// `migrate` or `hold`.
+    pub outcome: String,
+    pub reason: String,
+    pub dest_device: Option<DeviceId>,
+    pub migration_id: Option<uuid::Uuid>,
+    /// Cost-model inputs and outputs (seconds), with the basis of each estimate.
+    pub detail: serde_json::Value,
 }

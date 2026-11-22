@@ -3,6 +3,7 @@
 Same seed, same data, same order: an uninterrupted run and a run that is checkpointed,
 migrated to another computer, and restored must end with bitwise-identical weights.
 """
+import os
 import time
 
 import ncompute
@@ -11,6 +12,8 @@ from ncompute.checkpoint import Checkpointer
 from ncompute.torch import load_training_state, model_digest, save_training_state
 
 STEPS = 400
+# Pacing only (wall-clock length of the job); does not change any computed value.
+STEP_SLEEP_S = float(os.environ.get("TRAIN_STEP_SLEEP_S", "0.08"))
 BATCH = 64
 torch.manual_seed(1234)
 torch.use_deterministic_algorithms(True)
@@ -54,7 +57,7 @@ while step < STEPS:
     sched.step()
     step += 1
     steps_here += 1
-    time.sleep(0.08)  # make the job long enough to migrate mid-way
+    time.sleep(STEP_SLEEP_S)  # make the job long enough to migrate mid-way
     if step % 10 == 0:
         ncompute.progress(step / STEPS, step=step, message=f"loss {loss.item():.5f}")
     if ck.should_checkpoint():

@@ -5,6 +5,7 @@ pub mod audit;
 pub mod auth;
 pub mod error;
 mod placement;
+mod rebalance;
 mod routes;
 
 use axum::Router;
@@ -31,6 +32,38 @@ pub struct Config {
     pub long_poll: std::time::Duration,
     /// Background placement / reaper period.
     pub tick: std::time::Duration,
+    /// Automatic migration (Phases 10–11).
+    pub rebalance: RebalanceConfig,
+}
+
+/// Rebalancer settings (`06-scheduling.md` §4). Defaults follow the architecture docs;
+/// tests shorten them.
+#[derive(Debug, Clone)]
+pub struct RebalanceConfig {
+    pub enabled: bool,
+    /// Evaluation period.
+    pub interval: std::time::Duration,
+    /// THROTTLING must last this long before it counts as a trigger.
+    pub throttle_sustain: std::time::Duration,
+    /// No second performance-driven migration of the same job within this window.
+    pub cooldown: std::time::Duration,
+    /// Performance-driven automatic migrations allowed per hour, cluster-wide:
+    /// `max(budget_min_per_hour, ceil(budget_fraction × running jobs))`.
+    pub budget_fraction: f64,
+    pub budget_min_per_hour: u32,
+}
+
+impl Default for RebalanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval: std::time::Duration::from_secs(15),
+            throttle_sustain: std::time::Duration::from_secs(60),
+            cooldown: std::time::Duration::from_secs(600),
+            budget_fraction: 0.2,
+            budget_min_per_hour: 1,
+        }
+    }
 }
 
 impl Default for Config {
@@ -43,6 +76,7 @@ impl Default for Config {
             lease_grace: chrono::Duration::seconds(10),
             long_poll: std::time::Duration::from_secs(20),
             tick: std::time::Duration::from_secs(1),
+            rebalance: RebalanceConfig::default(),
         }
     }
 }
@@ -82,6 +116,7 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Start the placement + lease-reaper loop.
 pub fn spawn_background(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(rebalance::run(state.clone()));
     tokio::spawn(placement::background(state))
 }
 
@@ -116,6 +151,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/jobs/{id}/cancel", post(jobs::cancel))
         .route("/v1/jobs/{id}/migrate", post(migration::migrate))
         .route("/v1/rooms/{id}/migrations", get(migration::room_migrations))
+        .route("/v1/rooms/{id}/rebalance", get(migration::room_rebalance))
         .route(
             "/v1/executions/{job}/{epoch}/checkpoints",
             post(migration::register_checkpoint),

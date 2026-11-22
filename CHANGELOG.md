@@ -5,6 +5,33 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ## [Unreleased]
 
+### Added — Phases 10–11 (temperature-aware balancing, automatic migration)
+- Heartbeats carry a per-subsystem health digest (state, since, metric, critical threshold, seconds-to-critical)
+  and a CPU slowdown factor; the agent sends one immediately when the health engine asks for a migration evaluation.
+- Scheduler: thermal headroom per device (CPU + granted GPU). < 10 °C to critical is a hard filter; a graded
+  penalty up to 0.5 below 25 °C makes the cooler of two otherwise equal devices win.
+- Control plane rebalancer: sustained THROTTLING, predicted critical (< 120 s) and low battery move checkpointable
+  work through the same path as manual migrations. Guards: HEALTHY destination for performance moves, 3
+  confirmations, 10-minute per-job cooldown, one migration per device, hourly budget, gain > 1.25 × cost.
+  Decision log (`rebalance_decisions`, `GET /v1/rooms/{id}/rebalance`) records why work moved and why it did not.
+- `nc-migration::policy`: trigger detection, rate-based remaining-work estimate, cost model with safety override,
+  anti-thrashing guards (pure, unit-tested).
+- Agent drain: owner revocation (10 s) and CRITICAL (5 s, only if the last checkpoint was measured faster) save
+  and pause checkpointable workloads before stopping them, so the job resumes elsewhere without losing that work.
+- Desktop Migration page: AUTOMATIC/MANUAL tag, the cost model behind each automatic move, rebalancer decision log.
+- Control plane flags: `--no-rebalance`, `--rebalance-interval-s`, `--throttle-sustain-s`, `--migration-cooldown-s`,
+  `--migration-budget-min-per-hour`.
+- Agent sends a heartbeat as soon as its overall health changes, so placement and the rebalancer see current state.
+- e2e scenarios `10-auto-migration.mjs` and `11-drain.mjs` (revocation and CRITICAL drains); `train.py` pacing via
+  `TRAIN_STEP_SLEEP_S` (does not change computed values).
+
+### Changed
+- Manual and automatic migrations share `start_migration`; starting now fails cleanly if the job changed state.
+- "No eligible device" explanations name each device and why it was filtered.
+
+### Fixed
+- Flaky lease test read the live `waiting_reason` instead of the durable execution record.
+
 ### Added — Phases 7–8 (checkpoints, live migration)
 - `nc-cas`: content-addressed store (FastCDC, BLAKE3, zstd, atomic writes, verified reads, path-safe restore).
 - `nc-migration`: 13-state migration state machine, rollback rules, migration cost model.

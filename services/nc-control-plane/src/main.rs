@@ -20,6 +20,22 @@ struct Cli {
     /// Grace after lease expiry before re-placement, in seconds (default 10).
     #[arg(long, env = "NC_LEASE_GRACE_S")]
     lease_grace_s: Option<i64>,
+    /// Disable automatic migration (the rebalancer).
+    #[arg(long)]
+    no_rebalance: bool,
+    /// Rebalancer evaluation period in seconds (default 15).
+    #[arg(long)]
+    rebalance_interval_s: Option<u64>,
+    /// Seconds of sustained THROTTLING before work is moved (default 60).
+    #[arg(long)]
+    throttle_sustain_s: Option<u64>,
+    /// Per-job cooldown between performance-driven migrations, seconds (default 600).
+    #[arg(long)]
+    migration_cooldown_s: Option<u64>,
+    /// Minimum performance-driven automatic migrations allowed per hour (default 1;
+    /// otherwise 20% of running jobs).
+    #[arg(long)]
+    migration_budget_min_per_hour: Option<u32>,
 }
 
 #[tokio::main]
@@ -49,6 +65,20 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(s) = cli.lease_grace_s {
         config.lease_grace = chrono::Duration::seconds(s);
+    }
+    config.rebalance.enabled = !cli.no_rebalance;
+    let secs = std::time::Duration::from_secs;
+    if let Some(v) = cli.rebalance_interval_s {
+        config.rebalance.interval = secs(v.max(1));
+    }
+    if let Some(v) = cli.throttle_sustain_s {
+        config.rebalance.throttle_sustain = secs(v);
+    }
+    if let Some(v) = cli.migration_cooldown_s {
+        config.rebalance.cooldown = secs(v);
+    }
+    if let Some(v) = cli.migration_budget_min_per_hour {
+        config.rebalance.budget_min_per_hour = v;
     }
     let state = AppState::new(pool, config);
     let _bg = spawn_background(state.clone());

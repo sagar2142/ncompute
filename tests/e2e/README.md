@@ -32,6 +32,8 @@ Sign agent A in as the room owner and agent B as a second account. Join B to A's
 | `07-failure-recovery-from-checkpoint.mjs <digest,loss>` | worker killed; resume from the checkpoint replica |
 | `08-failover-fresh-device.mjs <digest,loss>` | dead device is not re-granted; resume from replica (needs agent C, `NC_E2E_C_DIR`) |
 | `09-migration-rollback.mjs <digest,loss>` | destination refuses mid-migration → rollback, no progress lost |
+| `10-auto-migration.mjs [<digest,loss>]` | SIMULATED sustained CPU throttling on A → the **rebalancer** migrates the job to B unasked; bitwise identical. Needs the control plane started with `--rebalance-interval-s 3 --throttle-sustain-s 15 --migration-budget-min-per-hour 10` (the default budget, 1 per hour for a single running job, holds a second run within the hour: "hourly automatic-migration budget used up") and agent A with `--enable-fault-injection` |
+| `11-drain.mjs <digest,loss> [a or b]` | a) owner revocation on A with no periodic checkpoints → final checkpoint in the 10 s window, resumes on B from it (not zero); b) SIMULATED CRITICAL on A → final checkpoint (last one measured < 5 s), resumes later than the periodic checkpoint. Both bitwise identical. Agent A needs `--enable-fault-injection` |
 
 `<digest,loss>` is the reference result printed by `05-migration.mjs`.
 

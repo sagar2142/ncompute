@@ -305,9 +305,23 @@ fn summarize(s: &Shared) -> Option<DeviceHeartbeat> {
             sandbox_available: s.executor.available(),
             utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
             cached_images: s.executor.cached_images(),
+            subsystems: l.health.subsystems.iter().map(Into::into).collect(),
+            cpu_perf_factor: cpu_perf_factor(sm),
         },
         candidates: crate::peers::candidates(s),
     })
+}
+
+/// CPU speed factor in (0, 1]: the stricter of the OS performance limit and any firmware
+/// passive-cooling limit. `None` when the platform exposes neither.
+fn cpu_perf_factor(sm: &nc_core::hardware::TelemetrySample) -> Option<f32> {
+    let passive = sm.thermal_zones.iter().filter_map(|z| z.passive_limit_pct);
+    sm.cpu
+        .performance_limit_pct
+        .into_iter()
+        .chain(passive)
+        .reduce(f32::min)
+        .map(|p| (p / 100.0).clamp(0.01, 1.0))
 }
 
 /// Heartbeat loop: device token auth, summary upload, connectivity status.
@@ -320,6 +334,7 @@ pub async fn heartbeat_loop(s: Shared, cancel: tokio_util::sync::CancellationTok
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = tick.tick() => {}
+            _ = s.heartbeat_now.notified() => {}
         }
         let (base, device_id) = {
             let c = s.control.read();

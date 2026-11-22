@@ -33,7 +33,8 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Stale or lost sensor → UNAVAILABLE | ✅ | |
 | Trend → seconds-to-critical | ✅ | least squares over 60 samples |
 | Admission control from health | ✅ | missing sensors → 50% cap + checkpointable-only |
-| Health actions → stop running workloads on CRITICAL | ✅ | migration on THROTTLING arrives with Phases 8/11 |
+| Health actions → stop running workloads on CRITICAL | ✅ | saves a final checkpoint first when the workload's last one was measured < 5 s (verified: 246 ms, resumed 68 steps later than the periodic checkpoint) |
+| Health digest in heartbeats (per-subsystem state, since, metric, critical threshold, seconds-to-critical; CPU slowdown factor) | ✅ | input to the rebalancer and to thermal-aware placement |
 | Controlled fault injection (SIMULATED samples) | ✅ | `--enable-fault-injection` + `POST /v1/test/telemetry-override`; every overridden field is labelled |
 
 ## Resources & sharing
@@ -81,6 +82,7 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | GPU workloads in the sandbox | ⏳ Phase 6 (`--gpus` device requests implemented; passthrough verified manually on Device A) |
 | Scheduler: hard filters (consent, availability window, image allow-list, network/GPU permission, sandbox, health, battery, reliability, capacity) + ECT scoring + per-candidate explanation | ✅ (p95 0.013 ms at 64 candidates) |
 | Network-aware placement (measured link throughput/RTT in ECT) | ⏳ Phase 9 (model implemented and tested; control plane does not yet feed links) |
+| Temperature-aware placement: < 10 °C headroom to critical filtered; graded penalty below 25 °C | ✅ (CPU + the granted GPU; devices without temperatures get no headroom penalty) |
 | Distributed CPU jobs, result aggregation | ⏳ Phase 5 |
 | CUDA/PyTorch GPU workers, native kernels | ⏳ Phase 6 |
 | Content-addressed store (FastCDC + BLAKE3 + zstd, atomic, verified, path-safe) | ✅ |
@@ -92,7 +94,10 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Incremental checkpoints | ✅ via CDC dedup (complete logical trees, no patch chains) |
 | Manual migration: 13-state durable state machine, epoch-CAS ownership transfer, held destination, rollback that resumes the paused source | ✅ (interruption 5.8–6.5 s measured, dominated by destination cold start) |
 | Destination pre-warming (start sandbox before checkpoint) | ⏳ |
-| Automatic (thermal/pressure-triggered) migration | ⏳ Phase 11 (cost model implemented in `nc-migration::evaluate`) |
+| Automatic migration (control-plane rebalancer): sustained THROTTLING, predicted critical, low battery; HEALTHY destination, cooldown, budget, confirmations, gain > 1.25 × cost; decision log | ✅ (verified on live agents with SIMULATED throttling: moved 27.6 s after onset, bitwise identical; ADR-0012) |
+| Rebalancing for utilization imbalance, memory pressure, link congestion | ⏳ (not triggers yet) |
+| Measured per-device speed for a workload class in the cost model | ⏳ (both sides count as 1.0; only a throttled source differs) |
+| Owner revocation saves a final checkpoint (10 s window) before stopping | ✅ |
 | CRIU / cuda-checkpoint adapters | ⏳ experimental, Linux only (Device B) |
 | Distributed object memory | ⏳ Phase 12 (interface designed) |
 | Transparent remote RAM / VRAM pooling | ❌ by design: remote memory is a slower tier, not local RAM |

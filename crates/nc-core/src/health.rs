@@ -184,6 +184,43 @@ pub enum Urgency {
     Soon,
 }
 
+/// Compact per-subsystem health carried in heartbeats. Input to the control plane's
+/// rebalancer (sustained throttling, predicted critical) and to thermal-aware placement
+/// (headroom to the critical threshold). See `06-scheduling.md` §4.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubsystemDigest {
+    /// `cpu`, `gpu0`, `memory`, `power`, `agent`.
+    pub subsystem: String,
+    pub state: HealthState,
+    /// When the (hysteresis-filtered) state was entered.
+    pub since: DateTime<Utc>,
+    /// Primary metric (°C for thermal subsystems).
+    pub metric: Option<f32>,
+    /// Effective critical threshold in °C, when thermal limits apply.
+    pub critical_c: Option<f32>,
+    pub seconds_to_critical: Option<f32>,
+}
+
+impl SubsystemDigest {
+    /// °C between the current temperature and the critical threshold, if both are known.
+    pub fn headroom_c(&self) -> Option<f32> {
+        Some(self.critical_c? - self.metric?)
+    }
+}
+
+impl From<&SubsystemHealth> for SubsystemDigest {
+    fn from(h: &SubsystemHealth) -> Self {
+        Self {
+            subsystem: h.subsystem.to_string(),
+            state: h.state,
+            since: h.since,
+            metric: h.metric,
+            critical_c: h.limits.map(|l| l.critical_c),
+            seconds_to_critical: h.seconds_to_critical,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HealthReport {
     pub at: DateTime<Utc>,

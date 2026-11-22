@@ -44,6 +44,7 @@ fn candidate(name: &str) -> Candidate {
             .unwrap()
             .and_hms_opt(12, 0, 0)
             .unwrap(),
+        headroom: Headroom::default(),
     }
 }
 
@@ -253,4 +254,49 @@ fn placement_latency() {
             q(0.99)
         );
     }
+}
+
+#[test]
+fn cooler_device_wins_when_otherwise_equal() {
+    let mut hot = candidate("hot");
+    hot.headroom.cpu_c = Some(12.0);
+    let mut cool = candidate("cool");
+    cool.headroom.cpu_c = Some(40.0);
+    let s = spec();
+    let d = place(&req(&s), &[hot.clone(), cool.clone()]);
+    assert_eq!(d.chosen, Some(cool.device_id));
+    let hot_eval = d
+        .candidates
+        .iter()
+        .find(|c| c.device_id == hot.device_id)
+        .unwrap();
+    let t = hot_eval.terms.as_ref().unwrap();
+    assert!(t.thermal_penalty > 0.4, "penalty {}", t.thermal_penalty);
+}
+
+#[test]
+fn device_near_critical_is_filtered() {
+    let mut c = candidate("near-critical");
+    c.headroom.cpu_c = Some(6.0);
+    let s = spec();
+    let d = place(&req(&s), &[c]);
+    assert_eq!(d.chosen, None);
+    assert!(
+        d.candidates[0]
+            .rejections
+            .iter()
+            .any(|r| r.contains("thermal headroom"))
+    );
+}
+
+#[test]
+fn gpu_headroom_counts_only_for_the_granted_gpu() {
+    let h = Headroom {
+        cpu_c: Some(30.0),
+        gpus_c: vec![(0, 8.0), (1, 40.0)],
+    };
+    assert_eq!(h.relevant(None), Some(30.0));
+    assert_eq!(h.relevant(Some(0)), Some(8.0));
+    assert_eq!(h.relevant(Some(1)), Some(30.0));
+    assert_eq!(Headroom::default().relevant(Some(0)), None);
 }

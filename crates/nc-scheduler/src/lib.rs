@@ -19,6 +19,30 @@ pub const FALLBACK_MBPS: f32 = 20.0;
 /// Assumed container start time when the image is not known to be cached (s).
 pub const COLD_START_S: f64 = 8.0;
 pub const WARM_START_S: f64 = 1.0;
+/// Devices closer than this to their critical temperature receive no work (hard filter).
+pub const MIN_HEADROOM_C: f32 = 10.0;
+/// Below this headroom the thermal penalty grows linearly to `MAX_HEADROOM_PENALTY`.
+pub const COMFORT_HEADROOM_C: f32 = 25.0;
+pub const MAX_HEADROOM_PENALTY: f64 = 0.5;
+
+/// Distance to the critical temperature per subsystem (°C), from the device's heartbeat.
+/// Empty = no temperatures exposed (the confidence penalty covers that case).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Headroom {
+    pub cpu_c: Option<f32>,
+    pub gpus_c: Vec<(u32, f32)>,
+}
+
+impl Headroom {
+    /// Headroom that matters for a job: the CPU, and the GPU it would get.
+    pub fn relevant(&self, gpu: Option<u32>) -> Option<f32> {
+        let g = gpu.and_then(|i| self.gpus_c.iter().find(|(x, _)| *x == i).map(|(_, h)| *h));
+        match (self.cpu_c, g) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
 
 /// One device as the scheduler sees it.
 #[derive(Debug, Clone)]
@@ -46,6 +70,8 @@ pub struct Candidate {
     pub active_jobs: u32,
     /// Device-local wall clock, for availability windows.
     pub local_time: NaiveDateTime,
+    /// Thermal headroom (Phase 10: temperature-aware placement).
+    pub headroom: Headroom,
 }
 
 #[derive(Debug, Clone)]
@@ -175,10 +201,17 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
             None
         }
     };
+    if let Some(h) = c.headroom.relevant(gpu) {
+        if h < MIN_HEADROOM_C {
+            why.push(format!(
+                "thermal headroom {h:.0} °C < {MIN_HEADROOM_C:.0} °C to critical"
+            ));
+        }
+    }
     if why.is_empty() { Ok(gpu) } else { Err(why) }
 }
 
-fn score(req: &JobRequest<'_>, c: &Candidate) -> ScoreTerms {
+fn score(req: &JobRequest<'_>, c: &Candidate, gpu: Option<u32>) -> ScoreTerms {
     let spec = req.spec;
     let reference = spec.estimate.reference_runtime_s.map(|s| s as f64);
     let speed = c.relative_speed.unwrap_or(1.0).max(0.05);
@@ -202,10 +235,18 @@ fn score(req: &JobRequest<'_>, c: &Candidate) -> ScoreTerms {
     };
     let ect_s = queue_s + transfer_s + startup_s + compute_s;
 
-    let thermal_penalty = match c.health {
+    // Temperature-aware: WARM costs a fixed 0.25; low headroom costs up to 0.5, so of two
+    // otherwise equal devices the cooler one wins.
+    let state_penalty: f64 = match c.health {
         HealthState::Warm => 0.25,
         _ => 0.0,
     };
+    let headroom_penalty = c.headroom.relevant(gpu).map_or(0.0, |h| {
+        f64::from(
+            ((COMFORT_HEADROOM_C - h) / (COMFORT_HEADROOM_C - MIN_HEADROOM_C)).clamp(0.0, 1.0),
+        ) * MAX_HEADROOM_PENALTY
+    });
+    let thermal_penalty = state_penalty.max(headroom_penalty);
     let cpu = &c.capacity.cpu_millicores;
     let utilization_penalty = if cpu.contributed > 0 {
         0.5 * (cpu.reserved as f64 / cpu.contributed as f64).min(1.0)
@@ -263,7 +304,7 @@ pub fn place(req: &JobRequest<'_>, candidates: &[Candidate]) -> Decision {
                 eligible: true,
                 rejections: Vec::new(),
                 gpu_index: gpu,
-                terms: Some(score(req, c)),
+                terms: Some(score(req, c, gpu)),
             },
             Err(why) => CandidateEval {
                 device_id: c.device_id,
@@ -306,7 +347,27 @@ pub fn place(req: &JobRequest<'_>, candidates: &[Candidate]) -> Decision {
                 evals.len()
             )
         }
-        None => format!("no eligible device among {}", evals.len()),
+        None => {
+            // Name why, for the first few devices: "no eligible device among 2: a (offline);
+            // b (health THROTTLING)". The full list is in `candidates`.
+            let mut why: Vec<String> = evals
+                .iter()
+                .take(3)
+                .map(|e| format!("{} ({})", e.name, e.rejections.join("; ")))
+                .collect();
+            if evals.len() > 3 {
+                why.push(format!("{} more", evals.len() - 3));
+            }
+            if why.is_empty() {
+                "no eligible device among 0".to_string()
+            } else {
+                format!(
+                    "no eligible device among {}: {}",
+                    evals.len(),
+                    why.join("; ")
+                )
+            }
+        }
     };
     let resolved_mode = match &best {
         Some(b) if req.submitter_device == Some(b.device_id) => ExecutionMode::Local,

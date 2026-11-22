@@ -69,6 +69,10 @@ pub struct AppState {
     pub executor: crate::executor::Executor,
     /// Content-addressed store for checkpoints and artifacts.
     pub cas: Arc<nc_cas::Cas>,
+    /// Runtime handle, so the telemetry thread can start async work (drains).
+    pub runtime: tokio::runtime::Handle,
+    /// Send a heartbeat now (e.g. a temperature trend predicts a critical state).
+    pub heartbeat_now: tokio::sync::Notify,
 }
 
 pub type Shared = Arc<AppState>;
@@ -97,23 +101,31 @@ impl AppState {
     /// Handle actions emitted by the health engine. CRITICAL stops every workload on this
     /// device immediately (hardware safety beats throughput); the jobs are re-placed
     /// elsewhere by the control plane. Migration evaluation arrives with Phase 8/11.
-    pub fn apply_health_actions(&self, actions: &[HealthAction]) {
+    pub fn apply_health_actions(self: &Arc<Self>, actions: &[HealthAction]) {
         for a in actions {
             match a {
                 HealthAction::Notify { severity, message } => {
                     self.notify(*severity, message.clone())
                 }
                 HealthAction::StopWorkloads { subsystem, reason } => {
-                    let stopped = self
-                        .executor
-                        .stop_all_local(&format!("hardware health: {reason}"));
+                    // Stop now; save progress first only where a checkpoint is known to fit
+                    // in a few seconds. Never start a transfer from a critical device.
+                    let stopped = crate::executor::drain(
+                        self,
+                        self.executor.local_jobs(),
+                        &format!("hardware health: {reason}"),
+                        crate::executor::CRITICAL_DRAIN,
+                        true,
+                    );
                     self.db.audit_blocking(
                         "health.stop_workloads",
                         serde_json::json!({ "subsystem": subsystem.to_string(), "reason": reason, "stopped": stopped }),
                     );
                 }
                 HealthAction::EvaluateMigration { subsystem, urgency } => {
+                    // The control plane's rebalancer decides; make sure it sees this now.
                     tracing::info!(%subsystem, ?urgency, "health engine requests migration evaluation");
+                    self.heartbeat_now.notify_one();
                 }
                 HealthAction::EvaluateCheckpoint { subsystem } => {
                     tracing::info!(%subsystem, "health engine requests checkpoint evaluation");

@@ -4,61 +4,13 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use nc_api::control::*;
-use nc_control_plane::{AppState, Config, MIGRATOR, router, spawn_background};
-use nc_core::resources::{CapacityView, Layers};
+mod common;
+
+use common::{TestDb, layers};
+use nc_control_plane::{AppState, Config, router, spawn_background};
+use nc_core::resources::CapacityView;
 use serde_json::json;
-use sqlx::postgres::PgPoolOptions;
 use std::time::Duration;
-
-struct TestDb {
-    admin_url: String,
-    name: String,
-    pool: sqlx::PgPool,
-}
-
-impl TestDb {
-    async fn new() -> Option<Self> {
-        let Ok(admin_url) = std::env::var("NC_TEST_DATABASE_URL") else {
-            eprintln!("NC_TEST_DATABASE_URL not set; skipping lease tests");
-            return None;
-        };
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&admin_url)
-            .await
-            .unwrap();
-        let name = format!("nc_l_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE DATABASE {name}"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        admin.close().await;
-        let (base, _) = admin_url.rsplit_once('/').unwrap();
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .connect(&format!("{base}/{name}"))
-            .await
-            .unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
-        Some(Self {
-            admin_url,
-            name,
-            pool,
-        })
-    }
-    async fn drop(self) {
-        self.pool.close().await;
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&self.admin_url)
-            .await
-            .unwrap();
-        sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
-            .execute(&admin)
-            .await
-            .unwrap();
-    }
-}
 
 struct Ctx {
     http: reqwest::Client,
@@ -68,16 +20,6 @@ struct Ctx {
     device_token: String,
     room: nc_core::RoomId,
     _dir: tempfile::TempDir,
-}
-
-fn layers(n: u64) -> Layers {
-    Layers {
-        physical: n,
-        available: n,
-        contributed: n,
-        reserved: 0,
-        utilized: 0,
-    }
 }
 
 async fn setup(pool: sqlx::PgPool) -> Ctx {
@@ -315,7 +257,7 @@ async fn job(c: &Ctx, id: nc_core::JobId) -> JobView {
 
 #[tokio::test]
 async fn grant_renew_complete_and_fencing() {
-    let Some(db) = TestDb::new().await else {
+    let Some(db) = TestDb::new("l").await else {
         return;
     };
     let c = setup(db.pool.clone()).await;
@@ -422,7 +364,22 @@ async fn grant_renew_complete_and_fencing() {
     );
     let v = job(&c, j.id).await;
     assert_eq!(v.state, JobState::Pending);
-    assert!(v.waiting_reason.unwrap().contains("rejected by device"));
+    // The execution history keeps the device's reason. (`waiting_reason` is live status:
+    // the placement loop may already have replaced it with its own explanation.)
+    let e = v
+        .executions
+        .iter()
+        .find(|e| e.epoch.0 == 1)
+        .expect("execution 1");
+    assert_eq!(e.state, "REJECTED");
+    assert!(
+        e.reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("owner disabled sharing"),
+        "{e:?}"
+    );
+    assert!(v.waiting_reason.is_some());
 
     // Audit chain still intact after all of this.
     let v: serde_json::Value = c
@@ -441,7 +398,7 @@ async fn grant_renew_complete_and_fencing() {
 
 #[tokio::test]
 async fn checkpoints_are_fenced_and_used_for_restore() {
-    let Some(db) = TestDb::new().await else {
+    let Some(db) = TestDb::new("l").await else {
         return;
     };
     let c = setup(db.pool.clone()).await;
