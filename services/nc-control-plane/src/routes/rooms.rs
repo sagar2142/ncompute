@@ -290,6 +290,7 @@ pub async fn detach_device(
         .bind(device_id)
         .execute(&mut *tx)
         .await?;
+    end_leases(&mut tx, id, &[device_id]).await?;
     audit::append_tx(
         &mut tx,
         Event {
@@ -326,14 +327,18 @@ pub async fn remove_member(
         return Err(AppError::conflict("the group owner cannot be removed"));
     }
     let mut tx = s.pool.begin().await?;
-    sqlx::query(
+    let devices: Vec<uuid::Uuid> = sqlx::query(
         "DELETE FROM room_devices WHERE room_id = $1
-         AND device_id IN (SELECT id FROM devices WHERE owner_id = $2)",
+         AND device_id IN (SELECT id FROM devices WHERE owner_id = $2) RETURNING device_id",
     )
     .bind(id)
     .bind(account_id)
-    .execute(&mut *tx)
-    .await?;
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|r| r.get(0))
+    .collect();
+    end_leases(&mut tx, id, &devices).await?;
     sqlx::query("DELETE FROM room_members WHERE room_id = $1 AND account_id = $2")
         .bind(id)
         .bind(account_id)
@@ -356,4 +361,27 @@ pub async fn remove_member(
     .await?;
     tx.commit().await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// Devices that left a room lose their leases on its jobs at once: they can no longer renew,
+/// complete, checkpoint or publish there (every lease check also requires membership), and
+/// the reaper re-places the jobs, restored from their latest checkpoints.
+async fn end_leases(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    room: uuid::Uuid,
+    devices: &[uuid::Uuid],
+) -> Result<(), AppError> {
+    if devices.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE jobs SET lease_expires_at = LEAST(lease_expires_at, now()), updated_at = now()
+         WHERE room_id = $1 AND lease_holder = ANY($2)
+           AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING')",
+    )
+    .bind(room)
+    .bind(devices)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }

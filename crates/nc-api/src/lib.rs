@@ -3,6 +3,22 @@
 //! - [`local`]: desktop app ↔ local agent (loopback, bearer token; ADR-0003)
 //! - [`control`]: agent ↔ control plane (HTTPS)
 
+/// `Debug` that prints secrets (passwords, bearer tokens, join codes) as `<hidden>`, so a log
+/// line or error message can never leak one.
+#[macro_export]
+macro_rules! redacted_debug {
+    ($t:ident { $($field:ident),* } hide { $($secret:ident),* }) => {
+        impl std::fmt::Debug for $t {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($t))
+                    $(.field(stringify!($field), &self.$field))*
+                    $(.field(stringify!($secret), &"<hidden>"))*
+                    .finish()
+            }
+        }
+    };
+}
+
 pub mod control;
 pub mod local;
 
@@ -37,4 +53,25 @@ pub mod codes {
     pub const UNAVAILABLE: &str = "UNAVAILABLE";
     pub const RATE_LIMITED: &str = "RATE_LIMITED";
     pub const INTERNAL: &str = "INTERNAL";
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    #[test]
+    fn secrets_never_print() {
+        let r = crate::control::LoginRequest {
+            email: "a@b.co".into(),
+            password: "correct-horse-battery".into(),
+        };
+        let d = format!("{r:?}");
+        assert!(
+            d.contains("a@b.co") && d.contains("<hidden>") && !d.contains("correct-horse"),
+            "{d}"
+        );
+        let t = crate::control::DeviceTokenResponse {
+            token: "secret-token-value".into(),
+            expires_at: chrono::Utc::now(),
+        };
+        assert!(!format!("{t:?}").contains("secret-token-value"));
+    }
 }

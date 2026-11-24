@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// Written by the agent to `<data_dir>/agent.json` (user-only). The desktop reads it to
 /// find the port and token. The token never reaches the web frontend.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AgentEndpointFile {
     pub port: u16,
     pub token: String,
@@ -17,6 +17,7 @@ pub struct AgentEndpointFile {
     pub started_at: DateTime<Utc>,
     pub version: String,
 }
+crate::redacted_debug!(AgentEndpointFile { port, pid, started_at, version } hide { token });
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusResponse {
@@ -59,7 +60,7 @@ pub struct ControlPlaneStatus {
 /// Sign in or create an account (ADR-0019). The group host is the one in `join_code`, or
 /// the one this device used last. A join code's invite also joins its group and shares
 /// this computer there with modest limits.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AccountAuthRequest {
     pub mode: AuthMode,
     #[serde(default)]
@@ -71,6 +72,7 @@ pub struct AccountAuthRequest {
     #[serde(default)]
     pub share_gpu: bool,
 }
+crate::redacted_debug!(AccountAuthRequest { mode, email, display_name, share_gpu } hide { join_code, password });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -114,7 +116,7 @@ pub struct HardwareResponse {
     pub inventory: HardwareInventory,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SignInRequest {
     pub control_plane_url: String,
     pub email: String,
@@ -129,6 +131,7 @@ pub struct SignInRequest {
     #[serde(default)]
     pub control_plane_pin: Option<String>,
 }
+crate::redacted_debug!(SignInRequest { control_plane_url, email, create_account, display_name, control_plane_pin } hide { password });
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignInResponse {

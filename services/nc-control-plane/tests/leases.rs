@@ -814,3 +814,45 @@ async fn objects_gate_placement_and_flow_into_reduce() {
     assert!(r.spec.objects.iter().all(|o| o.scope == g.id));
     db.drop().await;
 }
+
+/// A computer removed from a room loses its running job at once: renew and complete are
+/// refused (stale), and the job is granted again under a new epoch.
+#[tokio::test]
+async fn a_device_removed_from_the_room_loses_its_executions() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let j = submit(&c, "removed").await;
+    poll(&c).await;
+    assert_eq!(exec(&c, j.id, 1, "start", json!({})).await, 200);
+    let r = c
+        .http
+        .delete(format!(
+            "{}/v1/rooms/{}/devices/{}",
+            c.base, c.room, c.device
+        ))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let renew = json!({ "progress": null, "log_lines": [] });
+    assert_eq!(exec(&c, j.id, 1, "renew", renew).await, 409);
+    let done = json!({ "exit_code": 0, "oom_killed": false, "error": null, "result": { "x": 1 }, "log_lines": [], "duration_ms": 5 });
+    assert_eq!(exec(&c, j.id, 1, "complete", done).await, 409);
+    // The lease ended: the job leaves the removed device (LOST, to be placed again; there is
+    // no other device here).
+    let left = |v: &JobView| v.epoch.0 > 1 || matches!(v.state, JobState::Lost | JobState::Pending);
+    let mut v = job(&c, j.id).await;
+    for _ in 0..100 {
+        if left(&v) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        v = job(&c, j.id).await;
+    }
+    assert!(left(&v), "{:?} epoch {}", v.state, v.epoch.0);
+    assert_ne!(v.state, JobState::Succeeded);
+    db.drop().await;
+}

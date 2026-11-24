@@ -10,39 +10,43 @@ use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------- accounts
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RegisterAccountRequest {
     pub email: String,
     pub password: String,
     pub display_name: String,
 }
+crate::redacted_debug!(RegisterAccountRequest { email, display_name } hide { password });
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LoginRequest {
     pub email: String,
     pub password: String,
 }
+crate::redacted_debug!(LoginRequest { email } hide { password });
 
 /// Change the signed-in account's password. Other sessions of the account end.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ChangePasswordRequest {
     pub current_password: String,
     pub new_password: String,
 }
+crate::redacted_debug!(ChangePasswordRequest {  } hide { current_password, new_password });
 
 /// Give an account that a join code created for a device (`…@devices.ncompute.invalid`)
 /// a real email address, name and password.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ClaimAccountRequest {
     pub email: String,
     pub display_name: String,
     pub password: String,
 }
+crate::redacted_debug!(ClaimAccountRequest { email, display_name } hide { password });
 
 /// Domain of the accounts that join codes created before sign-up existed (ADR-0019).
 pub const DEVICE_ACCOUNT_DOMAIN: &str = "@devices.ncompute.invalid";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SessionResponse {
     pub account_id: AccountId,
     pub email: String,
@@ -51,6 +55,7 @@ pub struct SessionResponse {
     pub token: String,
     pub expires_at: DateTime<Utc>,
 }
+crate::redacted_debug!(SessionResponse { account_id, email, display_name, expires_at } hide { token });
 
 // ---------------------------------------------------------------- devices
 
@@ -91,11 +96,12 @@ pub struct DeviceAuthRequest {
     pub signature_b64: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DeviceTokenResponse {
     pub token: String,
     pub expires_at: DateTime<Utc>,
 }
+crate::redacted_debug!(DeviceTokenResponse { expires_at } hide { token });
 
 /// Periodic device report. Carries summaries, never raw high-rate telemetry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,13 +207,14 @@ pub struct PeerView {
 }
 
 /// A relay ticket for one peer, held by the receiving device.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayTicketView {
     /// Relay main address (`host:port`, UDP).
     pub addr: String,
     pub token: String,
     pub expires_at: DateTime<Utc>,
 }
+crate::redacted_debug!(RelayTicketView { addr, expires_at } hide { token });
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceView {

@@ -320,7 +320,7 @@ async fn renew_inner(
     let mut tx = s.pool.begin().await?;
     let Some(row) = sqlx::query(
         "SELECT log_tail FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
-           AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING') FOR UPDATE",
+           AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING') AND EXISTS (SELECT 1 FROM room_devices rd WHERE rd.room_id = jobs.room_id AND rd.device_id = $3) FOR UPDATE",
     )
     .bind(p.job)
     .bind(p.epoch)
@@ -392,7 +392,7 @@ pub async fn complete(
     let mut tx = s.pool.begin().await?;
     let Some(row) = sqlx::query(
         "SELECT attempts, max_retries, log_tail FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
-           AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING') FOR UPDATE",
+           AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING') AND EXISTS (SELECT 1 FROM room_devices rd WHERE rd.room_id = jobs.room_id AND rd.device_id = $3) FOR UPDATE",
     )
     .bind(p.job)
     .bind(p.epoch)

@@ -214,7 +214,7 @@ pub async fn register_checkpoint(
     let mut tx = s.pool.begin().await?;
     let Some(job) = sqlx::query(
         "SELECT room_id, spec FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
-           AND state IN ('RUNNING','CHECKPOINTING','MIGRATING') FOR UPDATE",
+           AND state IN ('RUNNING','CHECKPOINTING','MIGRATING') AND EXISTS (SELECT 1 FROM room_devices rd WHERE rd.room_id = jobs.room_id AND rd.device_id = $3) FOR UPDATE",
     )
     .bind(p.job)
     .bind(p.epoch)
