@@ -232,3 +232,50 @@ fn gc_never_sweeps_a_chunk_a_new_checkpoint_is_reusing() {
     assert!(cas.holds(&new));
     assert_eq!(cas.verify(&m).unwrap(), shared.len() as u64);
 }
+
+/// A manifest hashes the same whatever order its `meta` keys were inserted in (serde_json
+/// may preserve insertion order when a dependency enables it), and a manifest received as
+/// bytes is stored under exactly the hash it was requested by.
+#[test]
+fn manifest_hash_is_independent_of_meta_key_order() {
+    let file = FileEntry {
+        path: "image.tar".into(),
+        size: 3,
+        chunks: vec![Hash32([7u8; 32])],
+    };
+    let mut a = serde_json::Map::new();
+    a.insert("seq".into(), serde_json::json!(2));
+    a.insert("job".into(), serde_json::json!({ "z": 1, "a": 2 }));
+    let mut b = serde_json::Map::new();
+    b.insert("job".into(), serde_json::json!({ "a": 2, "z": 1 }));
+    b.insert("seq".into(), serde_json::json!(2));
+    let ma = Manifest {
+        format: "nc-manifest/1".into(),
+        files: vec![file.clone()],
+        meta: serde_json::Value::Object(a),
+    };
+    let mb = Manifest {
+        format: "nc-manifest/1".into(),
+        files: vec![file],
+        meta: serde_json::Value::Object(b),
+    };
+    assert_eq!(ma.canonical_bytes(), mb.canonical_bytes());
+    assert_eq!(ma.hash(), mb.hash());
+    let text = String::from_utf8(ma.canonical_bytes()).unwrap();
+    assert!(
+        text.find("\"job\"").unwrap() < text.find("\"seq\"").unwrap(),
+        "{text}"
+    );
+
+    // Received bytes are kept verbatim, even if not in canonical order.
+    let dir = tempfile::tempdir().unwrap();
+    let cas = Cas::open(dir.path()).unwrap();
+    let raw = br#"{"format":"nc-manifest/1","files":[],"meta":{"seq":1,"job":"x"}}"#;
+    let h = Hash32(*blake3::hash(raw).as_bytes());
+    cas.put_manifest_bytes(&h, raw).unwrap();
+    assert!(cas.get_manifest(&h).is_ok());
+    assert!(
+        cas.put_manifest_bytes(&Hash32([0u8; 32]), raw).is_err(),
+        "a wrong hash is refused"
+    );
+}

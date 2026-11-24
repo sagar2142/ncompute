@@ -109,17 +109,17 @@ pub async fn fetch_with(
                     continue;
                 }
                 match fetch_manifest(fabric, *h, hash, opt.priority).await {
-                    Ok(m) => {
-                        got = Some(m);
+                    Ok(bytes) => {
+                        got = Some(bytes);
                         break;
                     }
                     Err(e) => last_err = e,
                 }
             }
-            let m = got.ok_or(last_err)?;
-            let (m2, c2) = (m.clone(), cas.clone());
-            tokio::task::spawn_blocking(move || c2.put_manifest(&m2)).await??;
-            m
+            let bytes = got.ok_or(last_err)?;
+            // Stored exactly as received, under the hash it was asked for.
+            let c2 = cas.clone();
+            tokio::task::spawn_blocking(move || c2.put_manifest_bytes(&hash, &bytes)).await??
         }
     };
     let total = manifest.chunk_set().len() as u64;
@@ -340,7 +340,7 @@ async fn fetch_manifest(
     holder: DeviceId,
     hash: Hash32,
     prio: i32,
-) -> anyhow::Result<Manifest> {
+) -> anyhow::Result<Vec<u8>> {
     let (mut send, mut recv, id) = fabric.open(holder, Channel::Checkpoint, prio).await?;
     write_msg(
         &mut send,
@@ -373,5 +373,5 @@ async fn fetch_manifest(
     if blake3::hash(&o.manifest_bytes).as_bytes() != &hash.0 {
         anyhow::bail!("manifest hash mismatch from {holder}");
     }
-    Ok(Manifest::from_bytes(&o.manifest_bytes)?)
+    Ok(o.manifest_bytes)
 }

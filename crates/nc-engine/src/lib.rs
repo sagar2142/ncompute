@@ -309,6 +309,8 @@ impl ManagedEngine {
                 )));
             }
         };
+        // A computer told to ignore its GPU never offers it to jobs, whatever the engine found.
+        let gpu = gpu && !nc_core::hardware::gpus_ignored();
         *guard = Some(Proc { child, stdin });
 
         let endpoint = Endpoint::Tls {

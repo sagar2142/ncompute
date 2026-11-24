@@ -70,6 +70,26 @@ pub struct Manifest {
     pub meta: serde_json::Value,
 }
 
+/// JSON with object keys sorted at every level, independent of serde_json's features.
+fn canonical_json(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(String, serde_json::Value)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            serde_json::Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k, canonical_json(v)))
+                    .collect(),
+            )
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(canonical_json).collect())
+        }
+        other => other,
+    }
+}
+
 impl Manifest {
     pub fn total_size(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
@@ -82,8 +102,13 @@ impl Manifest {
     }
     /// Canonical bytes (what the manifest hash covers).
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        // serde_json maps are BTreeMaps (sorted); files are sorted at creation.
-        serde_json::to_vec(self).unwrap_or_default()
+        // Files are sorted at creation; `meta` keys are sorted here at every level. Do not rely
+        // on serde_json's map type: a dependency can turn on its `preserve_order` feature for
+        // the whole build (bson does), and then the same manifest would hash differently on
+        // two builds of the agent.
+        let mut c = self.clone();
+        c.meta = canonical_json(std::mem::take(&mut c.meta));
+        serde_json::to_vec(&c).unwrap_or_default()
     }
     pub fn hash(&self) -> Hash32 {
         Hash32(*blake3::hash(&self.canonical_bytes()).as_bytes())
@@ -367,6 +392,26 @@ impl Cas {
     ///
     /// Also records the manifest as a GC root candidate: it stays a root for the grace period
     /// even if no retention list names it yet.
+    /// Store a manifest received from a peer exactly as sent, under the hash of those bytes
+    /// (verified here). Re-encoding it could change the bytes, and so the hash it is known by.
+    pub fn put_manifest_bytes(&self, h: &Hash32, bytes: &[u8]) -> Result<Manifest, CasError> {
+        if blake3::hash(bytes).as_bytes() != &h.0 {
+            return Err(CasError::InvalidManifest(
+                "manifest bytes do not match their hash".into(),
+            ));
+        }
+        let m = Manifest::from_bytes(bytes)?;
+        let _g = self.shared();
+        self.write_object(h, Compression::None, bytes.len() as u64, bytes)?;
+        let marker = self.marker(h);
+        if marker.is_file() {
+            Self::touch(&marker);
+        } else {
+            fs::write(&marker, b"")?;
+        }
+        Ok(m)
+    }
+
     pub fn put_manifest(&self, m: &Manifest) -> Result<Hash32, CasError> {
         let _g = self.shared();
         let bytes = m.canonical_bytes();

@@ -3098,6 +3098,7 @@ name = "nc-engine"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "nc-core",
  "nc-executor",
  "parking_lot",
  "rcgen",

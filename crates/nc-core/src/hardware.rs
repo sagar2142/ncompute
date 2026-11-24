@@ -298,3 +298,9 @@ pub struct AgentProcessSample {
     pub cpu_pct: f32,
     pub rss_bytes: u64,
 }
+
+/// `NC_IGNORE_GPUS=1`: behave as a computer without a graphics card (no GPU detection, no GPU
+/// in the engine). For owners who never want their GPU used, and for testing the CPU-only path.
+pub fn gpus_ignored() -> bool {
+    std::env::var("NC_IGNORE_GPUS").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}

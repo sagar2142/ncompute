@@ -70,7 +70,12 @@ impl Collector {
                 .with_cpu(CpuRefreshKind::nothing().with_cpu_usage().with_frequency())
                 .with_memory(MemoryRefreshKind::everything()),
         );
-        let (nvml, nvml_error) = match nvml::NvmlSource::init() {
+        let probe = if nc_core::hardware::gpus_ignored() {
+            Err("GPUs ignored (NC_IGNORE_GPUS)".to_string())
+        } else {
+            nvml::NvmlSource::init()
+        };
+        let (nvml, nvml_error) = match probe {
             Ok(n) => (Some(n), None),
             Err(e) => {
                 tracing::info!(error = %e, "NVML not available; GPU telemetry disabled");
