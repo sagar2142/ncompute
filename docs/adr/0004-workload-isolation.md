@@ -22,7 +22,9 @@ so GPU workloads run inside WSL2-backed containers.
 - Native processes are never launched on the host for remote work.
 
 ## Consequences
-Contributing compute requires Docker Desktop (Windows) or Docker Engine (Linux). CPU-only and
+Contributing compute requires Docker Desktop (Windows) or Docker Engine (Linux). *Update: on
+Windows the desktop app now brings its own engine (ADR-0017); Docker Desktop remains the
+development engine.* CPU-only and
 GPU devices use the same path. On Windows, checkpoint data crosses a bind mount, which is
 slower; benchmarks measure the cost.
 

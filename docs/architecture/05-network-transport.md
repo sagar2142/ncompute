@@ -38,6 +38,15 @@ rendezvous endpoint:
    staggered 50 ms apart. The first successful handshake wins and the rest are cancelled.
 4. If nothing has succeeded after 3 s, fall back to the relay.
 
+**Upgrade from relay to direct.** While a peer is reached through the relay, the dialer tries
+its direct candidates again every 60 s and the other side keeps punching on every heartbeat.
+A direct handshake that succeeds replaces the relayed connection for new streams; the old one
+closes after 20 s, so requests already in flight on it finish.
+
+**Peer key trust** (ADR-0016). The control plane says which peers to pin, but each device
+pins a peer's key on first use per device ID and refuses a different key later (critical
+alert). Owners compare safety codes out of band; strict mode pins only verified peers.
+
 **Relay overhead** is measured as `rtt_relay − rtt_direct` whenever both have been
 observed. It is shown on the Performance page.
 
@@ -72,3 +81,24 @@ Each metric keeps recent raw samples in a 120-entry ring buffer, plus EWMAs (α 
 p50/p95/p99 over the window. The scheduler reads them through
 `nc_core::net::LinkEstimate { rtt_ms, rtt_p95_ms, jitter_ms, loss, throughput_mbps,
 freshness }`. Sampling intervals are configurable in the agent config (`[network]`).
+
+## 5. Control plane connection and joining (ADR-0018)
+
+- A public deployment serves the control plane behind normal HTTPS (CA certificate).
+- A group hosted on a laptop runs `nc-control-plane --tls-dir`: its own ECDSA key and
+  self-signed certificate, TLS 1.3 only, handshakes off the accept loop (10 s timeout, at
+  most 256 at once).
+- The **join code** carries the control plane's address, the first 16 bytes of its key's
+  SPKI fingerprint and the room invite. The agent's HTTPS client for that control plane
+  accepts only a key with that fingerprint prefix and never falls back to an unpinned
+  client; long-running loops rebuild their client when the pin changes.
+
+## 6. Job images between peers (ADR-0017)
+
+`ImageCatalogQuery { wants: [reference, id] }` → `ImageCatalog { offers }` on the artifact
+channel. A holder answers only for images it has under exactly that id; the first query
+starts a `docker save` into its CAS (`preparing`), later ones return the archive's
+manifest hash. The asker fetches the archive like any manifest tree (multi-source,
+resumable, BLAKE3 per chunk), checks the archive's `index.json`/`manifest.json` against its
+pinned list before loading, and the loaded image id after. Exports asked for in the last
+24 h are kept from garbage collection.

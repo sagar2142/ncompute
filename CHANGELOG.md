@@ -5,6 +5,155 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ## [Unreleased]
 
+### Added — automatic, signed app updates (ADR-0020)
+- The app checks for a newer release 20 s after start, every 4 hours and on demand (Settings → About & updates), shows
+  **Update to x.y.z**, downloads with progress, verifies the developer's signature (Tauri updater, Ed25519 public key
+  built in), stops its agent gracefully (jobs move on) and restarts on the new version. `logs\update.log` records each
+  step.
+- Releases are delivered by the group host: `nc-control-plane --updates-dir` serves `latest.json` and the installer to
+  authenticated devices; the agent relays them to the app on loopback (`/v1/update/manifest`, `/v1/update/files/…`).
+  Online for everyone: the app also checks the latest GitHub release of the public, releases-only repository
+  `sagar2142/ncompute-releases` (another https address with `NC_UPDATE_URL`); the newest signed release wins.
+  `release.ps1` checks GitHub first, then uploads the release (installer, signature, `latest.json`) with the
+  GitHub CLI; its page is the download page for new users.
+- `scripts\release.ps1 -Version x.y.z -Notes …` builds, signs and publishes a release; every installer build is
+  signed with the developer key from `%USERPROFILE%\.ncompute\updater` (password DPAPI-protected). Runbook:
+  `docs/runbooks/releasing-updates.md`.
+
+### Added — accounts, live conditions of every computer, a fixed app layout (ADR-0019, ADR-0010 update)
+- **Accounts in the app**: signed out, the app shows *Sign in* / *Create account*; the first run is welcome → engine →
+  your account (with the join code) → job environments (`POST /v1/account/auth`). Account page (profile, password
+  change, sign out) and an account menu in the top bar. Signing out pauses sharing and ends the session on the host.
+- **Control plane accounts**: `POST /v1/auth/logout`, `POST /v1/me/password` (ends other sessions), `POST /v1/me/claim`
+  (device accounts made by join codes get a real email and password once), password rules (10–128 characters, no
+  common or email-based passwords), sign-in limits (5 wrong passwords per account / 20 per address per 15 minutes,
+  10 sign-ups per address per hour, `429 RATE_LIMITED`), client addresses from the connection.
+- **Group management**: owners remove members (`DELETE /v1/rooms/{id}/members/{account}`; the member's computers
+  leave with them) and computers from the Groups page; members may leave; the owner cannot be removed.
+- **Agent**: a session the host no longer accepts is forgotten and the app asks to sign in again (devices keep
+  working with their own keys); status reports the account name, device accounts, an ended session and the last
+  email used; join codes no longer create device accounts.
+- **Computers page**: a card of live conditions per computer (processor load and temperature, memory, graphics load,
+  temperature and memory, power and battery, what it shares, the measured link to this computer) and a detail view
+  with charts recorded while the app is open, per-part health with limits, shared capacity, hardware, network links
+  and job environments. Home lists each group computer with its conditions.
+- **Layout**: fixed sidebar and top bar, only the page area scrolls (never sideways); one page container and column
+  grid on every page; the sidebar collapses to icons below 1120 px; no pill or capsule shapes (square-cornered tags,
+  switch, bars); consistent page titles (Computers, Capacity, Jobs, Hardware).
+
+### Fixed — found by the first run across two laptops
+- A wrong current password on a password change answered 401, which the agent took for an ended session and signed
+  the owner out; it is 403 now, and the agent treats only the host's session check as an ended session.
+- A checkpoint saved while the control plane restarted was never registered (no retry), so a migration in flight
+  rolled back (scenario 14). Registration now retries for up to 45 s on network errors and 502–504, and the control
+  plane answers a repeated registration with the checkpoint it already has (previously a second, dangling id).
+- Some laptop GPU drivers report impossible board power (590 W on an 80 W RTX 4060 Laptop GPU): readings above 1.5×
+  the enforced limit are dropped.
+- Turning WSL on reported success when Windows' installer failed or the prompt was declined: the exit code is now
+  checked (cancelled, failed with code N, restart needed); old `wsl.exe` builds without `--no-distribution` fall back
+  to enabling the two Windows features plus `wsl --update`; virtualization turned off in the firmware is reported as
+  such, with what to change, instead of "turn on WSL" again.
+- Scenario 16 compared GPU results bitwise across different GPU models; CUDA picks different kernels per
+  architecture, so across models the final loss must now agree to 1e-4 (bitwise on the same model, as before).
+
+### Added — the app works on its own (ADR-0017, ADR-0018)
+- **Ncompute engine**: a minimal Debian root filesystem with the open-source Docker Engine 29.9.3, containerd, runc
+  and NVIDIA CDI tools (`deploy/engine`, `scripts/build-engine.ps1`, ≈ 92 MB compressed). The agent imports it as a
+  per-user WSL 2 distro and runs it while it runs (`crates/nc-engine`, `--engine ncompute --engine-bundle`): Windows
+  drives not mounted, interop off, only the job folder mounted, engine API on 127.0.0.1 over mutual TLS with
+  certificates generated per start, GPU as the CDI device `nvidia.com/gpu=all` plus `CUDA_VISIBLE_DEVICES`. Turning
+  WSL on (administrator prompt), upgrade by re-import, restart and remove are agent API calls.
+- **Job images from peers**: `images.lock.json` pins each standard image's id (`scripts/image-lock.ps1`); a device
+  missing one asks connected peers (`ImageCatalogQuery`/`ImageCatalog` on the peer fabric), a holder exports it into
+  its CAS once, the archive is fetched multi-source, checked against the lock before `docker load` (id, no other
+  names) and after (image id). Exports in use are kept from garbage collection.
+- **Pinned HTTPS for a self-hosted control plane**: `nc-control-plane --tls-dir` (own key, `pin.txt`, TLS 1.3,
+  bounded handshakes); the agent's client accepts only the pinned key (`control_plane_pin` on sign-in).
+- **Join codes**: one string with the control plane's address, 128-bit key pin and room invite (check bytes for
+  typos); `POST /v1/rooms/{id}/join-code`; `POST /v1/onboard/join` signs in with a device account (random password,
+  DPAPI-protected), joins, turns sharing on with modest limits and shares the device.
+- **Desktop app**: starts its bundled agent and engine when opened and stops them gracefully when closed
+  (`POST /v1/agent/shutdown`); first-run onboarding (welcome, engine checks with one-click WSL, join code, job
+  environment progress); new Home page; Engine page; top bar with sharing switch and Stop everything; regrouped
+  navigation; "Invite a computer" dialogs. NSIS per-user installer (`scripts/build-desktop.ps1`) whose uninstaller
+  removes the engine.
+- `scripts/lan-host.ps1` hosts over HTTPS and prints a join code; the device kit is gone (the app replaces it).
+
+### Added — Phase 12 (distributed object memory)
+- Named, immutable objects: a workload fills `/nc/out/objects/<name>/`; on success its agent stores the directory
+  in the content-addressed store and publishes it (`POST /v1/executions/{job}/{epoch}/objects`, fenced). Scope: the
+  job, or the DISTRIBUTED group of a stage.
+- Consumers list `spec.objects`; they are placed only when every object exists (placement prefers devices holding
+  the bytes); their agent fetches them peer-to-peer (`GET /v1/jobs/{id}/inputs`) and mounts them read-only at
+  `/nc/in/objects/<name>`. A group's reduce stage inherits its partitions' objects.
+- Pin: `POST /v1/jobs/{scope}/objects/{name}/pin` replicates an object to a device (`ReplicateObject`).
+- Objects follow checkpoint retention (retain lists, GC, dropped-replica reports); `objects`/`object_replicas` tables;
+  `JobView.objects`; SDK `ncompute.objects` (`output_dir`, `input_dir`, `inputs`); desktop lists published objects.
+- System test `17-objects.mjs`.
+
+### Added — Phase 6 (GPU workers on Device A)
+- `ncompute/worker-pytorch:2.5-cu121` image (CUDA 12.1 PyTorch, prewarm-capable; CUDA cache in `/tmp`, deterministic
+  cuBLAS workspace).
+- `tests/e2e/train.py` trains on the granted GPU with `TRAIN_DEVICE=cuda`; system test `16-gpu-migration.mjs`
+  (GPU training migrated mid-run, compared bitwise to an uninterrupted GPU run); executor test of a granted GPU in the
+  hardened sandbox.
+
+### Fixed — found by the Phase 6 runs
+- Migration destinations started without the job's GPU (`Prewarm`/`PrepareRestore` had no GPU; present since Phase 8):
+  the scheduler's choice is now stored (`migrations.dest_gpu_index`), sent with both commands, recorded on the
+  destination's execution and counted by placement.
+- A destination whose workload exited before `restore()` waited until the migration was aborted; it now fails at once.
+- Memory-pressure moves could pick a destination under the same pressure (ping-pong); they now need a HEALTHY one.
+- Worker images copy the pure-Python SDK in directly: rebuilding after an SDK change needs no network.
+
+### Added — Phase 5 (distributed CPU jobs, result aggregation)
+- `partitions: k` (2..256) with mode `DISTRIBUTED`: the job becomes a **group** (never placed) and k **partition**
+  jobs, each an ordinary job (placed, leased, fenced, retried, checkpointed, migratable) with `NC_PARTITION` and
+  `NC_PARTITIONS`. Optional `reduce: true` runs a reduce job over the partition results
+  (`/nc/in/partials.json`, `NC_REDUCE=1`); otherwise the result is `{"partitions": [...]}` in partition order.
+  A partition that fails for good fails the group and cancels the rest; cancelling the group cancels its stages.
+- Jobs table: `kind`, `parent_id`, `partition`; `JobView.kind/parent_id/partition/children`.
+- Python SDK: `ncompute.partition()`, `ncompute.shard_range(n)`, `ncompute.is_reduce()`, `ncompute.partials()`.
+- Desktop: partitions and reduce in the submit form; stages with per-partition progress on a group.
+- System test `15-distributed-map.mjs`.
+
+### Added — Hardening (between phases; see `docs/benchmarks/hardening.md`)
+- **Destination pre-warming:** new migration state `DEST_PREPARING`. The destination starts its sandbox (`Prewarm`
+  command) and the workload waits in `restore()` (`NC_RESTORE_WAIT`, event `restore_waiting`) while the source keeps
+  running; the source is asked to pause only once the destination is warm. Interruption 0.6–0.8 s (was 5.8–6.5 s).
+  Images declare support with the label `com.ncompute.prewarm=1`; others migrate cold.
+- **Owner upload cap** (`network.max_upload_mbps`) enforced on everything a device serves: chunks and link probes
+  share one GCRA limiter (`nc_transfer::UploadLimiter`), so measured links reflect the cap.
+- **Checkpoint retention and garbage collection:** the control plane keeps replicas of the newest 3 checkpoints per
+  job (`--checkpoint-retain`) and releases a finished job's replicas after 1 h (`--checkpoint-linger-s`); heartbeat
+  responses carry the `retain` list. Agents mark-and-sweep their store every 5 min (1 h grace; dedup hits refresh
+  object mtimes), evict the oldest replicas above the owner's `storage.max_bytes` (never in-use or recent data) and
+  report dropped replicas (`dropped_checkpoints`). Local API `GET /v1/storage`.
+- **DPAPI:** on Windows the device key (`device.key.dpapi`) and the stored session token are encrypted for the current
+  user; plaintext keys from older builds are migrated, overwritten and removed (same fingerprint).
+- **Egress filtering** (ADR-0015): workloads with network get their own internal Docker network; the only way out is
+  the agent's egress proxy (`ncompute/egress-proxy:1`): HTTP(S) on 80/443 to public addresses only, checked after
+  resolution; optional owner allow-list `workloads.egress_allow`.
+- **Peer key trust** (ADR-0016): agents pin each peer's key on first use per device ID and refuse a changed key
+  (critical alert); owners compare safety codes and mark peers verified (Security page); strict mode
+  `network.require_verified_peers`. Local API `GET /v1/peers/trust`, `POST /v1/peers/{id}/verify`.
+- **Relay:** per-source-IP (20/s, burst 40) and global (2000/s) reply limits on the STUN/allocation port
+  (`--per-source-rps`, `--main-reply-rps`); relayed peers are upgraded to a direct path when one appears.
+- **Rebalancer:** triggers `memory_pressure` (memory ≥ 90% for 30 s, safety) and `imbalance` (the job runs at < ⅔ of
+  another healthy device's measured speed); measured per-device speeds per workload class (`device_speeds`) feed
+  placement ECT and the migration cost model.
+- Desktop: Network card on Resource sharing (upload cap, relay, verified-only), allowed destinations for workload
+  network, checkpoint store usage, Peer keys card on Security, new trigger names and the `DEST_PREPARING` step.
+- System tests: `00-setup.mjs`, `13-partition.mjs`, `14-cp-restart-migration.mjs`, `run-all.mjs`,
+  `scripts/e2e-up.ps1` / `e2e-up.sh` (isolated environment, never the real agent's data), nightly CI workflow.
+
+### Fixed
+- A command acknowledgement lost during a control-plane outage left its migration waiting for the 3-minute timeout;
+  agents now retry acks for up to 5 minutes.
+- A migration whose source execution ended (completed, cancelled, rejected, lease lost) before the source paused is
+  abandoned at once and its destination released, instead of waiting for a timeout.
+- Placement now counts resources held by a migration destination that is pre-warming.
+
 ### Added — Phase 9, part 2 (NAT traversal)
 - `nc-transport`: the fabric owns its UDP socket and demultiplexes it (QUIC with the fixed bit never greased;
   STUN, relay control and punch datagrams on a side channel), STUN client, hole punching, relayed connections

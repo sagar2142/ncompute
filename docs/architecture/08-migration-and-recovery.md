@@ -32,7 +32,8 @@ REQUESTED
   → AUTHORIZED            requester may manage the job; dest device in room; policies allow
   → DEST_VALIDATED        hard filters (06 §3) pass for the dest; runtime compatible
   → DEST_RESERVED         reservation created on dest (expires if not confirmed)
-  → DEST_PREPARING        dest pulls the image and prewarms the environment
+  → DEST_PREPARING        dest pulls the image, starts the sandbox; the workload imports and
+                          builds its model, then waits in restore() (source still running)
   → CHECKPOINTING         source creates a fresh checkpoint (or a recent valid one is chosen)
   → TRANSFERRING          dest fetches missing chunks peer-to-peer (dedup + resume)
   → VERIFYING             dest re-hashes the full manifest
@@ -41,15 +42,28 @@ REQUESTED
   → OWNERSHIP_TRANSFERRED epoch bump: lease moves source → dest atomically (CAS on epoch)
   → RESUMED               dest workload unpaused (it waited at a barrier for the go signal)
   → SOURCE_STOPPED        source container stopped (it is already fenced)
-  → SOURCE_RELEASED       source reservation released
-  → COMPLETED
+  → COMPLETED             (source reservation released with the fenced execution)
 Any state → FAILED(reason) → ROLLED_BACK
 ```
 
-The source workload **pauses** at the checkpoint barrier (`SIGUSR1` → checkpoint → block on
-`/nc/control/resume`). Pausing means no progress happens after the checkpoint that the
+The source workload **pauses** at the checkpoint barrier (control-file request → checkpoint →
+block on `/nc/control/resume`). Pausing means no progress happens after the checkpoint that the
 destination would lose. Interruption runs from that pause to `RESUMED`. It is measured, and
 it is not zero.
+
+**Pre-warming.** The source is asked to checkpoint only after the destination acknowledges
+`Prewarm`: its sandbox runs and the workload waits in `restore()` (`NC_RESTORE_WAIT`). The
+checkpoint then goes into the warm sandbox (`/nc/control/restore.json`). This takes container
+start, imports and model construction out of the interruption: 0.6–0.8 s measured, versus
+5.8–6.5 s cold (`docs/benchmarks/hardening.md`). Images declare support with the label
+`com.ncompute.prewarm=1`; for others the destination declines and the migration runs cold. The
+job turns `MIGRATING` only when the source pauses; if the source finishes, fails or loses its
+lease while the destination is still warming, the migration is abandoned and the destination
+released.
+
+**Durable commands.** Device commands live in `device_commands` until acknowledged. Agents
+execute each command once and retry its acknowledgement through control-plane outages (up to
+5 min), so a control-plane restart mid-migration delays the migration but does not fail it.
 
 ### Effects and idempotency
 
@@ -71,8 +85,9 @@ current state. Agents deduplicate them by key.
 
 > Implemented in Phase 11 (ADR-0012). Implemented triggers: sustained THROTTLING
 > (configurable, default 60 s), `seconds_to_critical < 120`, battery below the owner's
-> floor (or on battery when the owner disallows it). Owner revocation and CRITICAL take
-> the device-side drain path below. The others listed here are not triggers yet.
+> floor (or on battery when the owner disallows it), memory pressure (≥ 90% for 30 s), and a
+> faster compatible device (imbalance, from measured speeds). Owner revocation and CRITICAL
+> take the device-side drain path below. The owner lowering limits takes the drain path too.
 
 Triggers: sustained THROTTLING (≥ 60 s), `seconds_to_critical < 120`, the owner lowering
 limits below current use, battery below `min_battery_pct`, memory forecast exceeding

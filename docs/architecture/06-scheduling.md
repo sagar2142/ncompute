@@ -71,6 +71,13 @@ ECT(d) = queue_wait(d)
 Otherwise it uses the device's calibration benchmark (`nc-native` CPU GEMM and GPU
 calibration), with confidence lowered accordingly.
 
+> Implemented: `compute(d) = reference_runtime_s / speed(d, class)`. The rebalancer samples
+> every running job's progress; once a minute each execution yields a speed sample
+> (progress rate × the submitter's reference runtime, 1.0 = as fast as the reference) for
+> its device and workload class, unless that device is throttling. Samples are averaged
+> (EWMA, α = 0.3) in `device_speeds` and trusted after 3. Without a trusted speed the
+> device counts as 1.0. Calibration benchmarks do not exist yet.
+
 ### Score
 
 `score = ECT × (1 + thermal_penalty + utilization_penalty + reliability_penalty + confidence_penalty − preference_bonus)`.
@@ -102,6 +109,17 @@ with its reason and the top three candidates with every score term, and it is st
   `ECT_k = max_i(compute_i / k-share) + scatter + gather + per-step allreduce × steps`.
   Choose `k > 1` only if `ECT_k < 0.8 × ECT_1`. The 20% margin absorbs estimation error, which
   is why a single remote machine is preferred when communication would dominate.
+
+  > Implemented (Phase 5): **map over partitions with optional reduce.** The submitter declares
+  > `partitions: k` (2..256). The job becomes a `group` (never placed) and `k` partition jobs,
+  > each an ordinary job (placed, leased, fenced, retried, checkpointed, migrated) with
+  > `NC_PARTITION` / `NC_PARTITIONS`; the scheduler's load term spreads them over the room. When
+  > all succeed the group's result is the ordered list of partition results, or, with `reduce`,
+  > the result of a reduce job that gets them as `/nc/in/partials.json`. A partition that fails
+  > for good fails the group and cancels the rest (`services/nc-control-plane/src/groups.rs`).
+  > Not implemented: choosing `k` automatically from `ECT_k`, and data-parallel training. The
+  > latter needs workers to exchange tensors every step, which requires network between
+  > sandboxes; workloads are isolated from each other by design (ADR-0015).
 - `MIGRATABLE`: a flag, not a placement. It means the job has a checkpoint adapter, which
   qualifies it for WARM devices and for rebalancing.
 
@@ -111,9 +129,14 @@ Target: p95 placement latency < 10 ms for pools ≤ 64 devices (bench: `nc-sched
 
 Implemented as the control plane's **rebalancer** (`services/nc-control-plane/src/rebalance.rs`,
 policy in `nc-migration::policy`, decision record in ADR-0012). Implemented triggers:
-sustained THROTTLING, predicted critical, low battery. Utilization imbalance, memory
-pressure and link congestion are not triggers yet. Every outcome change is recorded in
-`rebalance_decisions` and shown on the desktop Migration page.
+sustained THROTTLING, predicted critical, low battery, **memory pressure** (memory WARM,
+≥ 90% used, for 30 s; a safety trigger) and **imbalance** (the job runs at less than ⅔ of the
+speed another healthy room device has measured for its workload class; a performance trigger,
+so confirmations, cooldown, budget and the benefit margin apply, with the destination's
+measured speed in the cost model). Link congestion is not a trigger: a single-device job does
+not use the network while it runs, and the migration cost already uses the measured link.
+Every outcome change is recorded in `rebalance_decisions` and shown on the desktop Migration
+page.
 
 Runs every 15 s on the control plane over a cluster snapshot. It detects utilization
 imbalance (CPU/GPU spread > 40 points), memory pressure > 90%, THROTTLING, link

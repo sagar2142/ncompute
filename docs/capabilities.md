@@ -60,7 +60,31 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Device revocation (tokens invalidated immediately) | ✅ |
 | Compute rooms, invites, roles, owner-only device sharing | ✅ |
 | Hash-chained, append-only audit log + verification endpoint | ✅ |
-| Device key protected by DPAPI / TPM | ⏳ (file in user profile today; threat T9) |
+| Device key protected at rest | ✅ Windows: DPAPI (current user, app entropy), plaintext keys of older builds migrated and scrubbed; Linux: file mode 0600. TPM-backed keys ⏳ |
+| Session token protected at rest | ✅ Windows: DPAPI-sealed in the agent database (threat T10) |
+| Peer key trust independent of the control plane | ✅ keys pinned on first use per device ID; a changed key is refused with a critical alert; owners verify safety codes out of band; strict mode connects only verified peers |
+
+## Desktop app on its own (ADR-0017, ADR-0018, ADR-0019)
+
+| Capability | Status |
+|---|---|
+| One installer (NSIS, per user, no administrator rights): app + agent + engine; uninstall removes the engine | ✅ built by `scripts/build-desktop.ps1`; ⏳ code signing (SmartScreen warns on the test build) |
+| App starts its agent and engine when opened, stops them gracefully when closed | ✅ |
+| Ncompute engine: own WSL 2 distro with Moby/containerd/runc, no Windows drives, interop off, only the job folder mounted | ✅ verified on Device A (install + start ≈ 5–8 s) |
+| Engine API over mutual TLS on 127.0.0.1 with per-start certificates | ✅ verified (client without certificate refused) |
+| GPU jobs through CDI in the engine | ✅ verified on Device A (PyTorch on the RTX 3050) |
+| Turning WSL on from the app (administrator prompt, possible restart) | ✅ implemented, checks Windows' answer, falls back to the Windows features on old builds, reports virtualization off in the firmware; ⏳ not yet exercised end to end on a machine without WSL (the friend's laptop needed WSL turned on by hand with the earlier build) |
+| Job images copied from peers, pinned by image id, verified before and after loading | ✅ |
+| HTTPS control plane with its own key, pinned by join code; one-step join | ✅ (impostor key refused in tests) |
+| First-run onboarding, Home, Engine page, sharing switch and Stop everything in the top bar | ✅ |
+| Accounts: sign in / create account in the app, password change, sign-out (pauses sharing), session expiry handling, claiming device accounts (ADR-0019) | ✅ control plane integration-tested |
+| Sign-in guessing limits (per account and per address), password rules | ✅ tested |
+| Live conditions of every computer in the group (Computers page, detail charts while the app is open) | ✅ |
+| Fixed app frame (no sideways scrolling), one page grid, collapsing sidebar, no capsule shapes | ✅ |
+| Two real laptops (Device A RTX 3050 ↔ friend's laptop RTX 4060) on one Wi-Fi | ✅ see `benchmarks/two-laptops.md` |
+| Automatic signed app updates through the group host (`scripts/release.ps1`), online address optional (ADR-0020) | ✅ |
+| Engine data that survives an engine upgrade | ⏳ an upgrade re-imports the engine and re-fetches images |
+| macOS / Linux desktop builds | ⏳ the engine is Windows-only; Linux uses Docker Engine directly |
 
 ## Networking, execution, storage, migration
 
@@ -74,36 +98,46 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | STUN server-reflexive candidates (from the QUIC socket itself) | ✅ (RFC 5769 test vector; live agents against `nc-relay`) |
 | Hole punching (dialer sends Initials, the other side punches) | 🧪 implemented; **not yet verified across real NATs** (needs two networks) |
 | Ciphertext relay fallback (`nc-relay`, signed per-pair tickets, end-to-end pinned TLS, per-session rate cap) | ✅ (live agents relay-only: migration bitwise identical) |
+| Relay anti-reflection: per-source-IP and global reply limits on the STUN/allocation port | ✅ (threat T13b) |
+| Relayed connection upgraded to a direct path when one appears (retried every 60 s; old path closed after 20 s) | ✅ loopback-verified; across real NATs needs Device B |
 | Network monitor: heartbeat RTT (EWMA, p50/p95/p99), RFC 3550 jitter, QUIC path RTT/loss/cwnd, transfer throughput, reconnects | ✅ |
 | Relay overhead measurement | ✅ loopback: RTT 1.3 → 2.0 ms, throughput −15–25% (debug builds); WAN not yet measured |
 | Sandboxed CPU workloads (Docker; WSL2 VM boundary on Windows): non-root, read-only root, cap-drop ALL, no-new-privileges, no network by default, workspace-only mounts | ✅ (verified from inside the container) |
+| Egress filtering for workloads with network: per-job internal network, HTTP(S) proxy only; private/loopback/link-local/metadata/CGNAT addresses refused after DNS resolution; optional owner allow-list of host names; ports 80/443 | ✅ (verified on Docker Desktop: direct, DNS, metadata, LAN, off-list and other ports refused; allowed host tunnelled) |
 | Execution leases with epoch fencing; self-fencing at L − margin; lease reaping; re-placement under a new epoch | ✅ |
 | In-sandbox lease supervisor (orphaned containers stop when the agent dies) | ✅ for Ncompute worker images (ADR-0011); third-party images rely on fencing + restart reconciliation |
 | Job submission, cancellation, retries, OOM exclusion, device rejection with exclusion | ✅ |
-| GPU workloads in the sandbox | ⏳ Phase 6 (`--gpus` device requests implemented; passthrough verified manually on Device A) |
+| GPU workloads in the sandbox (granted GPU by UUID; same hardening as CPU workloads) | ✅ Phase 6, verified on Device A (RTX 3050, Docker Desktop WSL2): only the granted GPU visible, non-root, read-only root |
+| GPU memory (VRAM) limit enforced inside the container | ❌ reserved by admission only: Docker cannot cap GPU memory and consumer GPUs have no MIG |
 | Scheduler: hard filters (consent, availability window, image allow-list, network/GPU permission, sandbox, health, battery, reliability, capacity) + ECT scoring + per-candidate explanation | ✅ (p95 0.013 ms at 64 candidates) |
 | Network-aware placement (measured link throughput/RTT in ECT; data locality: replica holders pay no transfer) | ✅ (links from probes and transfers, reported in heartbeats; verified on live agents) |
 | Active link probes (4 MiB, lowest priority, 15 min, rate-limited by the holder) | ✅ |
 | Temperature-aware placement: < 10 °C headroom to critical filtered; graded penalty below 25 °C | ✅ (CPU + the granted GPU; devices without temperatures get no headroom penalty) |
-| Distributed CPU jobs, result aggregation | ⏳ Phase 5 |
-| CUDA/PyTorch GPU workers, native kernels | ⏳ Phase 6 |
+| Distributed CPU jobs (map over `partitions`, each an ordinary leased/fenced/migratable job), result aggregation, optional reduce stage | ✅ Phase 5 (real Docker run: `15-distributed-map.mjs`) |
+| Automatic choice of the number of partitions from ECT | ⏳ (the submitter declares `partitions`) |
+| Data-parallel training across devices (allreduce between workers) | ❌ needs network between sandboxes, which isolation forbids |
+| CUDA/PyTorch GPU workers (`ncompute/worker-pytorch:2.5-cu121`), GPU checkpoints and GPU → GPU migration (destination gets its own GPU, pre-warmed) | ✅ Phase 6: migrated GPU training bitwise identical, interruption 805 ms (one machine, one physical GPU) |
+| Native C++/CUDA kernels | ⏳ not needed so far (PyTorch's kernels do the GPU work) |
 | Content-addressed store (FastCDC + BLAKE3 + zstd, atomic, verified, path-safe) | ✅ |
 | Cooperative checkpoints (control-file protocol, atomic `<seq>.tmp` → `<seq>`, state digest), periodic + on demand | ✅ |
 | PyTorch adapter (model, optimizer, scheduler, GradScaler, Python/NumPy/Torch/CUDA RNG, sampler position, steps; `weights_only` load) | ✅ verified bitwise-identical continuation |
 | Checkpoint replication to other room devices; restore from replica when the creator is gone | ✅ |
 | Checkpoint transfer peer-to-peer over QUIC with dedup + resume | ✅ |
 | Multi-source transfer (all replica holders at once, work stealing, adaptive batches, corrupt/partial holders routed around) | ✅ (loopback: 1,085 → 1,945 Mbit/s with two holders; WAN gain not yet measured) |
-| Owner upload cap (`max_upload_mbps`) enforced on transfers | ⏳ |
-| CAS quotas / LRU eviction | ⏳ (stores grow until cleaned) |
+| Owner upload cap (`max_upload_mbps`) enforced on everything a device serves (chunks and link probes) | ✅ |
+| Checkpoint retention + garbage collection (control plane keeps the newest 3 per job; finished jobs released after 1 h; devices collect unreferenced data after a 1 h grace) | ✅ |
+| Owner storage cap on the checkpoint store (oldest replicas evicted first; in-use and recent data never; drops reported to the control plane) | ✅ |
 | Incremental checkpoints | ✅ via CDC dedup (complete logical trees, no patch chains) |
-| Manual migration: 13-state durable state machine, epoch-CAS ownership transfer, held destination, rollback that resumes the paused source | ✅ (interruption 5.8–6.5 s measured, dominated by destination cold start) |
-| Destination pre-warming (start sandbox before checkpoint) | ⏳ |
+| Manual migration: 14-state durable state machine, epoch-CAS ownership transfer, held destination, rollback that resumes the paused source | ✅ |
+| Destination pre-warming (`DEST_PREPARING`: sandbox started and set up before the source pauses) | ✅ interruption **0.6–0.8 s** (was 5.8–6.5 s); images declare support (`com.ncompute.prewarm`), others migrate cold |
 | Automatic migration (control-plane rebalancer): sustained THROTTLING, predicted critical, low battery; HEALTHY destination, cooldown, budget, confirmations, gain > 1.25 × cost; decision log | ✅ (verified on live agents with SIMULATED throttling: moved 27.6 s after onset, bitwise identical; ADR-0012) |
-| Rebalancing for utilization imbalance, memory pressure, link congestion | ⏳ (not triggers yet) |
-| Measured per-device speed for a workload class in the cost model | ⏳ (both sides count as 1.0; only a throttled source differs) |
+| Rebalancing for memory pressure (memory ≥ 90% for 30 s; safety) and utilization imbalance (job runs < ⅔ of the speed another healthy device measured for its class; benefit model decides) | ✅ (control-plane integration tests) |
+| Rebalancing for link congestion | ❌ not a trigger: a single-device job does not use the network while it runs; migration cost already uses the measured link. Revisit with Phase 5 |
+| Measured per-device speed per workload class (progress rate × reference runtime, recorded while not throttling) in placement ECT and the migration cost model | ✅ |
 | Owner revocation saves a final checkpoint (10 s window) before stopping | ✅ |
-| CRIU / cuda-checkpoint adapters | ⏳ experimental, Linux only (Device B) |
-| Distributed object memory | ⏳ Phase 12 (interface designed) |
+| CRIU / cuda-checkpoint adapters | ❌ not planned for now: Linux only, and no Linux test machine is available |
+| Distributed object memory: named immutable objects published by jobs, fetched peer-to-peer and mounted read-only for consumers, placement locality, pin/replicate, retention | ✅ Phase 12 (real Docker run: `17-objects.mjs`) |
+| Objects held in memory (RAM tier), byte-range reads | ⏳ (objects are files in the content-addressed store) |
 | Transparent remote RAM / VRAM pooling | ❌ by design: remote memory is a slower tier, not local RAM |
 | Arbitrary process migration | ❌ by design: cooperative checkpoints only; CRIU stays experimental on Linux |
 
@@ -112,11 +146,12 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 - **Running several agents on one computer** (for testing) works: each gets its own `--data-dir`, `--api-port` and
   `--quic-bind`. Each agent reports the same physical hardware, so room-wide aggregates count that hardware once per
   agent. That is expected for single-machine tests and not a bug.
-- **QUIC bind:** the default `0.0.0.0:47620/udp` requires an inbound firewall rule (the installer adds it). Windows
-  shows a firewall prompt on first bind otherwise. Loopback binds (`127.0.0.1:…`) never prompt.
+- **QUIC bind:** the default `0.0.0.0:47620/udp` needs an inbound firewall rule. The per-user installer cannot add one
+  (no administrator rights), so Windows asks once whether `nc-agent` may use private networks. Loopback binds (`127.0.0.1:…`) never prompt.
 
-- **Windows 11 Home** has no Hyper-V Manager or Windows Sandbox. Workloads will run in Docker containers inside the
-  WSL2 utility VM, which is a hypervisor boundary from the Windows host (ADR-0004).
+- **Windows 11 Home** has no Hyper-V Manager or Windows Sandbox. Workloads run in containers inside the WSL2 utility
+  VM, which is a hypervisor boundary from the Windows host (ADR-0004): in the Ncompute engine the app installs
+  (ADR-0017), or in Docker Desktop during development.
 - **Windows CPU temperature** comes from ACPI thermal zones (e.g. `TZ01`), at medium confidence.
 - **Laptops on battery:** by default the owner policy does not share on battery. Below the minimum battery level,
   power health is CRITICAL.

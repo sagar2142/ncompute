@@ -36,7 +36,9 @@ peer_links (latest measured RTT/throughput between device pairs)
 | `sharing_policies` | `device_id pk`, `version bigint`, `policy jsonb` | the agent is the writer; `version` only increases |
 | `rooms` / `room_members` | `role` ∈ owner/admin/member/viewer | |
 | `room_devices` | `(room_id, device_id)` pk, `added_by` | a device may serve several rooms; one policy limits all of them |
-| `jobs` | `state`, `spec jsonb`, `current_epoch bigint`, `lease_holder uuid null`, `lease_expires_at`, `progress jsonb` | **fencing:** epoch updates use `UPDATE … WHERE current_epoch = $expected` |
+| `jobs` | `state`, `spec jsonb`, `current_epoch bigint`, `lease_holder uuid null`, `lease_expires_at`, `progress jsonb`, `kind` (`single`/`group`/`partition`/`reduce`), `parent_id`, `partition` | **fencing:** epoch updates use `UPDATE … WHERE current_epoch = $expected`. A `group` row (DISTRIBUTED job) is never leased; its stages are ordinary rows with `parent_id` |
+| `device_speeds` | `device_id`, `class`, `speed`, `samples` | measured speed index per workload class (placement ECT, migration cost) |
+| `objects`, `object_replicas` | `scope_job`, `name`, `manifest_hash`, `size_bytes`, producer job/epoch; holders per manifest | distributed object memory (Phase 12); unique `(scope_job, name)` |
 | `job_executions` | `(job_id, epoch)` pk, `device_id`, `state`, `started_at`, `ended_at`, `exit` | history of every attempt |
 | `reservations` | `device_id`, `job_id`, `resources jsonb`, `state`, `expires_at` | reservations expire if not confirmed |
 | `checkpoints` | `job_id`, `epoch`, `seq`, `manifest_hash bytea`, `size_bytes`, `adapter`, `step`, `validated_at` | unique `(job_id, seq)`; insert requires `epoch = jobs.current_epoch` |

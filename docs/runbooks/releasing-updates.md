@@ -1,0 +1,63 @@
+# Runbook: releasing an app update
+
+You publish a version once; every installed Ncompute app, anywhere, updates itself (ADR-0020).
+New users download the installer from the release page.
+
+- Public download and update site: GitHub Releases of **`sagar2142/ncompute-releases`**, a public
+  repository that holds only installers (the source code stays private in `sagar2142/ncompute`).
+- Download page for new users: <https://github.com/sagar2142/ncompute-releases/releases/latest>
+- Apps check it 20 s after start, every 4 hours, and on **Settings → About & updates → Check now**.
+  Apps in a group also get the release from the group host on the home network.
+
+## One-time setup
+
+1. **Create the releases repository**: on <https://github.com/new>, owner `sagar2142`, name
+   `ncompute-releases`, **Public**, tick **Add a README file**, then **Create repository**.
+2. **Install the GitHub CLI** (PowerShell): `winget install --id GitHub.cli`, then open a new
+   PowerShell window.
+3. **Log in once**: `gh auth login` → GitHub.com → HTTPS → Login with a web browser.
+
+## Release a new version
+
+```powershell
+cd C:\dev\ncompute
+Set-ExecutionPolicy -Scope Process Bypass -Force
+. .\scripts\dev-env.ps1
+.\scripts\release.ps1 -Version 0.1.5 -Notes "What changed, in one or two sentences"
+```
+
+- Each version must be higher than the last (`0.1.5`, `0.1.6` …; bigger changes `0.2.0`).
+- The script checks GitHub first (stops at once if something is missing), then builds and signs
+  (about 10 minutes), uploads the release to GitHub, and also puts it on your group host.
+- When it prints **"Released 0.1.5 online"**, it is live: installed apps update within 4 hours.
+- `-NoGitHub` releases to your group host only; `-NoPublish` only builds.
+
+What users see: an **Update to 0.1.5** button in the top bar. One click: the app downloads the
+update, checks your signature, moves running jobs to other computers, installs and reopens
+(about a minute). Problems are written to `logs\update.log` in the app's data folder
+(`%LOCALAPPDATA%\Ncompute\Ncompute\data\agent\logs`).
+
+## Your signing key (keep it safe)
+
+`%USERPROFILE%\.ncompute\updater\`:
+
+| File | What it is |
+|---|---|
+| `ncompute-updater.key` | private key: only releases signed with it are accepted |
+| `ncompute-updater.key.password.dpapi` | its password, encrypted for your Windows account |
+| `ncompute-updater.key.pub` | public key, built into the app |
+
+- **Back it up** (USB drive or password manager), together with the password. To see the
+  password for the backup, in PowerShell:
+  `[Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR((Get-Content "$env:USERPROFILE\.ncompute\updater\ncompute-updater.key.password.dpapi" | ConvertTo-SecureString)))`
+- **Never commit it or send it to anyone.** Whoever has key and password can push software
+  to every computer running Ncompute. A GitHub account takeover alone cannot: apps refuse
+  releases not signed with this key.
+- If it is lost: installed apps can no longer be updated; everyone installs a build with a
+  new key by hand once.
+
+## If a release went wrong
+
+Publish a fixed, higher version (`0.1.6`). Do not delete a release that apps may already have
+installed; on GitHub you can mark a bad release as a pre-release so apps skip it (they only
+take the **latest** release).

@@ -13,8 +13,7 @@
   name.
 - **Verification:** every read path that crosses a trust boundary (network receive, restore)
   re-hashes and compares the result.
-- **Quotas and eviction:** total bytes ≤ policy `storage.max_bytes`. LRU eviction applies to
-  unpinned, refcount-0 objects. Checkpoints referenced by an active job are pinned.
+- **Quotas and eviction:** see §1.4 below.
 - **Manifests** describe trees of files as chunk lists. A manifest is itself canonical JSON
   stored as a CAS object, and its hash is the identity of the tree.
 
@@ -32,13 +31,38 @@ chosen by free storage and link quality). The control plane tracks replica locat
 `checkpoint_replicas`. If a holder disappears, restore uses any surviving replica. Missing
 chunks are fetched from any peer that has them.
 
+### 1.4 Retention, garbage collection, owner cap
+
+The control plane decides what each device keeps; the device decides when to delete.
+
+- **Retention (control plane).** Each device keeps replicas of the newest `--checkpoint-retain`
+  (default 3) checkpoints per job. Replicas of a finished job are released `--checkpoint-linger-s`
+  (default 1 h) after it finished. A checkpoint an active migration uses is never released.
+  Releasing deletes `checkpoint_replicas` rows; the `checkpoints` records stay for history.
+- **Retain list.** Every heartbeat response carries `retain`: the manifests the device is a
+  registered holder of. An agent without a list younger than 10 minutes collects nothing, so
+  an offline device never deletes data the room may still need.
+- **Garbage collection (agent, every 5 min).** Mark and sweep from `retain` plus every
+  manifest stored or received in the last hour (checkpoints not yet registered, transfers in
+  progress). An object is deleted only if no root reaches it **and** it was last written or
+  deduplicated more than an hour ago. A dedup hit refreshes the object's mtime, so a chunk a
+  new checkpoint is reusing is never swept from under it, even before its manifest exists. The
+  sweep holds the store's lock exclusively; writers share it.
+- **Owner cap.** With `storage.max_bytes` > 0, the agent evicts retained replicas oldest first
+  (by the manifest's `created_at`) until the store fits. Checkpoints of jobs running or held on
+  the device, and anything from the last hour, are never evicted; if only those remain, the
+  store stays above the cap and the Sharing page says so. `0` means no cap.
+- **Reporting.** Retained manifests the device no longer holds completely (evicted, or lost)
+  go out with the next heartbeat as `dropped_checkpoints`; the control plane deletes those
+  replica rows, so restore never picks a holder without the data.
+
 ### Host-file isolation
 
 The CAS stores only bytes that were explicitly uploaded as artifacts or produced by
 workloads. Nothing under the user's home directory is ever exposed. Workloads see only
 `/nc/in` (read-only, materialized from manifests), `/nc/out`, `/nc/ckpt` and `/nc/scratch`.
 
-## 2. Distributed object memory (Phase 12 design; interfaces exist now)
+## 2. Distributed object memory (Phase 12)
 
 Remote memory is a **separate tier** that is slower than local RAM, and the API makes that
 explicit:
@@ -56,6 +80,22 @@ Placement puts objects on the device that will consume them (consumer hint, or t
 running the job). The scheduler counts object locality in its transfer term. Memory
 reservations for objects go through the same ledger as job memory. Transparent remote RAM
 (page-level DSM) is out of scope. The trait is the hook for future research.
+
+> **Implemented (Phase 12)** as named, immutable, content-addressed objects
+> (`services/nc-control-plane/src/objects.rs`, SDK `ncompute.objects`):
+>
+> | Trait operation | How it is done |
+> |---|---|
+> | `put` | the workload fills `/nc/out/objects/<name>/`; when it exits successfully the agent ingests the directory into its CAS and publishes `(scope, name) → manifest` (`POST /v1/executions/{job}/{epoch}/objects`, fenced by epoch). Scope: the job, or the DISTRIBUTED group of a stage. Republishing a name (a retried execution) replaces it |
+> | `get` | a job lists `spec.objects`; it is placed only once all exist; its agent asks `GET /v1/jobs/{id}/inputs` for the holders, fetches peer-to-peer (multi-source, BLAKE3-verified, dedup) and mounts each read-only at `/nc/in/objects/<name>` before the workload starts. A group's reduce stage gets every object its partitions published |
+> | `prefetch` | implicit: inputs are fetched before the workload starts, never on first access |
+> | `pin(r, near)` | `POST /v1/jobs/{scope}/objects/{name}/pin {device_id}` sends `ReplicateObject`; the device fetches it and becomes a holder |
+>
+> Placement locality: the transfer term counts the input bytes; devices holding all inputs
+> (or else the largest one) pay no transfer. Objects follow checkpoint retention: they live as
+> long as their scope job plus the linger, holders keep them through the `retain` list, and
+> evicted or lost copies are reported and removed as holders. Not done: memory-tier objects
+> (objects are files in the store, read from disk), and a byte-range `get`.
 
 ## 3. Checkpoint engine (`nc-checkpoint`)
 

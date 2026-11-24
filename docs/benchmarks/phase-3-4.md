@@ -33,8 +33,9 @@ only short (≤ 10 min declared) or checkpointable jobs were admitted.
 | **Long control-plane outage** (25 s) | worker self-fenced at **10.8 s** into the outage; after recovery the expired lease was reaped and the job re-placed (epoch 2) within 1.2 s; completed |
 | Laptop unplugged, owner policy "no sharing on battery" | scheduler refused every device: "health THROTTLING; on battery; owner disallows" (correct) |
 
-Not yet run: a real **network partition between two physical machines** (requires Device B). The control-plane
-outage exercises the same code path (renewals failing → local deadline → self-fencing).
+A **partition of one worker while the control plane stays up** is scenario `13-partition.mjs` (TCP-level cut of
+the worker's control-plane traffic on one machine; see `docs/benchmarks/hardening.md`). A partition between two
+physical machines still needs Device B.
 
 ## Automated tests added
 

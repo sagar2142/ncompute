@@ -18,6 +18,9 @@ Method: STRIDE per trust boundary. Review whenever a boundary changes.
 [Peer agent] ◄──(B4) QUIC──► agent
 [Desktop UI] ─► (B5) loopback API ─► agent
 [Local malware / other local users] ─► (B5, B6 key files)
+agent ─► (B7) engine API (127.0.0.1, mTLS) ─► Ncompute engine (WSL2 VM) ─► B3
+[New device] ─► (B8) join code + pinned HTTPS ─► control plane
+[Peer agent] ─► (B4) job image archive ─► agent ─► engine
 ```
 
 ## Adversaries
@@ -38,27 +41,40 @@ Method: STRIDE per trust boundary. Review whenever a boundary changes.
 |---|---|---|---|---|
 | T1 | Sandbox escape to host | B3 | OCI container inside the WSL2 VM (Windows) or a Linux namespace jail: `--cap-drop=ALL`, `no-new-privileges`, read-only rootfs, non-root UID, seccomp default profile, PID/CPU/memory limits, no Docker socket, no host mounts except the job workspace. Image allow-list. Linux: gVisor (`runsc`) or Kata runtime configurable for a VM-strength boundary | implemented + verified from inside the container (uid 65534, CapEff 0, NoNewPrivs 1, read-only root); gVisor/Kata runtimes not yet wired |
 | T2 | Host file exposure | B3 | workspace is a fresh per-job directory under the agent data dir. Inputs are materialized from CAS, never bind-mounted from user paths; inline input paths are validated (no `..`, absolute or backslash paths) | implemented (Phase 3) |
-| T3 | Network abuse from workload | B3 | `--network none` by default (verified). Enabling network needs policy `allow_network`; it then gets the default bridge (egress filtering not yet implemented) | implemented (Phase 3), egress filtering planned |
+| T3 | Network abuse from workload | B3 | `--network none` by default (verified). With the owner's `allow_network`, the job gets its own **internal** Docker network whose only way out is the agent's egress proxy (`ncompute/egress-proxy`, ADR-0015): HTTP(S) on ports 80/443 to public addresses only (private, loopback, link-local/metadata, CGNAT, multicast, ULA refused after resolution, connection to the checked address), optionally only the owner's allow-listed host names; raw TCP/UDP and DNS to the outside are impossible; jobs cannot reach each other | implemented, verified on Docker Desktop |
 | T4 | Resource exhaustion / overheating | B3 | cgroup limits; health engine admission control; emergency stop | implemented |
 | T5 | Device impersonation | B4 | mutual TLS 1.3. Peer SPKI fingerprint pinned to the value from the control plane for that DeviceId; only devices sharing a room are pinned; un-pinning closes live connections | implemented (Phase 2), tested: wrong fingerprint, unpinned client, revocation |
 | T6 | Tampered chunks or checkpoints | B4 | BLAKE3 verification on receipt and before restore; manifest hash registered with the control plane under epoch | implemented with CAS |
 | T7 | Replay or stale commits | B1/B4 | execution epochs (fencing); nonces in device auth challenge | implemented with leases |
 | T8 | Local API hijack | B5 | loopback only, random 256-bit token in a user-only file, `Host` header check (prevents DNS rebinding from browsers), no CORS except the Tauri origin | implemented |
-| T9 | Device key theft | B6 | key file in the per-user app data dir; Windows: DPAPI-protected (CryptProtectData). Linux: 0600 permissions. Hardware-backed keys (TPM) are planned | DPAPI planned in Phase 2 hardening |
-| T10 | Password or session theft | B1 | Argon2id, session tokens stored hashed, short-lived device tokens, TLS | implemented |
+| T9 | Device key theft | B6 | Windows: DPAPI-protected for the current user with application entropy (`device.key.dpapi`); a copy of the file is useless under another account or machine; plaintext keys of older builds are migrated, overwritten and removed. Linux: 0600 permissions. Does not stop malware running as the same user. Hardware-backed keys (TPM) are planned | implemented (DPAPI); TPM planned |
+| T10 | Password or session theft | B1 | Argon2id, session tokens stored hashed (server), DPAPI-sealed on Windows devices (agent database), short-lived device tokens, TLS | implemented |
 | T11 | Audit tampering | control plane | hash-chained audit log; DB role without UPDATE/DELETE on `audit_log` | implemented |
 | T12 | Owner cannot stop usage | B2 | emergency stop works locally without the control plane; revocation stops containers (measured 0.4 s); orphaned containers stop at the lease deadline even if the agent died (ADR-0011) | implemented |
 | T13 | Relay MITM | B4 | relay forwards ciphertext only; QUIC end-to-end with pinned certs | implemented, tested (relay-only connection keeps pinned mTLS) |
 | T13a | Relay abuse with a forged or stolen ticket | B4 | tickets MAC'd with a secret shared only by control plane and relay; per pair and holder, 1 h TTL; the relay forwards only between the two bound sides; a thief gets ciphertext it cannot decrypt and cannot complete a handshake | implemented, tested |
-| T13b | Relay as an open proxy or amplifier | B4 | no forwarding without a valid ticket; per-session rate cap; session limit; idle timeout. Residual: a STUN answer (32–44 B) is up to 2.2× its 20 B request, so spoofed-source STUN is a small amplifier; ALLOCATE replies are smaller than requests. Per-source rate limiting on the main port is not implemented yet | implemented (residual open) |
+| T13b | Relay as an open proxy or amplifier | B4 | no forwarding without a valid ticket; per-session rate cap; session limit; idle timeout. A STUN answer (32–44 B) is up to 2.2× its 20 B request; the main port answers each source IP at most 20/s (burst 40) and all sources at most 2000/s, so a spoofed-source reflection is bounded to a trickle per victim and in total | implemented |
+| T5b | Compromised control plane offers a malicious key for a peer | B1/B4 | devices pin each peer's key on first use per device ID and refuse a later different key (critical alert, audit); owners compare safety codes out of band and mark peers verified; strict mode (`require_verified_peers`) pins only verified peers, which also covers first contact (ADR-0016) | implemented |
 | T14 | Malicious checkpoint used to exploit the restoring host | B3 | restore runs inside the sandbox; deserialization (`torch.load`) happens only inside the container, with `weights_only=True` where supported | implemented in SDK |
+| T15 | Another local user, a browser page (DNS rebinding) or another WSL distro drives the container engine and gains root in its VM | B7 | the Ncompute engine's API listens on 127.0.0.1 only and requires a client certificate from a CA generated for that start; the CA key is dropped after signing; the server key lives on a tmpfs in the VM; nothing else is exposed (ADR-0017) | implemented, tested: a client without certificate gets `certificate required` |
+| T16 | A workload or engine escape reads the owner's files through WSL's drive mounts or starts Windows programs through interop | B3/B7 | the engine distro mounts no Windows drives and has interop off; only the agent's job folder is mounted (drvfs). Defence in depth: root in the VM could still mount a drive by hand | implemented, tested: `/mnt/c` absent inside jobs |
+| T17 | A peer serves a tampered or different job image, or one that retags other images on load | B4 | the installer pins each standard image's id (`images.lock.json`); the archive must declare exactly that id and no other name before it is loaded; the loaded image's id is checked again and the image removed on mismatch; chunks are BLAKE3-verified in transit; a failing image is retried only after 2 min | implemented, unit-tested (wrong id, extra tag, missing index) |
+| T18 | Someone on the network poses as a room's host and collects passwords and session tokens | B8 | the control plane serves HTTPS with its own key; the join code carries a 128-bit prefix of that key's fingerprint and the agent accepts no other key and never falls back to an unpinned client; TLS 1.3 only (ADR-0018). `--allow-http-lan` is for development only | implemented |
+| T19 | A leaked join code lets a stranger join the room | B8 | codes expire after 7 days and 10 uses; send privately; owners remove devices and members; joining devices only add capacity, they cannot read other members' jobs beyond what the room grants | mitigated |
+| T20 | Someone on the network guesses passwords against the group host (one account, or many accounts from one address) | B8 | 10–128-character passwords, common and email-based ones refused; 5 wrong passwords per account and 20 per address in 15 minutes lock further attempts, checked before the password; Argon2id with a dummy hash for unknown emails (same answer and timing) (ADR-0019) | implemented, tested (`accounts_sign_out_password_claim_and_limits`, `limits` unit tests) |
+| T21 | A stolen or forgotten session keeps working | B1/B8 | session tokens DPAPI-protected on the device; sign-out deletes the session on the host; a password change ends every other session; sessions expire after 14 days and the app then asks to sign in again | implemented, tested |
+| T22 | Lockout abuse: someone who knows an owner's email locks them out of signing in | B8 | lockout lasts at most 15 minutes and never stops the device's work (devices use their own keys); private groups only (residual for a public host) | accepted |
+| T23 | A malicious or impostor group host, or anyone on the network, pushes a fake app update | B8 | every installer is signed with the developer's Ed25519 key; the public key is built into the app and the updater refuses an unsigned or altered installer, and a release announced under another version than the one inside its signature (replay of an older genuine release); the host serves updates only to authenticated devices over pinned HTTPS; online addresses must be https (ADR-0020) | implemented, tested (tampered release refused) |
+| T24 | The developer's update signing key leaks | release | key readable only by the developer's Windows account, password DPAPI-protected and decrypted only during builds, never committed; back it up offline. A leak lets the holder ship code to every installation: rotate by shipping a build with a new key | residual (key custody) |
 
 ## Residual risks (documented, accepted for now)
 
-- Container isolation on Docker Desktop shares one Linux kernel (in the WSL2 VM) across all
-  workloads on that device. The boundary to the Windows host is the VM; between workloads it
+- Container isolation on Windows (the Ncompute engine, or Docker Desktop in development)
+  shares one Linux kernel, in the WSL2 VM, across all workloads on that device. The boundary to the Windows host is the VM; between workloads it
   is the container. For mutually untrusted tenants on Linux workers, enable gVisor or Kata.
 - GPU isolation: a granted GPU is shared at the driver level. A workload can observe GPU
   memory contention. MIG partitioning is not available on consumer GPUs.
-- A compromised control plane could pin a malicious fingerprint for a device ID. Mitigation
-  planned: owner-signed room membership and out-of-band fingerprint confirmation in the UI.
+- A compromised control plane can still introduce a **new** device (new ID, its own key) into a
+  room, and without strict mode a device trusts such a peer on first use. Strict mode closes this
+  at the cost of verifying every peer by hand. It cannot swap the key of a device a peer already
+  knows (T5b).

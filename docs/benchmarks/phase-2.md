@@ -3,7 +3,7 @@
 Environment: Device A (see [phase-1.md](phase-1.md)). Two agents on the **same machine** with separate data dirs,
 identities, accounts and ports, bound to loopback (`127.0.0.1:47620/47621`). Loopback has no propagation delay, so
 these numbers show protocol and implementation overhead, not Internet performance. The real two-network test
-waits for Device B (Linux + NVIDIA).
+waits for Device B (a second Windows laptop, no GPU; see `docs/testing/test-strategy.md`).
 
 ## Functional (live processes, debug build)
 

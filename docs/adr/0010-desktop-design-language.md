@@ -23,3 +23,27 @@ that trust.
 ## Consequences
 Every color comes from tokens in `apps/desktop/src/styles/tokens.css`. Hard-coded colors in
 components fail review.
+
+## Update 2026-11-23: app layout
+The tokens and status rules above are unchanged. The shell became a product layout: a first-run onboarding flow
+(welcome, engine checks, join code, job environments), a Home page about this computer (sharing switch, engine
+and environment state, live gauges, the group, recent activity), an Engine page, and a top bar that always shows
+health, the sharing switch and **Stop everything**. Navigation is grouped by *This computer*, *Group*, *Work* and
+*Insights*. Icons are one 16 px stroke set drawn for the app (`components/icons.tsx`).
+
+## Update 2026-11-23: a fixed window and one shape language
+- **The window never scrolls as a whole.** The sidebar and the top bar are fixed; only the page area scrolls, and
+  only vertically (`html`, `body`, `#root` do not scroll or bounce). Wide tables scroll inside their card. Below
+  1120 px the sidebar collapses to an icon rail (it can be expanded on demand).
+- **Every page uses the same container**: 1200 px maximum width, 32 px gutters, a 22 px title with an optional
+  subtitle and actions, sections 20 px apart, and the Engine page's main + side column grid (`Page`, `Columns`,
+  `Stack`, `Card` in `components/ui.tsx`). Card headers and bodies share one 20 px inset, so edges align across
+  cards and pages.
+- **No pill or capsule shapes.** Cards 8 px corners, buttons and inputs 6 px, tags 4 px, bars 2 px; the sharing
+  switch is square-cornered; status markers are small squares. Status tags keep icon + label.
+- **Accounts** (ADR-0019): signed out, the app shows a split sign-in / create-account screen; the top bar has an
+  account menu (Account, Security, Sign out) and an Account page holds profile, password and sign-out.
+- **Computers** shows every computer in the group as a card of live conditions (processor load and temperature,
+  memory, graphics load, temperature and memory, power, what it shares, the network link to this computer) and a
+  detail view with charts recorded while the app is open, per-part health, shared capacity, hardware, links and
+  job environments.

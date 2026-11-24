@@ -39,13 +39,17 @@ The desktop shows each peer link as **direct** or **via relay**.
 ## Operating
 
 - Logs every minute: active sessions, forwarded MB, dropped packets, STUN answers,
-  rejected tickets. A rising `rejected` count means expired tickets (clock skew between
+  rejected tickets, rate-limited requests. A rising `rejected` count means expired tickets (clock skew between
   devices and the control plane) or a wrong secret.
 - Rotating the secret: set the new secret on the relay and the control plane together.
   Existing sessions keep forwarding; new allocations need tickets signed with the new
   secret (devices get them within one heartbeat).
 - Capacity: each relayed pair is capped at `--session-mbps`. Excess packets are dropped and
   QUIC backs off.
+- Reflection: the main port answers each source IP at most `--per-source-rps` times per second
+  (default 20, burst 2×) and all sources together at most `--main-reply-rps` (default 2000).
+  Devices ask every few minutes. A rising `rate_limited` count in the stats line means someone
+  is flooding the port (possibly with spoofed sources); legitimate devices are unaffected.
 
 ## What the relay operator can see
 
