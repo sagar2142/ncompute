@@ -41,6 +41,20 @@ versioning: SemVer (pre-1.0, minor bumps may break).
   grid on every page; the sidebar collapses to icons below 1120 px; no pill or capsule shapes (square-cornered tags,
   switch, bars); consistent page titles (Computers, Capacity, Jobs, Hardware).
 
+### Security — end-to-end review (2026-11-24)
+- **A computer removed from a group kept its running jobs** (it could keep renewing their leases, receive their data
+  and report results): lease renewal, completion, checkpoint registration and object publishing now also require
+  the device to still be in the job's group, and removing a computer or a member ends its leases there at once, so
+  the jobs continue on other computers from their checkpoints (`a_device_removed_from_the_room_loses_its_executions`).
+- Request and response types that carry passwords, bearer tokens or join codes print them as `<hidden>` in any
+  debug output (`redacted_debug!`), so a future log line cannot leak one.
+- Verified on the running system: the agent API refuses calls without its token, with a foreign `Host` header
+  (DNS rebinding), from the network (loopback only), bodies over 2 MB and path tricks in update downloads, and sends
+  no CORS permissions; the group host refuses every user and device endpoint without a login, TLS below 1.3, plain
+  HTTP and bodies over 2 MB; no password or token appears in any log; the session token is stored DPAPI-encrypted;
+  devices cannot act for other devices; migrations only target computers in the job's group; peers can only obtain
+  the pinned job environments.
+
 ### Fixed — found by the first run across two laptops
 - A wrong current password on a password change answered 401, which the agent took for an ended session and signed
   the owner out; it is 403 now, and the agent treats only the host's session check as an ended session.
