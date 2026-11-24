@@ -6,6 +6,7 @@ use crate::audit::{self, Event};
 use crate::auth::{UserAuth, hash_password, issue_token, verify_password};
 use crate::error::{ApiResult, AppError};
 use crate::limits::ClientIp;
+use crate::mirror::AccountEvent;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -142,6 +143,9 @@ pub async fn register(
     .await?;
     tx.commit().await?;
     s.limits.signed_up(ip);
+    if let Some(m) = s.mirror.get() {
+        m.record(AccountEvent::new("register", id.0, email, Some(name)));
+    }
     let (token, expires_at) =
         issue_token(&s.pool, "session", id, None, s.config.session_ttl).await?;
     Ok(Json(SessionResponse {
@@ -180,6 +184,11 @@ pub async fn login(
     };
     s.limits.login_ok(&key);
     let id = AccountId(row.get(0));
+    if let Some(m) = s.mirror.get() {
+        let email: String = row.get(1);
+        let name: String = row.get(2);
+        m.record(AccountEvent::new("login", id.0, &email, Some(&name)));
+    }
     let (token, expires_at) =
         issue_token(&s.pool, "session", id, None, s.config.session_ttl).await?;
     audit::append(
@@ -222,6 +231,14 @@ pub async fn logout(
         },
     )
     .await?;
+    if let Some(m) = s.mirror.get() {
+        m.record(AccountEvent::new(
+            "logout",
+            user.account_id.0,
+            &user.email,
+            None,
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -278,6 +295,14 @@ pub async fn change_password(
     .await?;
     tx.commit().await?;
     s.limits.login_ok(&key);
+    if let Some(m) = s.mirror.get() {
+        m.record(AccountEvent::new(
+            "password_changed",
+            user.account_id.0,
+            &user.email,
+            None,
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -329,6 +354,14 @@ pub async fn claim(
     )
     .await?;
     tx.commit().await?;
+    if let Some(m) = s.mirror.get() {
+        m.record(AccountEvent::new(
+            "claim",
+            user.account_id.0,
+            email,
+            Some(name),
+        ));
+    }
     Ok(Json(serde_json::json!({
         "account_id": user.account_id,
         "email": email,

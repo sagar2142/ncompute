@@ -66,11 +66,22 @@ if ($missing -and -not $NoFirewall) {
 
 $tlsDir = "$Root\cp-tls"
 $env:NC_DATABASE_URL = "postgres://ncompute:ncompute@127.0.0.1:55432/$Database"
+# Account activity copy to the developer's MongoDB (ADR-0021): the connection string is stored
+# DPAPI-encrypted by scripts\set-mongodb.ps1 and handed to the control plane in its environment
+# only (never on its command line, never logged).
+$mongoFile = Join-Path $env:USERPROFILE ".ncompute\mongodb-uri.dpapi"
+if (Test-Path $mongoFile) {
+    $mongoBstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR((Get-Content $mongoFile | ConvertTo-SecureString))
+    $env:NC_MONGODB_URI = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($mongoBstr)
+    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($mongoBstr)
+}
+
 # App updates published with scripts\release.ps1 are offered to the group from here (ADR-0020).
 $updates = "$Root\updates"
 New-Item -ItemType Directory -Force $updates | Out-Null
 Start-Process -FilePath $cp -WindowStyle Hidden -ArgumentList "--bind", "0.0.0.0:47700", "--lease-ttl-s", "15", "--lease-grace-s", "5", "--tls-dir", "`"$tlsDir`"", "--updates-dir", "`"$updates`"" `
     -RedirectStandardOutput "$Root\logs\cp.log" -RedirectStandardError "$Root\logs\cp.err.log"
+Remove-Item Env:NC_MONGODB_URI -ErrorAction SilentlyContinue
 for ($i = 0; -not (Test-Path "$tlsDir\pin.txt"); $i++) { if ($i -gt 60) { Fail "control plane did not start; see $Root\logs" }; Start-Sleep -Milliseconds 500 }
 $pin = (Get-Content "$tlsDir\pin.txt" -Raw).Trim()
 
@@ -119,6 +130,7 @@ Write-Host ""
 Write-Host "Device A is hosting the group 'lan'." -ForegroundColor Green
 Write-Host "  Control plane : $url (HTTPS, key $($pin.Substring(0, 16))...)"
 Write-Host "  Safety code   : $self"
+if (Test-Path $mongoFile) { Write-Host "  Accounts      : copied to your MongoDB (database ncompute); see $Root\logs\cp.log" }
 Write-Host ""
 Write-Host "On the other computer: install Ncompute, open it, and paste this join code:"
 Write-Host "  $join" -ForegroundColor Yellow

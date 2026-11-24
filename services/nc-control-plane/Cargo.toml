@@ -45,6 +45,7 @@ blake3.workspace = true
 base64.workspace = true
 rand.workspace = true
 hex.workspace = true
+mongodb = "3"
 
 [dev-dependencies]
 reqwest.workspace = true

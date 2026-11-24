@@ -219,6 +219,7 @@ export function AccountForm({ onDone, requireCode, defaultMode = "register" }: {
       </Button>
       <p className="text-center text-[11px] leading-relaxed text-ink-3">
         Your password goes only to your group's host, encrypted, and is stored there as a one-way hash. This computer keeps a session key, protected by Windows for your user.
+        Your name, email and sign-in times are kept by your group's host and may be shared with the Ncompute developer; your password never is.
       </p>
     </form>
   );

@@ -6,6 +6,7 @@ pub mod auth;
 pub mod error;
 pub(crate) mod groups;
 pub mod limits;
+pub mod mirror;
 pub(crate) mod objects;
 mod placement;
 mod rebalance;
@@ -154,6 +155,8 @@ pub struct AppState {
     pub notifier: Notifier,
     /// Sign-in and sign-up limits (ADR-0019).
     pub limits: limits::Limits,
+    /// Copy of account activity to the developer's MongoDB, when configured (ADR-0021).
+    pub mirror: std::sync::OnceLock<mirror::Mirror>,
 }
 
 impl AppState {
@@ -163,6 +166,7 @@ impl AppState {
             config,
             notifier: Notifier::default(),
             limits: limits::Limits::default(),
+            mirror: std::sync::OnceLock::new(),
         })
     }
 }

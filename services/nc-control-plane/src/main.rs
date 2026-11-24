@@ -130,6 +130,35 @@ async fn main() -> anyhow::Result<()> {
     }
     config.updates_dir = cli.updates_dir.clone();
     let state = AppState::new(pool, config);
+    // Copy of account activity to the developer's MongoDB (ADR-0021). The connection string
+    // is read from the environment only and never logged (it carries a password).
+    if let Ok(uri) = std::env::var("NC_MONGODB_URI") {
+        let host = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "group-host".into());
+        match nc_control_plane::mirror::Mirror::start(&uri, host).await {
+            Ok(m) => {
+                tracing::info!(
+                    server = %nc_control_plane::mirror::redacted_host(&uri),
+                    database = nc_control_plane::mirror::DATABASE,
+                    "copying account activity to MongoDB"
+                );
+                match m.backfill(&state.pool).await {
+                    Ok(n) => tracing::info!(
+                        accounts = n,
+                        "existing accounts queued for the MongoDB copy"
+                    ),
+                    Err(e) => tracing::warn!(error = %e, "existing accounts not copied"),
+                }
+                let _ = state.mirror.set(m);
+            }
+            Err(e) => tracing::error!(
+                server = %nc_control_plane::mirror::redacted_host(&uri),
+                error = %e,
+                "MongoDB copy not started (check NC_MONGODB_URI)"
+            ),
+        }
+    }
     let _bg = spawn_background(state.clone());
     let listener = tokio::net::TcpListener::bind(&cli.bind)
         .await
