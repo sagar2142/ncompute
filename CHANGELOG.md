@@ -41,6 +41,14 @@ versioning: SemVer (pre-1.0, minor bumps may break).
   grid on every page; the sidebar collapses to icons below 1120 px; no pill or capsule shapes (square-cornered tags,
   switch, bars); consistent page titles (Computers, Capacity, Jobs, Hardware).
 
+### Added — account copy to the developer's MongoDB (ADR-0021)
+- With `NC_MONGODB_URI` set (stored DPAPI-encrypted by `scripts\set-mongodb.ps1`, passed by `lan-host.ps1`), the
+  control plane copies account activity to MongoDB database `ncompute`: `users` (email, name, created, last sign-in,
+  sign-in count) and `events` (register, login, logout, password change, claim). Existing accounts are copied at
+  start. Never copied: passwords, hashes, tokens, IP addresses. Background queue: sign-in never waits for MongoDB.
+  The connection string is never logged (only the server name). The sign-up form says that name, email and sign-in
+  times may be shared with the developer.
+
 ### Security — end-to-end review (2026-11-24)
 - **A computer removed from a group kept its running jobs** (it could keep renewing their leases, receive their data
   and report results): lease renewal, completion, checkpoint registration and object publishing now also require

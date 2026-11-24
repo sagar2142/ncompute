@@ -56,6 +56,20 @@ update, checks your signature, moves running jobs to other computers, installs a
 - If it is lost: installed apps can no longer be updated; everyone installs a build with a
   new key by hand once.
 
+## Accounts in your MongoDB
+
+The group host copies who registers and signs in to your MongoDB (database `ncompute`,
+collections `users` and `events`; never passwords). To set or change the connection string
+(for example after changing its password in Atlas):
+
+```powershell
+.\scripts\set-mongodb.ps1        # paste it when asked; it is stored encrypted for your Windows user
+.\scripts\lan-host.ps1           # restart the group host to use it
+```
+
+`.\scripts\set-mongodb.ps1 -Remove` stops the copy. In Atlas, allow your laptop's address under
+**Network Access**, and give the database user only `readWrite` on `ncompute`.
+
 ## If a release went wrong
 
 Publish a fixed, higher version (`0.1.6`). Do not delete a release that apps may already have
