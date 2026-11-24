@@ -68,6 +68,8 @@ fn spec() -> JobSpec {
         max_retries: 1,
         network: false,
         partitions: None,
+        reduce: false,
+        objects: vec![],
         inline_files: BTreeMap::new(),
     }
 }
@@ -201,7 +203,7 @@ fn excluded_devices_and_distributed_are_explicit() {
     };
     let out = place(&req(&d), &[a]);
     assert_eq!(out.chosen, None);
-    assert!(out.summary.contains("not available"));
+    assert!(out.summary.contains("partition jobs"));
 }
 
 #[test]

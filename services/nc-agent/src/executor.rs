@@ -37,12 +37,16 @@ use tokio_util::sync::CancellationToken;
 const LEASE_MARGIN: Duration = Duration::from_secs(5);
 /// How long a prepared (held) destination may wait for ownership.
 const HOLD_LIMIT: Duration = Duration::from_secs(240);
+/// Keep retrying a command acknowledgement this long (control-plane outage or restart).
+const ACK_RETRY_FOR: Duration = Duration::from_secs(300);
 const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_RESULT_BYTES: u64 = 1 << 20;
 /// Images probed at startup for the "cached images" heartbeat field.
 const STANDARD_IMAGES: &[&str] = &[
     "ncompute/worker-python:3.12-cpu",
     "ncompute/worker-pytorch:2.5-cpu",
+    "ncompute/worker-pytorch:2.5-cu121",
+    nc_executor::EGRESS_IMAGE,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +92,13 @@ struct Task {
     migratable: bool,
     /// Duration of the last checkpoint request until the workload saved (ms).
     last_ckpt_ms: Option<u64>,
+    /// Pre-warmed destination: the workload reached `restore()` and waits.
+    restore_waiting: Option<oneshot::Sender<()>>,
+    /// Pre-warmed destination: hands it the checkpoint (`PrepareRestore` command id + source).
+    prewarm_source: Option<oneshot::Sender<(i64, RestoreSource)>>,
+    /// Command to fail if this never-owned execution ends in error (the latest one the
+    /// migration is waiting on).
+    fail_cmd: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,9 +116,11 @@ pub struct TaskView {
 }
 
 pub struct Executor {
-    pub sandbox: Option<Sandbox>,
-    pub engine: Option<EngineInfo>,
-    pub unavailable_reason: Option<String>,
+    /// The engine connection. Set at start (local Docker engine) or later, once the
+    /// Ncompute engine is installed and running (ADR-0017); cleared if the engine stops.
+    sandbox: parking_lot::RwLock<Option<Sandbox>>,
+    engine: parking_lot::RwLock<Option<EngineInfo>>,
+    unavailable_reason: parking_lot::RwLock<Option<String>>,
     tasks: Mutex<HashMap<JobId, Task>>,
     known_images: Mutex<HashSet<String>>,
     work_root: PathBuf,
@@ -116,49 +129,103 @@ pub struct Executor {
 }
 
 impl Executor {
-    pub async fn init(data_dir: &Path, owner: String) -> Self {
-        let work_root = data_dir.join("work");
-        let (sandbox, engine, reason) = match Sandbox::connect().await {
-            Ok(s) => match s.info().await {
-                Ok(i) => (Some(s), Some(i), None),
-                Err(e) => (None, None, Some(e.to_string())),
-            },
-            Err(e) => (None, None, Some(e.to_string())),
-        };
-        let mut known = HashSet::new();
-        if let Some(s) = &sandbox {
-            for img in STANDARD_IMAGES {
-                if s.has_image(img).await {
-                    known.insert((*img).to_string());
-                }
-            }
-            // Crash recovery: after a restart we cannot prove any old lease is still ours,
-            // so every container we previously created is removed. Their jobs are re-placed
-            // after lease expiry (from their latest checkpoint); nothing from them commits.
-            if let Ok(old) = s.list_managed(&owner).await {
-                for c in old {
-                    tracing::warn!(container = %c.id, job = ?c.job_id, "removing sandbox left from a previous run");
-                    let _ = s.remove(&c.id).await;
-                }
-            }
-            let _ = std::fs::remove_dir_all(&work_root);
-        }
-        if let Some(r) = &reason {
-            tracing::warn!(reason = %r, "sandbox unavailable: this device will reject remote work");
-        }
+    /// No engine yet: work is rejected until [`Executor::attach`].
+    pub fn new(data_dir: &Path, owner: String, reason: &str) -> Self {
         Self {
-            sandbox,
-            engine,
-            unavailable_reason: reason,
+            sandbox: parking_lot::RwLock::new(None),
+            engine: parking_lot::RwLock::new(None),
+            unavailable_reason: parking_lot::RwLock::new(Some(reason.to_string())),
             tasks: Mutex::new(HashMap::new()),
-            known_images: Mutex::new(known),
-            work_root,
+            known_images: Mutex::new(HashSet::new()),
+            work_root: data_dir.join("work"),
             owner,
         }
     }
 
+    /// The local Docker engine (Docker Desktop on Windows, Docker Engine on Linux).
+    pub async fn init(data_dir: &Path, owner: String) -> Self {
+        let e = Self::new(data_dir, owner, "starting");
+        match Sandbox::connect().await {
+            Ok(s) => e.attach(s).await,
+            Err(err) => e.detach(&err.to_string()),
+        }
+        e
+    }
+
+    /// Use this engine from now on. Cleans up what a previous run left in it.
+    pub async fn attach(&self, s: Sandbox) {
+        let info = match s.info().await {
+            Ok(i) => i,
+            Err(e) => {
+                self.detach(&e.to_string());
+                return;
+            }
+        };
+        let mut known = HashSet::new();
+        for img in STANDARD_IMAGES {
+            if s.has_image(img).await {
+                known.insert((*img).to_string());
+            }
+        }
+        // Crash recovery: after a restart we cannot prove any old lease is still ours,
+        // so every container we previously created is removed. Their jobs are re-placed
+        // after lease expiry (from their latest checkpoint); nothing from them commits.
+        if let Ok(old) = s.list_managed(&self.owner).await {
+            for c in old {
+                tracing::warn!(container = %c.id, job = ?c.job_id, "removing sandbox left from a previous run");
+                let _ = s.remove(&c.id).await;
+            }
+        }
+        if let Ok(n) = s.remove_managed_networks(&self.owner).await
+            && n > 0
+        {
+            tracing::warn!(
+                networks = n,
+                "removed job networks left from a previous run"
+            );
+        }
+        // Empty the job folder but keep it: the Ncompute engine has it mounted.
+        if self.tasks.lock().is_empty() {
+            clear_dir(&self.work_root);
+        }
+        let _ = std::fs::create_dir_all(&self.work_root);
+        tracing::info!(version = ?info.version, os = ?info.os_type, gpu_capable = info.gpu_capable, images = known.len(), "sandbox engine ready");
+        self.known_images.lock().extend(known);
+        *self.engine.write() = Some(info);
+        *self.unavailable_reason.write() = None;
+        *self.sandbox.write() = Some(s);
+    }
+
+    /// The engine is gone (or not there yet): reject work, with this reason.
+    pub fn detach(&self, reason: &str) {
+        if self.sandbox.write().take().is_some() {
+            tracing::warn!(%reason, "sandbox engine detached: this device rejects remote work");
+        } else {
+            tracing::warn!(%reason, "sandbox unavailable: this device will reject remote work");
+        }
+        *self.engine.write() = None;
+        *self.unavailable_reason.write() = Some(reason.to_string());
+    }
+
+    pub fn sandbox(&self) -> Option<Sandbox> {
+        self.sandbox.read().clone()
+    }
+
+    pub fn engine_info(&self) -> Option<EngineInfo> {
+        self.engine.read().clone()
+    }
+
+    pub fn unavailable_reason(&self) -> Option<String> {
+        self.unavailable_reason.read().clone()
+    }
+
+    /// The images the engine holds (standard ones, plus any a job used).
+    pub fn mark_image(&self, image: &str) {
+        self.known_images.lock().insert(image.to_string());
+    }
+
     pub fn available(&self) -> bool {
-        self.sandbox.is_some()
+        self.sandbox.read().is_some()
     }
 
     pub fn cached_images(&self) -> Vec<String> {
@@ -277,6 +344,35 @@ pub fn drain(
 
 // ---------------------------------------------------------------- control-plane I/O
 
+/// Remove everything inside `dir`, keeping `dir` itself.
+fn clear_dir(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        let _ = if e.file_type().is_ok_and(|t| t.is_dir()) {
+            std::fs::remove_dir_all(&p)
+        } else {
+            std::fs::remove_file(&p)
+        };
+    }
+}
+
+/// How long a checkpoint registration is retried while the control plane is unreachable
+/// (a restart takes seconds; a migration's own timeout is longer).
+const REGISTER_RETRY_FOR: Duration = Duration::from_secs(45);
+
+/// Worth retrying: the control plane was not reached or is restarting (no answer, 502–504),
+/// as opposed to an answer that refuses the request.
+fn retryable(e: &ControlError) -> bool {
+    match e {
+        ControlError::Http(_) => true,
+        ControlError::Api { status, .. } => matches!(status, 502..=504),
+        _ => false,
+    }
+}
+
 async fn post_json<B: Serialize, T: serde::de::DeserializeOwned>(
     s: &Shared,
     http: &reqwest::Client,
@@ -304,19 +400,39 @@ async fn ack(
     let Ok((_, id, _)) = control::device_ctx(s, http).await else {
         return;
     };
-    let r: Result<serde_json::Value, _> = post_json(
-        s,
-        http,
-        &format!("/v1/devices/{id}/commands/{cmd}/ack"),
-        &CommandAck {
-            ok,
-            error: error.clone(),
-            data,
-        },
-    )
-    .await;
-    if let Err(e) = r {
-        tracing::warn!(cmd, error = %e, "command ack failed");
+    // The command is not re-executed if delivered again (the assignment loop remembers it),
+    // so its ack must get through: retry through a control-plane outage or restart.
+    let body = CommandAck {
+        ok,
+        error: error.clone(),
+        data,
+    };
+    let deadline = Instant::now() + ACK_RETRY_FOR;
+    let mut delay = Duration::from_millis(500);
+    loop {
+        let r: Result<serde_json::Value, _> = post_json(
+            s,
+            http,
+            &format!("/v1/devices/{id}/commands/{cmd}/ack"),
+            &body,
+        )
+        .await;
+        match r {
+            Ok(_) => break,
+            Err(ControlError::Api { status, .. }) if status < 500 => {
+                tracing::warn!(cmd, status, "command ack refused");
+                break;
+            }
+            Err(e) if Instant::now() < deadline => {
+                tracing::debug!(cmd, error = %e, "command ack failed; retrying");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
+            Err(e) => {
+                tracing::warn!(cmd, error = %e, "command ack failed; giving up");
+                break;
+            }
+        }
     }
     if !ok {
         tracing::warn!(cmd, error = ?error, "command failed");
@@ -325,16 +441,13 @@ async fn ack(
 
 /// Long-poll loop: fetch grants and commands, fence stale executions.
 pub async fn assignment_loop(s: Shared, cancel: CancellationToken) {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(40))
-        .user_agent(concat!("nc-agent/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .unwrap_or_default();
+    let mut lc = control::LoopClient::new(&s, Duration::from_secs(40));
     let mut seen_cmds: HashSet<i64> = HashSet::new();
     loop {
         if cancel.is_cancelled() {
             break;
         }
+        let http = lc.get(&s);
         let poll = async {
             let (base, id, token) = control::device_ctx(&s, &http).await?;
             let r = http
@@ -416,9 +529,9 @@ fn admit(
         return Err(format!(
             "sandbox unavailable: {}",
             s.executor
-                .unavailable_reason
+                .unavailable_reason()
                 .as_deref()
-                .unwrap_or("docker not reachable")
+                .unwrap_or("engine not reachable")
         ));
     }
     spec.validate()?;
@@ -437,6 +550,18 @@ fn admit(
     }
     if spec.network && !policy.workloads.allow_network {
         return Err("owner does not allow network access".into());
+    }
+    if spec.network
+        && !s
+            .executor
+            .cached_images()
+            .iter()
+            .any(|i| i == nc_executor::EGRESS_IMAGE)
+    {
+        return Err(format!(
+            "network access needs the egress proxy image {}, which is not installed here",
+            nc_executor::EGRESS_IMAGE
+        ));
     }
     if spec.requires_gpu() && !policy.workloads.allow_gpu {
         return Err("owner does not allow GPU workloads".into());
@@ -492,6 +617,12 @@ enum Mode {
         cmd_id: i64,
         source: RestoreSource,
     },
+    /// Pre-warmed destination: start before the source checkpoints; the checkpoint arrives
+    /// later through `PrepareRestore`.
+    Prewarm {
+        migration_id: uuid::Uuid,
+        cmd_id: i64,
+    },
 }
 
 async fn run(
@@ -505,7 +636,7 @@ async fn run(
     let http = control::client(&s);
     let path = |op: &str| format!("/v1/executions/{job}/{}/{op}", epoch.0);
     let prepared_cmd = match &mode {
-        Mode::Prepared { cmd_id, .. } => Some(*cmd_id),
+        Mode::Prepared { cmd_id, .. } | Mode::Prewarm { cmd_id, .. } => Some(*cmd_id),
         Mode::Granted { .. } => None,
     };
 
@@ -565,22 +696,25 @@ async fn run(
             ckpt_ready: false,
             migratable: spec.checkpoint.adapter.is_migratable(),
             last_ckpt_ms: None,
+            restore_waiting: None,
+            prewarm_source: None,
+            fail_cmd: prepared_cmd,
         },
     );
     let outcome = execute(&s, &http, job, epoch, &spec, gpu_index, &mode, &ws, stop).await;
-    let (reason, was_held) = s
+    let (reason, was_held, fail_cmd) = s
         .executor
         .tasks
         .lock()
         .remove(&job)
-        .map(|t| (t.stop_reason, t.held))
-        .unwrap_or((None, false));
+        .map(|t| (t.stop_reason, t.held, t.fail_cmd))
+        .unwrap_or((None, false, prepared_cmd));
     s.ledger.lock().release(reservation.id);
     let _ = std::fs::remove_dir_all(&ws);
 
     if was_held {
         // Never owned the lease: report only to the migration that asked for it.
-        if let (Some(cmd), Err(e)) = (prepared_cmd, &outcome) {
+        if let (Some(cmd), Err(e)) = (fail_cmd, &outcome) {
             ack(
                 &s,
                 &http,
@@ -672,7 +806,7 @@ async fn execute(
     ws: &Path,
     stop: CancellationToken,
 ) -> Result<CompleteRequest, String> {
-    let sandbox = s.executor.sandbox.clone().ok_or("sandbox unavailable")?;
+    let sandbox = s.executor.sandbox().ok_or("sandbox unavailable")?;
     let path = |op: &str| format!("/v1/executions/{job}/{}/{op}", epoch.0);
 
     // 0. Workspace (inputs + control dir).
@@ -683,6 +817,15 @@ async fn execute(
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         std::fs::write(&p, content).map_err(|e| e.to_string())?;
+    }
+    // Object inputs (Phase 12): fetched from their holders, mounted read-only under /nc/in.
+    if !spec.objects.is_empty() {
+        let t = Instant::now();
+        let fetched = tokio::select! {
+            _ = stop.cancelled() => return Err("stopped while fetching object inputs".into()),
+            r = fetch_object_inputs(s, http, job, ws) => r?,
+        };
+        tracing::info!(%job, objects = spec.objects.len(), bytes_on_wire = fetched, ms = t.elapsed().as_millis() as u64, "object inputs ready");
     }
 
     // 1. Lease: take ownership now (granted) or hold without it (prepared destination).
@@ -702,14 +845,15 @@ async fn execute(
             lease_ttl = Duration::from_millis(lease.lease_ttl_ms);
             *deadline.lock() = Instant::now() + lease_ttl.saturating_sub(LEASE_MARGIN);
         }
-        Mode::Prepared { .. } => {}
+        Mode::Prepared { .. } | Mode::Prewarm { .. } => {}
     }
     write_lease_file(ws, *deadline.lock(), epoch);
 
     // 2. Restore source (re-grant after failure, or migration destination).
-    let restore = match mode {
+    let mut restore = match mode {
         Mode::Granted { restore } => restore.clone(),
         Mode::Prepared { source, .. } => Some(source.clone()),
+        Mode::Prewarm { .. } => None,
     };
     let mut transfer_stats = None;
     let mut env = spec.env.clone();
@@ -726,8 +870,21 @@ async fn execute(
             t.next_seq = src.seq + 1;
         }
     }
-    if matches!(mode, Mode::Prepared { .. }) {
-        env.insert("NC_HOLD".into(), "1".into());
+    let (waiting_tx, waiting_rx) = oneshot::channel();
+    let (source_tx, source_rx) = oneshot::channel();
+    match mode {
+        Mode::Prepared { .. } => {
+            env.insert("NC_HOLD".into(), "1".into());
+        }
+        Mode::Prewarm { .. } => {
+            env.insert("NC_HOLD".into(), "1".into());
+            env.insert("NC_RESTORE_WAIT".into(), "1".into());
+            if let Some(t) = s.executor.tasks.lock().get_mut(&job) {
+                t.restore_waiting = Some(waiting_tx);
+                t.prewarm_source = Some(source_tx);
+            }
+        }
+        Mode::Granted { .. } => {}
     }
 
     // 3. Image + launch.
@@ -739,6 +896,24 @@ async fn execute(
         }
     }
     s.executor.known_images.lock().insert(spec.image.clone());
+    if let Mode::Prewarm { cmd_id, .. } = mode
+        && sandbox
+            .image_label(&spec.image, nc_executor::LABEL_PREWARM)
+            .await
+            .as_deref()
+            != Some("1")
+    {
+        // An older SDK would not wait in restore() and would start the work from scratch.
+        // Decline; the migration continues cold (PrepareRestore starts the sandbox later).
+        if let Some(t) = s.executor.tasks.lock().get_mut(&job) {
+            t.fail_cmd = None;
+        }
+        ack(s, http, *cmd_id, true, None, serde_json::json!({
+            "warm": false, "reason": format!("image {} does not support pre-warming", spec.image),
+        }))
+        .await;
+        return Err("pre-warming declined: image does not support it".into());
+    }
     let gpu_uuid = gpu_index.and_then(|i| {
         s.inventory
             .read()
@@ -768,7 +943,13 @@ async fn execute(
             memory_bytes: spec.resources.memory_bytes,
             pids_limit: 256,
             gpu_uuid,
-            network: spec.network,
+            network: if spec.network {
+                nc_executor::NetworkAccess::Proxied {
+                    allow: s.policy.read().workloads.egress_allow.clone(),
+                }
+            } else {
+                nc_executor::NetworkAccess::None
+            },
             workspace: ws.to_path_buf(),
             owner: s.executor.owner.clone(),
         })
@@ -782,14 +963,98 @@ async fn execute(
 
     // Pump events in the background so the restore/hold handshakes can await them.
     let (exit_tx, exit_rx) = oneshot::channel::<()>();
+    // Also observable while waiting for handshakes: a workload that dies before reaching
+    // restore() (say, CUDA unavailable) must fail the step at once, not after a timeout.
+    let (exited_tx, exited_rx) = tokio::sync::watch::channel(false);
     {
         let s = s.clone();
         tokio::spawn(async move {
             while let Some(ev) = task.events.recv().await {
                 record(&s, job, epoch, ev);
             }
+            let _ = exited_tx.send(true);
             let _ = exit_tx.send(());
         });
+    }
+    let exited = || {
+        let mut rx = exited_rx.clone();
+        async move {
+            let _ = rx.wait_for(|e| *e).await;
+        }
+    };
+
+    // 4a. Pre-warmed destination: report warm once the workload waits in restore(), then
+    //     receive the checkpoint, materialize it and hand it over.
+    let mut restore_started = t_launch;
+    let mut ready_cmd = match mode {
+        Mode::Prepared { cmd_id, .. } | Mode::Prewarm { cmd_id, .. } => Some(*cmd_id),
+        Mode::Granted { .. } => None,
+    };
+    if let Mode::Prewarm {
+        cmd_id,
+        migration_id,
+    } = mode
+    {
+        let warm = tokio::select! {
+            _ = stop.cancelled() => false,
+            _ = exited() => {
+                let _ = sandbox.remove(&cid).await;
+                return Err(format!("workload exited before reaching restore(): {}", last_output(s, job)));
+            }
+            r = tokio::time::timeout(CHECKPOINT_TIMEOUT, waiting_rx) => matches!(r, Ok(Ok(()))),
+        };
+        if !warm {
+            let _ = sandbox.remove(&cid).await;
+            return Err(stopped_because(s, job).unwrap_or_else(|| {
+                "workload did not reach restore() (does it call Checkpointer.restore()?)".into()
+            }));
+        }
+        let warm_ms = t_launch.elapsed().as_millis() as u64;
+        tracing::info!(%job, warm_ms, "migration destination warm; waiting for the checkpoint");
+        ack(
+            s,
+            http,
+            *cmd_id,
+            true,
+            None,
+            serde_json::json!({ "warm": true, "warm_ms": warm_ms, "migration_id": migration_id }),
+        )
+        .await;
+        let got = tokio::select! {
+            _ = stop.cancelled() => None,
+            r = tokio::time::timeout(HOLD_LIMIT, source_rx) => r.ok().and_then(|x| x.ok()),
+        };
+        let Some((restore_cmd, src)) = got else {
+            let _ = sandbox.remove(&cid).await;
+            return Err(stopped_because(s, job).unwrap_or_else(|| {
+                "migration aborted or timed out before the checkpoint arrived".into()
+            }));
+        };
+        if let Some(t) = s.executor.tasks.lock().get_mut(&job) {
+            t.fail_cmd = Some(restore_cmd);
+            t.next_seq = src.seq + 1;
+        }
+        ready_cmd = Some(restore_cmd);
+        restore_started = Instant::now();
+        let st = tokio::select! {
+            _ = stop.cancelled() => Err("stopped during checkpoint transfer".to_string()),
+            r = materialize_checkpoint(s, &src, ws) => r,
+        };
+        let st = match st {
+            Ok(st) => st,
+            Err(e) => {
+                let _ = sandbox.remove(&cid).await;
+                return Err(e);
+            }
+        };
+        tracing::info!(%job, seq = src.seq, fetched = st.chunks_fetched, present = st.chunks_already_present, ms = restore_started.elapsed().as_millis() as u64, "checkpoint delivered to the warm destination");
+        transfer_stats = Some(st);
+        write_json_atomic(
+            &ws.join("control"),
+            "restore.json",
+            &serde_json::json!({ "seq": src.seq }),
+        );
+        restore = Some(src);
     }
 
     // 4. Restore handshake: the workload verifies its state and reports the digest.
@@ -797,6 +1062,10 @@ async fn execute(
     if let Some(src) = &restore {
         let got = tokio::select! {
             _ = stop.cancelled() => None,
+            _ = exited() => {
+                let _ = sandbox.remove(&cid).await;
+                return Err(format!("workload exited before restoring: {}", last_output(s, job)));
+            }
             r = tokio::time::timeout(CHECKPOINT_TIMEOUT, restored_rx) => r.ok().and_then(|x| x.ok()),
         };
         let Some((seq, digest)) = got else {
@@ -810,22 +1079,24 @@ async fn execute(
                 src.state_digest
             ));
         }
-        restore_ms = t_launch.elapsed().as_millis() as u64;
+        restore_ms = restore_started.elapsed().as_millis() as u64;
     }
 
     // 5. Prepared destination: report ready, then wait for ownership (Resume).
-    if let Mode::Prepared {
-        cmd_id,
-        migration_id,
-        source,
-    } = mode
-    {
+    let prepared = match mode {
+        Mode::Prepared { migration_id, .. } | Mode::Prewarm { migration_id, .. } => {
+            Some(*migration_id)
+        }
+        Mode::Granted { .. } => None,
+    };
+    if let (Some(migration_id), Some(cmd_id), Some(source)) = (prepared, ready_cmd, &restore) {
         let (rel_tx, rel_rx) = oneshot::channel();
         if let Some(t) = s.executor.tasks.lock().get_mut(&job) {
             t.release = Some(rel_tx);
         }
-        ack(s, http, *cmd_id, true, None, serde_json::json!({
+        ack(s, http, cmd_id, true, None, serde_json::json!({
             "transfer": transfer_stats, "restore_ms": restore_ms, "state_digest": source.state_digest, "migration_id": migration_id,
+            "prewarmed": matches!(mode, Mode::Prewarm { .. }),
         }))
         .await;
         let released = tokio::select! {
@@ -893,6 +1164,15 @@ async fn execute(
             StopReason::Fenced,
             "lease deadline passed without renewal",
         );
+    }
+    // Objects the workload left in /nc/out/objects/<name>/ are published before completion
+    // is reported, so consumers never see a finished producer without its objects.
+    let mut exit = exit;
+    if exit.exit_code == 0 && !exit.oom_killed {
+        if let Err(e) = publish_objects(s, http, job, epoch, ws).await {
+            exit.exit_code = 1;
+            exit.error = Some(format!("could not publish objects: {e}"));
+        }
     }
     let result = read_result(ws);
     let _ = sandbox.remove(&cid).await;
@@ -1042,6 +1322,12 @@ fn record(s: &Shared, job: JobId, epoch: Epoch, ev: TaskEvent) {
                 t.ckpt_ready = true;
                 None
             }
+            TaskEvent::Workload(WorkloadEvent::RestoreWaiting {}) => {
+                if let Some(tx) = t.restore_waiting.take() {
+                    let _ = tx.send(());
+                }
+                Some("[restore] set up; waiting for the checkpoint (pre-warmed)".into())
+            }
             TaskEvent::Workload(WorkloadEvent::Restored { seq, state_digest }) => {
                 if let Some(tx) = t.restored.take() {
                     let _ = tx.send((seq, state_digest));
@@ -1100,23 +1386,33 @@ async fn ingest_and_register(
     .map_err(|e| e.to_string())??;
     let ingest_ms = t.elapsed().as_millis() as u64;
     let http = control::client(s);
-    let view: CheckpointView = post_json(
-        s,
-        &http,
-        &format!("/v1/executions/{job}/{}/checkpoints", epoch.0),
-        &CheckpointRegistration {
-            seq: saved.seq,
-            manifest_hash: hash.to_hex(),
-            size_bytes: stats.logical_bytes,
-            new_bytes: stats.new_stored_bytes,
-            step: saved.step,
-            state_digest: saved.state_digest.clone(),
-            create_ms: saved.create_ms,
-            ingest_ms,
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let body = CheckpointRegistration {
+        seq: saved.seq,
+        manifest_hash: hash.to_hex(),
+        size_bytes: stats.logical_bytes,
+        new_bytes: stats.new_stored_bytes,
+        step: saved.step,
+        state_digest: saved.state_digest.clone(),
+        create_ms: saved.create_ms,
+        ingest_ms,
+    };
+    let path = format!("/v1/executions/{job}/{}/checkpoints", epoch.0);
+    // The checkpoint is safely in the CAS; only its registration remains. Retry it through
+    // a control-plane outage or restart (a migration in flight waits for it), but never a
+    // refusal such as a stale epoch. Registration is idempotent per (job, epoch, seq).
+    let deadline = Instant::now() + REGISTER_RETRY_FOR;
+    let mut wait = Duration::from_millis(250);
+    let view: CheckpointView = loop {
+        match post_json(s, &http, &path, &body).await {
+            Ok(v) => break v,
+            Err(e) if retryable(&e) && Instant::now() + wait < deadline => {
+                tracing::info!(%job, seq = saved.seq, error = %e, "checkpoint registration: control plane unreachable, retrying");
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(4));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
     tracing::info!(%job, seq = saved.seq, bytes = stats.logical_bytes, new = stats.new_stored_bytes, ingest_ms, "checkpoint registered");
     Ok(view)
 }
@@ -1214,13 +1510,69 @@ async fn handle_command(s: Shared, c: CommandEnvelope) {
                 Err(e) => ack(&s, &http, c.id, false, Some(e), serde_json::Value::Null).await,
             }
         }
+        DeviceCommand::Prewarm {
+            migration_id,
+            job_id,
+            target_epoch,
+            spec,
+            gpu_index,
+        } => {
+            if s.executor.tasks.lock().contains_key(&job_id) {
+                return ack(
+                    &s,
+                    &http,
+                    c.id,
+                    false,
+                    Some("job already running on this device".into()),
+                    serde_json::Value::Null,
+                )
+                .await;
+            }
+            tracing::info!(%job_id, %target_epoch, "pre-warming migration destination");
+            run(
+                s,
+                job_id,
+                target_epoch,
+                *spec,
+                gpu_index,
+                Mode::Prewarm {
+                    migration_id,
+                    cmd_id: c.id,
+                },
+            )
+            .await;
+        }
         DeviceCommand::PrepareRestore {
             migration_id,
             job_id,
             target_epoch,
             spec,
             source,
+            gpu_index,
         } => {
+            // A pre-warmed sandbox of this job takes the checkpoint; it acks when restored.
+            let warm = {
+                let mut tasks = s.executor.tasks.lock();
+                match tasks.get_mut(&job_id) {
+                    Some(t) if t.held && t.epoch == target_epoch => t.prewarm_source.take(),
+                    _ => None,
+                }
+            };
+            if let Some(tx) = warm {
+                if let Err((_, source)) = tx.send((c.id, source)) {
+                    tracing::warn!(%job_id, seq = source.seq, "pre-warmed sandbox went away");
+                    ack(
+                        &s,
+                        &http,
+                        c.id,
+                        false,
+                        Some("pre-warmed destination ended".into()),
+                        serde_json::Value::Null,
+                    )
+                    .await;
+                }
+                return;
+            }
             if s.executor.tasks.lock().contains_key(&job_id) {
                 return ack(
                     &s,
@@ -1238,7 +1590,7 @@ async fn handle_command(s: Shared, c: CommandEnvelope) {
                 job_id,
                 target_epoch,
                 *spec,
-                None,
+                gpu_index,
                 Mode::Prepared {
                     migration_id,
                     cmd_id: c.id,
@@ -1306,6 +1658,33 @@ async fn handle_command(s: Shared, c: CommandEnvelope) {
             }
             ack(&s, &http, c.id, true, None, serde_json::Value::Null).await;
         }
+        DeviceCommand::ReplicateObject {
+            manifest_hash,
+            holders,
+            ..
+        } => {
+            let fabric = s.fabric.read().clone();
+            let r = match fabric {
+                Some(f) => nc_transfer::fetch(&f, &s.cas, &holders, &manifest_hash)
+                    .await
+                    .map_err(|e| e.to_string()),
+                None => Err("peer fabric not running".into()),
+            };
+            match r {
+                Ok(st) => {
+                    ack(
+                        &s,
+                        &http,
+                        c.id,
+                        true,
+                        None,
+                        serde_json::to_value(st).unwrap_or_default(),
+                    )
+                    .await
+                }
+                Err(e) => ack(&s, &http, c.id, false, Some(e), serde_json::Value::Null).await,
+            }
+        }
         DeviceCommand::Replicate {
             manifest_hash,
             from,
@@ -1334,6 +1713,118 @@ async fn handle_command(s: Shared, c: CommandEnvelope) {
             }
         }
     }
+}
+
+/// Fetch every object input of `job` from its holders into the local store and materialize
+/// it under `ws/in/objects/<name>`. Returns the bytes that crossed the network.
+async fn fetch_object_inputs(
+    s: &Shared,
+    http: &reqwest::Client,
+    job: JobId,
+    ws: &Path,
+) -> Result<u64, String> {
+    let (base, _, token) = control::device_ctx(s, http)
+        .await
+        .map_err(|e| e.to_string())?;
+    let r = http
+        .get(format!("{base}/v1/jobs/{job}/inputs"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let objects: Vec<nc_api::control::ObjectView> = control::decode(r)
+        .await
+        .map_err(|e| format!("object inputs: {e}"))?;
+    let fabric = s.fabric.read().clone().ok_or("peer fabric not running")?;
+    let mut wire = 0;
+    for o in objects {
+        let st = nc_transfer::fetch(&fabric, &s.cas, &o.holders, &o.manifest_hash)
+            .await
+            .map_err(|e| format!("object {}: {e}", o.name))?;
+        wire += st.bytes_on_wire;
+        let cas = s.cas.clone();
+        let dest = ws.join("in").join("objects").join(&o.name);
+        let hash = o.manifest_hash.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let h = nc_core::Hash32::from_hex(&hash).map_err(|e| e.to_string())?;
+            let m = cas.get_manifest(&h).map_err(|e| e.to_string())?;
+            cas.materialize(&m, &dest).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    }
+    Ok(wire)
+}
+
+/// Publish each directory under `ws/out/objects/` as a named object.
+async fn publish_objects(
+    s: &Shared,
+    http: &reqwest::Client,
+    job: JobId,
+    epoch: Epoch,
+    ws: &Path,
+) -> Result<(), String> {
+    let root = ws.join("out").join("objects");
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Ok(()); // nothing published
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    for name in names {
+        if !nc_core::job::valid_object_name(&name) {
+            return Err(format!(
+                "{name:?} is not a valid object name (a-z 0-9 . _ -)"
+            ));
+        }
+        let (cas, dir) = (s.cas.clone(), root.join(&name));
+        let meta = serde_json::json!({ "object": name, "job": job, "epoch": epoch.0, "created_at": Utc::now() });
+        let (hash, size) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let (m, stats) = cas.ingest_dir(&dir, meta).map_err(|e| e.to_string())?;
+            Ok((
+                cas.put_manifest(&m).map_err(|e| e.to_string())?,
+                stats.logical_bytes,
+            ))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let _: nc_api::control::ObjectView = post_json(
+            s,
+            http,
+            &format!("/v1/executions/{job}/{}/objects", epoch.0),
+            &nc_api::control::ObjectRegistration {
+                name: name.clone(),
+                manifest_hash: hash.to_hex(),
+                size_bytes: size,
+            },
+        )
+        .await
+        .map_err(|e| format!("{name}: {e}"))?;
+        tracing::info!(%job, object = %name, bytes = size, "object published");
+    }
+    Ok(())
+}
+
+/// The workload's last output line (for errors that end an execution early).
+fn last_output(s: &Shared, job: JobId) -> String {
+    s.executor
+        .tasks
+        .lock()
+        .get(&job)
+        .and_then(|t| t.pending_logs.back().cloned())
+        .unwrap_or_else(|| "no output".into())
+}
+
+/// Why the task was stopped, if it was (owner revocation, abort, fencing).
+fn stopped_because(s: &Shared, job: JobId) -> Option<String> {
+    s.executor.tasks.lock().get(&job).and_then(|t| {
+        t.stop_reason
+            .as_ref()
+            .map(|(_, why)| format!("destination stopped: {why}"))
+    })
 }
 
 // ---------------------------------------------------------------- files
@@ -1378,7 +1869,7 @@ pub async fn usage_loop(s: Shared, cancel: CancellationToken) {
             _ = cancel.cancelled() => break,
             _ = tokio::time::sleep(Duration::from_secs(10)) => {}
         }
-        let Some(sb) = s.executor.sandbox.clone() else {
+        let Some(sb) = s.executor.sandbox() else {
             continue;
         };
         let ids: Vec<String> = s

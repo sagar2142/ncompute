@@ -85,6 +85,55 @@ impl Db {
         Ok(())
     }
 
+    pub async fn load_known_peers(
+        &self,
+    ) -> anyhow::Result<std::collections::HashMap<nc_core::DeviceId, crate::trust::KnownPeer>> {
+        let rows = sqlx::query(
+            "SELECT device_id, fingerprint, name, first_seen, verified_at FROM known_peers",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let parse =
+            |s: &str| chrono::DateTime::parse_from_rfc3339(s).map(|d| d.with_timezone(&Utc));
+        rows.into_iter()
+            .map(|r| {
+                let id: String = r.get(0);
+                Ok((
+                    id.parse()?,
+                    crate::trust::KnownPeer {
+                        fingerprint: r.get(1),
+                        name: r.get(2),
+                        first_seen: parse(&r.get::<String, _>(3))?,
+                        verified_at: r
+                            .get::<Option<String>, _>(4)
+                            .map(|v| parse(&v))
+                            .transpose()?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub async fn save_known_peer(
+        &self,
+        id: nc_core::DeviceId,
+        k: &crate::trust::KnownPeer,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO known_peers(device_id, fingerprint, name, first_seen, verified_at) VALUES(?,?,?,?,?)
+             ON CONFLICT(device_id) DO UPDATE SET fingerprint = excluded.fingerprint, name = excluded.name,
+               first_seen = excluded.first_seen, verified_at = excluded.verified_at",
+        )
+        .bind(id.to_string())
+        .bind(&k.fingerprint)
+        .bind(&k.name)
+        .bind(k.first_seen.to_rfc3339())
+        .bind(k.verified_at.map(|v| v.to_rfc3339()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn audit(&self, action: &str, detail: serde_json::Value) -> anyhow::Result<()> {
         sqlx::query("INSERT INTO audit_local(at, action, detail_json) VALUES(?, ?, ?)")
             .bind(Utc::now().to_rfc3339())

@@ -3,7 +3,7 @@ import { Button, Card, Field, Grid, inputClass, Notice, Page, Toggle } from "../
 import { api, AgentError } from "../lib/api";
 import { bytes, GiB } from "../lib/format";
 import { useAgent } from "../lib/store";
-import type { SharingPolicy } from "../lib/types";
+import type { SharingPolicy, StoreStatus } from "../lib/types";
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const hhmm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
@@ -18,12 +18,14 @@ export function Sharing() {
   const [saved, setSaved] = useState<SharingPolicy | null>(null);
   const [msg, setMsg] = useState<{ tone: "info" | "error"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [store, setStore] = useState<StoreStatus | null>(null);
 
   useEffect(() => {
     api.sharing().then((p) => {
       setPolicy(p);
       setSaved(p);
     });
+    api.storage().then(setStore).catch(() => setStore(null));
   }, []);
 
   if (!policy || !inventory) return <Page title="Resource sharing">Loading…</Page>;
@@ -106,7 +108,10 @@ export function Sharing() {
             <Field label={`Memory: ${bytes(policy.memory.max_bytes)} of ${bytes(memTotal, 0)}`}>
               <input type="range" min={0} max={Math.floor(memTotal / GiB)} value={Math.floor(policy.memory.max_bytes / GiB)} onChange={(e) => set((p) => (p.memory.max_bytes = +e.target.value * GiB))} className="accent-[var(--accent)]" />
             </Field>
-            <Field label="Storage for artifacts & checkpoints (GiB)">
+            <Field
+              label="Storage for artifacts & checkpoints (GiB)"
+              hint={`0 = no cap. Above the cap, the oldest checkpoint copies kept for other devices are removed first; checkpoints of work running here are never removed.${store ? ` In use now: ${bytes(store.usage_bytes)}${store.last?.over_quota ? " (above the cap: only recent or in-use data is left)" : ""}.` : ""}`}
+            >
               <input type="number" min={0} className={inputClass} value={Math.round(policy.storage.max_bytes / GiB)} onChange={(e) => set((p) => (p.storage.max_bytes = Math.max(0, +e.target.value) * GiB))} />
             </Field>
           </div>
@@ -204,10 +209,20 @@ export function Sharing() {
             <div className="flex items-center justify-between border-t border-line pt-3">
               <div>
                 <div className="text-[13px] text-ink">Allow outbound network for workloads</div>
-                <div className="text-[11px] text-ink-3">Off: workloads run with no network at all.</div>
+                <div className="text-[11px] text-ink-3">Off: workloads run with no network at all. On: web (HTTP/HTTPS) access to public addresses only, through a filtering proxy. Your local network and this computer stay unreachable.</div>
               </div>
               <Toggle label="Allow network" checked={policy.workloads.allow_network} onChange={(v) => set((p) => (p.workloads.allow_network = v))} />
             </div>
+            {policy.workloads.allow_network && (
+              <Field label="Allowed destinations" hint="One host name per line; *.example.com allows its subdomains. Empty: any public destination.">
+                <textarea
+                  className={`${inputClass} h-16 py-1.5 font-mono text-xs`}
+                  placeholder={"pypi.org\n*.pythonhosted.org"}
+                  value={(policy.workloads.egress_allow ?? []).join("\n")}
+                  onChange={(e) => set((p) => (p.workloads.egress_allow = e.target.value.split("\n").map((x) => x.trim().toLowerCase()).filter(Boolean)))}
+                />
+              </Field>
+            )}
             <Field label="Allowed container images" hint="One per line. A trailing * matches any tag.">
               <textarea
                 className={`${inputClass} h-20 py-1.5 font-mono text-xs`}
@@ -215,6 +230,37 @@ export function Sharing() {
                 onChange={(e) => set((p) => (p.workloads.allowed_images = e.target.value.split("\n").map((x) => x.trim()).filter(Boolean)))}
               />
             </Field>
+          </div>
+        </Card>
+      </Grid>
+
+      <Grid cols={2}>
+        <Card title="Network">
+          <div className="flex flex-col gap-4">
+            <Field label="Upload cap (Mbit/s)" hint="Limits everything this computer sends to other devices: checkpoint transfers and link probes. Leave empty for no cap.">
+              <input
+                type="number"
+                min={1}
+                className={inputClass}
+                placeholder="no cap"
+                value={policy.network.max_upload_mbps ?? ""}
+                onChange={(e) => set((p) => (p.network.max_upload_mbps = e.target.value === "" ? null : Math.max(1, Math.round(+e.target.value))))}
+              />
+            </Field>
+            <div className="flex items-center justify-between">
+              <div>
+                <div className="text-[13px] text-ink">Allow relayed connections</div>
+                <div className="text-[11px] text-ink-3">When no direct path to a peer works, traffic goes through the relay. It stays end-to-end encrypted.</div>
+              </div>
+              <Toggle label="Allow relay" checked={policy.network.allow_relay} onChange={(v) => set((p) => (p.network.allow_relay = v))} />
+            </div>
+            <div className="flex items-center justify-between">
+              <div>
+                <div className="text-[13px] text-ink">Only connect to verified devices</div>
+                <div className="text-[11px] text-ink-3">Off: a device's key is pinned the first time it is seen. On: only devices whose safety code you compared (Security) are connected.</div>
+              </div>
+              <Toggle label="Only verified devices" checked={!!policy.network.require_verified_peers} onChange={(v) => set((p) => (p.network.require_verified_peers = v))} />
+            </div>
           </div>
         </Card>
       </Grid>

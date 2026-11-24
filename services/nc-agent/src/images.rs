@@ -1,0 +1,791 @@
+//! Job environments (worker images) from peers (ADR-0017).
+//!
+//! A device needs the standard job images in its engine before it can run work, and a new
+//! device has neither a registry account nor, necessarily, fast Internet. So images come
+//! from devices it already shares a room with, over the pinned peer fabric:
+//!
+//! - The desktop app ships `images.lock.json`: every standard image's reference and image
+//!   id (a content digest) from the release build. Only exactly those images are accepted.
+//! - A device holding an image offers it: on the first query it exports it (`docker save`)
+//!   into its content-addressed store, then answers with the archive's manifest hash.
+//! - A device missing an image asks its connected peers, fetches the archive from every
+//!   holder at once (BLAKE3-verified, resumable chunks), checks the archive's index against
+//!   the lock **before** loading it (id, and no names other than the locked reference),
+//!   loads it, and checks the loaded image id again.
+
+use crate::state::{AppState, Shared};
+use nc_core::{DeviceId, Hash32};
+use nc_proto::v1;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Weak;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+/// Exports nobody asked for in this long are no longer protected from collection.
+const EXPORT_KEEP: Duration = Duration::from_secs(24 * 3600);
+const SYNC_EVERY: Duration = Duration::from_secs(20);
+/// After a failed transfer or a verification failure, wait this long before retrying.
+const RETRY_AFTER: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LockedImage {
+    /// e.g. `ncompute/worker-python:3.12-cpu`
+    pub reference: String,
+    /// Image id (`sha256:…`): the digest of the image index, which pins every layer.
+    pub id: String,
+    /// Needs an NVIDIA GPU (fetched only where one is shared).
+    #[serde(default)]
+    pub gpu: bool,
+    /// Archive size in bytes, for display before the transfer starts.
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageLock {
+    pub version: u32,
+    pub images: Vec<LockedImage>,
+}
+
+impl ImageLock {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let l: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        anyhow::ensure!(
+            l.version == 1,
+            "unsupported image lock version {}",
+            l.version
+        );
+        for i in &l.images {
+            anyhow::ensure!(
+                i.id.starts_with("sha256:") && i.id.len() == 71,
+                "{}: bad image id",
+                i.reference
+            );
+        }
+        Ok(l)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ImageState {
+    Ready,
+    /// Not needed on this device (e.g. the GPU image without a shared GPU).
+    NotNeeded,
+    Waiting {
+        detail: String,
+    },
+    /// A peer is exporting it; the transfer starts once it is ready.
+    Preparing {
+        from: String,
+    },
+    Downloading {
+        done: u64,
+        total: u64,
+        from: Vec<String>,
+    },
+    Loading,
+    Failed {
+        detail: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImageView {
+    pub reference: String,
+    pub gpu: bool,
+    pub size: u64,
+    #[serde(flatten)]
+    pub state: ImageState,
+}
+
+#[derive(Debug, Clone)]
+enum Export {
+    Preparing,
+    Ready {
+        manifest: Hash32,
+        size: u64,
+        used: Instant,
+    },
+    Failed,
+}
+
+pub struct Images {
+    pub lock: Option<ImageLock>,
+    tmp: PathBuf,
+    /// Serving side: image id → archive in the CAS.
+    exports: Mutex<HashMap<String, Export>>,
+    /// Fetching side: reference → state.
+    states: Mutex<HashMap<String, ImageState>>,
+    failed_at: Mutex<HashMap<String, Instant>>,
+    pub wake: tokio::sync::Notify,
+}
+
+impl Images {
+    pub fn new(lock: Option<ImageLock>, tmp: PathBuf) -> Self {
+        Self {
+            lock,
+            tmp,
+            exports: Mutex::new(HashMap::new()),
+            states: Mutex::new(HashMap::new()),
+            failed_at: Mutex::new(HashMap::new()),
+            wake: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn set(&self, reference: &str, st: ImageState) {
+        self.states.lock().insert(reference.to_string(), st);
+    }
+
+    pub fn views(&self) -> Vec<ImageView> {
+        let Some(lock) = &self.lock else {
+            return Vec::new();
+        };
+        let states = self.states.lock();
+        lock.images
+            .iter()
+            .map(|i| ImageView {
+                reference: i.reference.clone(),
+                gpu: i.gpu,
+                size: i.size,
+                state: states
+                    .get(&i.reference)
+                    .cloned()
+                    .unwrap_or(ImageState::Waiting {
+                        detail: "checking".into(),
+                    }),
+            })
+            .collect()
+    }
+
+    /// Archives recently offered to peers stay out of garbage collection.
+    pub fn protected(&self) -> Vec<Hash32> {
+        self.exports
+            .lock()
+            .values()
+            .filter_map(|e| match e {
+                Export::Ready { manifest, used, .. } if used.elapsed() < EXPORT_KEEP => {
+                    Some(*manifest)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Image names a device offers to peers (the standard job images and the egress proxy).
+const STANDARD_PREFIXES: &[&str] = &["ncompute/worker-", "ncompute/egress-proxy:"];
+
+/// Serving side, plugged into the transfer server.
+pub struct Provider(pub Weak<AppState>);
+
+#[async_trait::async_trait]
+impl nc_transfer::ImageProvider for Provider {
+    async fn offers(&self, peer: DeviceId, wants: Vec<v1::ImageWant>) -> Vec<v1::ImageOffer> {
+        let Some(s) = self.0.upgrade() else {
+            return Vec::new();
+        };
+        let Some(sb) = s.executor.sandbox() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for w in wants {
+            // Only standard job images are ever offered.
+            if !STANDARD_PREFIXES.iter().any(|p| w.reference.starts_with(p)) {
+                continue;
+            }
+            // Only the exact image the asker pins; never another build under the same name.
+            if sb.image_id(&w.reference).await.as_deref() != Some(w.id.as_str()) {
+                continue;
+            }
+            let state = s.images.exports.lock().get(&w.id).cloned();
+            let offer = match state {
+                Some(Export::Ready { manifest, size, .. }) if s.cas.holds(&manifest) => {
+                    if let Some(Export::Ready { used, .. }) = s.images.exports.lock().get_mut(&w.id)
+                    {
+                        *used = Instant::now();
+                    }
+                    v1::ImageOffer {
+                        reference: w.reference,
+                        id: w.id,
+                        manifest_hash: manifest.to_hex(),
+                        size,
+                        preparing: false,
+                    }
+                }
+                Some(Export::Preparing) => v1::ImageOffer {
+                    reference: w.reference,
+                    id: w.id,
+                    manifest_hash: String::new(),
+                    size: 0,
+                    preparing: true,
+                },
+                _ => {
+                    s.images
+                        .exports
+                        .lock()
+                        .insert(w.id.clone(), Export::Preparing);
+                    tracing::info!(%peer, image = %w.reference, "exporting job image for a peer");
+                    tokio::spawn(export(s.clone(), w.reference.clone(), w.id.clone()));
+                    v1::ImageOffer {
+                        reference: w.reference,
+                        id: w.id,
+                        manifest_hash: String::new(),
+                        size: 0,
+                        preparing: true,
+                    }
+                }
+            };
+            out.push(offer);
+        }
+        out
+    }
+}
+
+async fn export(s: Shared, reference: String, id: String) {
+    let r = export_inner(&s, &reference, &id).await;
+    let mut ex = s.images.exports.lock();
+    match r {
+        Ok((manifest, size)) => {
+            tracing::info!(image = %reference, size, manifest = %manifest.to_hex(), "job image ready for peers");
+            ex.insert(
+                id,
+                Export::Ready {
+                    manifest,
+                    size,
+                    used: Instant::now(),
+                },
+            );
+        }
+        Err(e) => {
+            tracing::warn!(image = %reference, error = %e, "could not export job image");
+            ex.insert(id, Export::Failed);
+        }
+    }
+}
+
+async fn export_inner(s: &Shared, reference: &str, id: &str) -> anyhow::Result<(Hash32, u64)> {
+    let sb = s
+        .executor
+        .sandbox()
+        .ok_or_else(|| anyhow::anyhow!("engine not running"))?;
+    let dir = scratch(&s.images.tmp)?;
+    let tar = dir.join("image.tar");
+    let size = sb.export_image(reference, &tar).await?;
+    // The name could have moved to another build while we exported: check what we got.
+    let got = archive_index(&tar)?;
+    anyhow::ensure!(got.id == id, "image changed while exporting");
+    let cas = s.cas.clone();
+    let meta = serde_json::json!({ "kind": "image", "image": reference, "id": id });
+    let d = dir.clone();
+    let manifest = tokio::task::spawn_blocking(move || -> anyhow::Result<Hash32> {
+        let (m, _) = cas.ingest_dir(&d, meta)?;
+        Ok(cas.put_manifest(&m)?)
+    })
+    .await??;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok((manifest, size))
+}
+
+fn scratch(tmp: &Path) -> std::io::Result<PathBuf> {
+    let d = tmp.join(format!("image-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&d)?;
+    Ok(d)
+}
+
+/// Fetching side: keep the locked images this device needs present in its engine.
+pub async fn sync_loop(s: Shared, cancel: CancellationToken) {
+    if s.images.lock.is_none() {
+        return;
+    }
+    loop {
+        if let Err(e) = sync_once(&s).await {
+            tracing::debug!(error = %e, "job image sync");
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(SYNC_EVERY) => {}
+            _ = s.images.wake.notified() => {}
+        }
+    }
+}
+
+fn needed(s: &AppState, i: &LockedImage) -> bool {
+    if !i.gpu {
+        return true;
+    }
+    let policy = s.policy.read();
+    let gpu_engine = s.executor.engine_info().is_some_and(|e| e.gpu_capable);
+    gpu_engine
+        && policy.workloads.allow_gpu
+        && policy.gpus.iter().any(|g| g.shared)
+        && s.inventory
+            .read()
+            .gpus
+            .iter()
+            .any(|g| g.vendor == nc_core::hardware::GpuVendor::Nvidia)
+}
+
+async fn sync_once(s: &Shared) -> anyhow::Result<()> {
+    let Some(lock) = &s.images.lock else {
+        return Ok(());
+    };
+    let Some(sb) = s.executor.sandbox() else {
+        for i in &lock.images {
+            s.images.set(
+                &i.reference,
+                ImageState::Waiting {
+                    detail: "waiting for the engine".into(),
+                },
+            );
+        }
+        return Ok(());
+    };
+    let mut missing = Vec::new();
+    for i in &lock.images {
+        if sb.image_id(&i.reference).await.as_deref() == Some(i.id.as_str()) {
+            s.images.set(&i.reference, ImageState::Ready);
+            s.executor.mark_image(&i.reference);
+        } else if !needed(s, i) {
+            s.images.set(&i.reference, ImageState::NotNeeded);
+        } else if s
+            .images
+            .failed_at
+            .lock()
+            .get(&i.reference)
+            .is_none_or(|t| t.elapsed() >= RETRY_AFTER)
+        {
+            missing.push(i.clone());
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let wait = |detail: &str| {
+        for i in &missing {
+            s.images.set(
+                &i.reference,
+                ImageState::Waiting {
+                    detail: detail.into(),
+                },
+            );
+        }
+    };
+    let Some(fabric) = s.fabric.read().clone() else {
+        wait("join a group to get job environments from its devices");
+        return Ok(());
+    };
+    let peers: Vec<(DeviceId, String)> = s
+        .peer_names
+        .read()
+        .iter()
+        .filter(|(id, _)| fabric.is_connected(**id))
+        .map(|(id, n)| (*id, n.clone()))
+        .collect();
+    if peers.is_empty() {
+        wait("waiting for another device in your group to come online");
+        return Ok(());
+    }
+    let wants: Vec<v1::ImageWant> = missing
+        .iter()
+        .map(|i| v1::ImageWant {
+            reference: i.reference.clone(),
+            id: i.id.clone(),
+        })
+        .collect();
+    let mut offers: HashMap<String, Vec<(DeviceId, String, v1::ImageOffer)>> = HashMap::new();
+    for (peer, name) in &peers {
+        match nc_transfer::image_catalog(&fabric, *peer, wants.clone()).await {
+            Ok(list) => {
+                for o in list {
+                    if wants
+                        .iter()
+                        .any(|w| w.id == o.id && w.reference == o.reference)
+                    {
+                        offers
+                            .entry(o.id.clone())
+                            .or_default()
+                            .push((*peer, name.clone(), o));
+                    }
+                }
+            }
+            Err(e) => tracing::debug!(%peer, error = %e, "image catalog"),
+        }
+    }
+    for img in &missing {
+        let list = offers.remove(&img.id).unwrap_or_default();
+        // Holders may have exported different (equally valid) archives: use the manifest
+        // most of them offer.
+        let mut by_manifest: HashMap<String, Vec<(DeviceId, String)>> = HashMap::new();
+        for (p, n, o) in &list {
+            if !o.preparing && !o.manifest_hash.is_empty() {
+                by_manifest
+                    .entry(o.manifest_hash.clone())
+                    .or_default()
+                    .push((*p, n.clone()));
+            }
+        }
+        let Some((manifest, holders)) = by_manifest.into_iter().max_by_key(|(_, h)| h.len()) else {
+            match list.iter().find(|(_, _, o)| o.preparing) {
+                Some((_, n, _)) => s
+                    .images
+                    .set(&img.reference, ImageState::Preparing { from: n.clone() }),
+                None => s.images.set(
+                    &img.reference,
+                    ImageState::Waiting {
+                        detail: "no device in your group has this environment yet".into(),
+                    },
+                ),
+            }
+            continue;
+        };
+        let size = list
+            .iter()
+            .find(|(_, _, o)| o.manifest_hash == manifest)
+            .map_or(img.size, |(_, _, o)| o.size);
+        match fetch_and_load(s, &sb, img, &manifest, &holders, size).await {
+            Ok(()) => {
+                s.images.set(&img.reference, ImageState::Ready);
+                s.images.failed_at.lock().remove(&img.reference);
+                s.executor.mark_image(&img.reference);
+                s.heartbeat_now.notify_one();
+            }
+            Err(e) => {
+                tracing::warn!(image = %img.reference, error = %e, "could not get job image");
+                s.images
+                    .failed_at
+                    .lock()
+                    .insert(img.reference.clone(), Instant::now());
+                s.images.set(
+                    &img.reference,
+                    ImageState::Failed {
+                        detail: e.to_string(),
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_and_load(
+    s: &Shared,
+    sb: &nc_executor::Sandbox,
+    img: &LockedImage,
+    manifest_hex: &str,
+    holders: &[(DeviceId, String)],
+    size: u64,
+) -> anyhow::Result<()> {
+    let fabric = s
+        .fabric
+        .read()
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("not connected"))?;
+    let hash = Hash32::from_hex(manifest_hex)?;
+    let names: Vec<String> = holders.iter().map(|(_, n)| n.clone()).collect();
+    let ids: Vec<DeviceId> = holders.iter().map(|(d, _)| *d).collect();
+    tracing::info!(image = %img.reference, from = ?names, size, "getting job image from peers");
+    s.images.set(
+        &img.reference,
+        ImageState::Downloading {
+            done: 0,
+            total: size,
+            from: names.clone(),
+        },
+    );
+    // Progress from the chunks that have arrived.
+    let progress = {
+        let s = s.clone();
+        let reference = img.reference.clone();
+        let names = names.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Ok(m) = s.cas.get_manifest(&hash) else {
+                    continue;
+                };
+                let total = m.total_size().max(1);
+                let chunks = m.chunk_set().len().max(1) as u64;
+                let missing = s.cas.missing(&m).len() as u64;
+                let done = total.saturating_mul(chunks - missing.min(chunks)) / chunks;
+                s.images.set(
+                    &reference,
+                    ImageState::Downloading {
+                        done,
+                        total,
+                        from: names.clone(),
+                    },
+                );
+            }
+        })
+    };
+    let t0 = Instant::now();
+    let fetched = nc_transfer::fetch(&fabric, &s.cas, &ids, manifest_hex).await;
+    // Wait for the progress task to be gone, or its last update could land after the
+    // state below and show "downloading" while the image loads.
+    progress.abort();
+    let _ = progress.await;
+    let st = fetched?;
+    tracing::info!(image = %img.reference, bytes = st.bytes_on_wire, ms = t0.elapsed().as_millis() as u64, "job image transferred");
+
+    s.images.set(&img.reference, ImageState::Loading);
+    let dir = scratch(&s.images.tmp)?;
+    let r = async {
+        let cas = s.cas.clone();
+        let d = dir.clone();
+        let tar = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+            let m = cas.get_manifest(&hash)?;
+            anyhow::ensure!(
+                m.files.len() == 1 && m.files[0].path == "image.tar",
+                "unexpected archive layout"
+            );
+            cas.materialize(&m, &d)?;
+            Ok(d.join("image.tar"))
+        })
+        .await??;
+        verify_archive(&tar, img)?;
+        sb.load_image(&tar).await?;
+        let got = sb.image_id(&img.reference).await;
+        if got.as_deref() != Some(img.id.as_str()) {
+            let _ = sb.remove_image(&img.reference).await;
+            anyhow::bail!(
+                "loaded image id {got:?} does not match the pinned {}",
+                img.id
+            );
+        }
+        Ok(())
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    if r.is_ok() {
+        tracing::info!(image = %img.reference, id = %img.id, "job image verified and loaded");
+    }
+    r
+}
+
+/// What an image archive (`docker save`, OCI layout) declares at its top level.
+#[derive(Debug, PartialEq)]
+pub struct ArchiveIndex {
+    pub id: String,
+    pub names: Vec<String>,
+}
+
+/// Normalise `docker.io/library/x:t` / `docker.io/ns/x:t` to the short form.
+fn short_ref(r: &str) -> String {
+    let r = r.strip_prefix("docker.io/").unwrap_or(r);
+    r.strip_prefix("library/").unwrap_or(r).to_string()
+}
+
+/// The archive must hold exactly the pinned image and name nothing but its reference.
+pub fn verify_archive(tar: &Path, img: &LockedImage) -> anyhow::Result<()> {
+    let idx = archive_index(tar)?;
+    anyhow::ensure!(
+        idx.id == img.id,
+        "archive holds {} but {} is pinned to {}",
+        idx.id,
+        img.reference,
+        img.id
+    );
+    for n in &idx.names {
+        anyhow::ensure!(
+            short_ref(n) == short_ref(&img.reference),
+            "archive would also name {n}"
+        );
+    }
+    Ok(())
+}
+
+pub fn archive_index(tar: &Path) -> anyhow::Result<ArchiveIndex> {
+    let index = read_tar_member(tar, "index.json")?
+        .ok_or_else(|| anyhow::anyhow!("not an OCI image archive (no index.json)"))?;
+    let v: serde_json::Value = serde_json::from_slice(&index)?;
+    let manifests = v["manifests"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("index.json without manifests"))?;
+    anyhow::ensure!(manifests.len() == 1, "archive must hold exactly one image");
+    let id = manifests[0]["digest"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("index.json: no digest"))?
+        .to_string();
+    let mut names = Vec::new();
+    if let Some(n) = manifests[0]["annotations"]["io.containerd.image.name"].as_str() {
+        names.push(n.to_string());
+    }
+    // The legacy manifest.json may carry tags as well.
+    if let Some(m) = read_tar_member(tar, "manifest.json")? {
+        let v: serde_json::Value = serde_json::from_slice(&m)?;
+        for e in v.as_array().into_iter().flatten() {
+            for t in e["RepoTags"].as_array().into_iter().flatten() {
+                if let Some(t) = t.as_str() {
+                    names.push(t.to_string());
+                }
+            }
+        }
+    }
+    Ok(ArchiveIndex { id, names })
+}
+
+/// Read one small top-level member of a tar file (ustar/PAX), skipping over the rest.
+fn read_tar_member(path: &Path, want: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    let mut f = std::fs::File::open(path)?;
+    let mut header = [0u8; 512];
+    let mut pax_name: Option<String> = None;
+    loop {
+        if f.read_exact(&mut header).is_err() {
+            return Ok(None);
+        }
+        if header.iter().all(|b| *b == 0) {
+            return Ok(None);
+        }
+        let field = |a: usize, b: usize| {
+            let raw = &header[a..b];
+            let end = raw.iter().position(|c| *c == 0).unwrap_or(raw.len());
+            String::from_utf8_lossy(&raw[..end]).into_owned()
+        };
+        let size = if header[124] & 0x80 != 0 {
+            // base-256 (GNU) for large files
+            header[125..136]
+                .iter()
+                .fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
+        } else {
+            u64::from_str_radix(field(124, 136).trim(), 8).unwrap_or(0)
+        };
+        let typ = header[156];
+        let prefix = field(345, 500);
+        let mut name = field(0, 100);
+        if !prefix.is_empty() {
+            name = format!("{prefix}/{name}");
+        }
+        if let Some(p) = pax_name.take() {
+            name = p;
+        }
+        let padded = size.div_ceil(512) * 512;
+        if typ == b'x' {
+            anyhow::ensure!(size < 1 << 20, "oversized PAX header");
+            let mut buf = vec![0u8; size as usize];
+            f.read_exact(&mut buf)?;
+            f.seek(SeekFrom::Current((padded - size) as i64))?;
+            for rec in String::from_utf8_lossy(&buf).lines() {
+                if let Some((_, kv)) = rec.split_once(' ')
+                    && let Some(v) = kv.strip_prefix("path=")
+                {
+                    pax_name = Some(v.to_string());
+                }
+            }
+            continue;
+        }
+        let name = name.trim_start_matches("./");
+        if name == want && (typ == b'0' || typ == 0) {
+            anyhow::ensure!(size <= 4 << 20, "{want} is too large");
+            let mut buf = vec![0u8; size as usize];
+            f.read_exact(&mut buf)?;
+            return Ok(Some(buf));
+        }
+        f.seek(SeekFrom::Current(padded as i64))?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tar_with(entries: &[(&str, &[u8])]) -> tempfile::NamedTempFile {
+        let mut out = Vec::new();
+        for (name, data) in entries {
+            let mut h = [0u8; 512];
+            h[..name.len()].copy_from_slice(name.as_bytes());
+            h[100..107].copy_from_slice(b"0000644");
+            let size = format!("{:011o}", data.len());
+            h[124..135].copy_from_slice(size.as_bytes());
+            h[156] = b'0';
+            h[257..262].copy_from_slice(b"ustar");
+            out.extend_from_slice(&h);
+            out.extend_from_slice(data);
+            out.resize(out.len().div_ceil(512) * 512, 0);
+        }
+        out.extend_from_slice(&[0u8; 1024]);
+        let f = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(f.path(), out).unwrap();
+        f
+    }
+
+    fn locked() -> LockedImage {
+        LockedImage {
+            reference: "ncompute/worker-python:3.12-cpu".into(),
+            id: format!("sha256:{}", "a".repeat(64)),
+            gpu: false,
+            size: 0,
+        }
+    }
+
+    fn index(id: &str, name: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [{ "digest": id, "annotations": { "io.containerd.image.name": name } }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn accepts_the_pinned_image_under_its_own_name() {
+        let img = locked();
+        let t = tar_with(&[
+            ("blobs/sha256/aaaa", b"layer bytes"),
+            (
+                "index.json",
+                &index(&img.id, "docker.io/ncompute/worker-python:3.12-cpu"),
+            ),
+            (
+                "manifest.json",
+                br#"[{"RepoTags":["ncompute/worker-python:3.12-cpu"]}]"#,
+            ),
+        ]);
+        verify_archive(t.path(), &img).unwrap();
+    }
+
+    #[test]
+    fn rejects_another_image_or_extra_names() {
+        let img = locked();
+        let other = format!("sha256:{}", "b".repeat(64));
+        let t = tar_with(&[(
+            "index.json",
+            &index(&other, "docker.io/ncompute/worker-python:3.12-cpu"),
+        )]);
+        assert!(verify_archive(t.path(), &img).is_err());
+
+        // Right image, but loading it would also (re)tag another image.
+        let t = tar_with(&[
+            (
+                "index.json",
+                &index(&img.id, "docker.io/ncompute/worker-python:3.12-cpu"),
+            ),
+            ("manifest.json", br#"[{"RepoTags":["python:3.12-slim"]}]"#),
+        ]);
+        assert!(verify_archive(t.path(), &img).is_err());
+
+        let t = tar_with(&[("manifest.json", b"[]")]);
+        assert!(verify_archive(t.path(), &img).is_err());
+    }
+
+    #[test]
+    fn lock_file_is_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("images.lock.json");
+        std::fs::write(
+            &p,
+            serde_json::to_vec(&serde_json::json!({"version": 1, "images": [locked()]})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ImageLock::load(&p).unwrap().images, vec![locked()]);
+        std::fs::write(
+            &p,
+            r#"{"version":1,"images":[{"reference":"x:1","id":"sha256:short"}]}"#,
+        )
+        .unwrap();
+        assert!(ImageLock::load(&p).is_err());
+    }
+}

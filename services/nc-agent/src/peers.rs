@@ -34,7 +34,11 @@ fn ensure_fabric(s: &Shared) -> anyhow::Result<Option<Arc<Fabric>>> {
     };
     let bind: SocketAddr = s.config.quic_bind.parse()?;
     let fabric = Fabric::bind(s.identity.clone(), device_id, bind)?;
-    fabric.spawn_accept(Arc::new(nc_transfer::TransferServer::new(s.cas.clone())));
+    fabric.spawn_accept(Arc::new(
+        nc_transfer::TransferServer::new(s.cas.clone())
+            .with_upload_limiter(s.upload.clone())
+            .with_images(Arc::new(crate::images::Provider(Arc::downgrade(s)))),
+    ));
     tracing::info!(addr = %fabric.local_addr()?, "peer fabric listening (QUIC)");
     *s.fabric.write() = Some(fabric.clone());
     Ok(Some(fabric))
@@ -46,6 +50,8 @@ pub const RELAY_AFTER: Duration = Duration::from_secs(8);
 pub const RELAY_RETRY: Duration = Duration::from_secs(20);
 /// Refresh the server-reflexive address this often (NAT mappings change).
 pub const STUN_EVERY: Duration = Duration::from_secs(300);
+/// While a peer is reached through the relay, look for a direct path this often.
+pub const UPGRADE_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default)]
 pub struct Reach {
@@ -54,6 +60,7 @@ pub struct Reach {
     last_stun: Option<Instant>,
     down_since: HashMap<DeviceId, Instant>,
     relay_attempt: HashMap<DeviceId, Instant>,
+    upgrade_attempt: HashMap<DeviceId, Instant>,
 }
 
 /// QUIC candidates to advertise: the bound address if specific, otherwise this machine's
@@ -109,6 +116,19 @@ async fn resolve(addr: &str) -> Option<SocketAddr> {
         .find(SocketAddr::is_ipv4)
 }
 
+/// Time for another direct-path attempt to a relayed peer (records the attempt).
+fn upgrade_due(s: &Shared, id: DeviceId) -> bool {
+    let mut r = s.reach.lock();
+    let due = r
+        .upgrade_attempt
+        .get(&id)
+        .is_none_or(|t| t.elapsed() >= UPGRADE_EVERY);
+    if due {
+        r.upgrade_attempt.insert(id, Instant::now());
+    }
+    due
+}
+
 /// Apply the authorized peer list (and STUN servers) from a heartbeat response.
 pub fn apply(s: &Shared, peers: &[PeerView], stun: &[String]) {
     let Ok(Some(fabric)) = ensure_fabric(s) else {
@@ -140,16 +160,43 @@ pub fn apply(s: &Shared, peers: &[PeerView], stun: &[String]) {
             });
         }
     }
-    let infos: Vec<PeerInfo> = peers
+    let offered: Vec<(PeerInfo, String)> = peers
         .iter()
         .filter_map(|p| {
-            Some(PeerInfo {
-                device_id: p.device_id,
-                fingerprint: Fingerprint::from_hex(&p.fingerprint).ok()?,
-                candidates: p.candidates.iter().filter_map(|c| c.parse().ok()).collect(),
-            })
+            Some((
+                PeerInfo {
+                    device_id: p.device_id,
+                    fingerprint: Fingerprint::from_hex(&p.fingerprint).ok()?,
+                    candidates: p.candidates.iter().filter_map(|c| c.parse().ok()).collect(),
+                },
+                p.name.clone(),
+            ))
         })
         .collect();
+    // Only keys this device trusts are pinned (first use, or verified by the owner).
+    let strict = s.policy.read().network.require_verified_peers;
+    let decision = s.trust.lock().decide(&offered, strict, chrono::Utc::now());
+    for (id, name, pinned, new) in &decision.key_changes {
+        s.notify(
+            nc_core::health::Severity::Critical,
+            format!(
+                "the control plane offered a different key for {name}: not connecting. Compare safety codes with that device (Security) before accepting it."
+            ),
+        );
+        s.db.audit_blocking(
+            "peer.key_changed",
+            serde_json::json!({ "device": id, "name": name, "pinned": pinned, "offered": new }),
+        );
+    }
+    for (id, k) in decision.first_seen {
+        let db = s.db.clone();
+        s.runtime.spawn(async move {
+            if let Err(e) = db.save_known_peer(id, &k).await {
+                tracing::error!(error = %e, "could not persist a pinned peer key");
+            }
+        });
+    }
+    let infos = decision.allowed;
     fabric.set_peers(&infos);
     *s.peer_names.write() = peers
         .iter()
@@ -163,8 +210,26 @@ pub fn apply(s: &Shared, peers: &[PeerView], stun: &[String]) {
     for info in infos {
         let id = info.device_id;
         if fabric.is_connected(id) {
-            let mut r = s.reach.lock();
-            r.down_since.remove(&id);
+            s.reach.lock().down_since.remove(&id);
+            // Relayed: keep looking for a direct path (a NAT mapping opened, a peer moved).
+            if fabric.relay_path(id).is_some() && !s.force_relay && !info.candidates.is_empty() {
+                if !fabric.should_dial(id) {
+                    fabric.punch(&info.candidates);
+                } else if upgrade_due(s, id) {
+                    let (f, info) = (fabric.clone(), info.clone());
+                    tokio::spawn(async move {
+                        match f.try_direct(&info).await {
+                            Ok(true) => {
+                                tracing::info!(peer = %id, "relay no longer needed: direct path")
+                            }
+                            Ok(false) => tracing::debug!(peer = %id, "still no direct path"),
+                            Err(e) => {
+                                tracing::debug!(peer = %id, error = %e, "direct path attempt failed")
+                            }
+                        }
+                    });
+                }
+            }
             continue;
         }
         let down_for = s

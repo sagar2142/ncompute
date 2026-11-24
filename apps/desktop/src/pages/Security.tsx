@@ -1,11 +1,88 @@
-import { useState, type FormEvent } from "react";
-import { Button, Card, Empty, Field, Grid, inputClass, KV, Notice, Page } from "../components/ui";
+import { useState } from "react";
+import { Button, Card, Empty, Grid, KV, Notice, Page, TableWrap } from "../components/ui";
 import { api, AgentError } from "../lib/api";
 import { ago, fingerprint } from "../lib/format";
 import { useAgent, usePoll } from "../lib/store";
+import type { PeerTrust } from "../lib/types";
+
+const STATUS: Record<PeerTrust["status"], string> = {
+  verified: "Verified",
+  first_use: "Pinned on first use (not compared)",
+  key_changed: "KEY CHANGED: not connected",
+  pending: "Waiting for verification (strict mode)",
+};
+
+function PeerKeys() {
+  const trust = usePoll(() => api.peerTrust(), 5000);
+  const [msg, setMsg] = useState<string | null>(null);
+  const t = trust.data;
+  return (
+    <Card title="Peer keys" aside={<span>{t?.peers.length ?? 0} devices</span>}>
+      {t ? (
+        <div className="flex flex-col gap-3">
+          <div>
+            <div className="text-xs text-ink-2">This device's safety code</div>
+            <div className="font-mono text-sm tracking-wide text-ink">{t.self_code}</div>
+          </div>
+          <p className="text-[11px] text-ink-3">
+            To verify a peer, compare its code below with the code shown on that device (in person or by phone), then mark it verified.
+            A peer whose key changes is never connected until you verify the new code.
+            {t.strict ? " Strict mode is on: only verified peers are connected." : ""}
+          </p>
+          {msg && <Notice tone="info">{msg}</Notice>}
+          {t.peers.length === 0 ? (
+            <Empty title="No peers yet" />
+          ) : (
+            <TableWrap>
+            <table className="w-full text-left text-xs">
+              <tbody>
+                {t.peers.map((p) => {
+                  const code = p.offered_code ?? p.pinned_code;
+                  const fp = p.offered_fingerprint ?? p.pinned_fingerprint;
+                  return (
+                    <tr key={p.device_id} className="border-t border-line align-top">
+                      <td className="py-1.5 pr-3 text-ink">{p.name ?? p.device_id}</td>
+                      <td className={`py-1.5 pr-3 ${p.status === "key_changed" ? "font-medium text-[var(--danger,#c0392b)]" : "text-ink-2"}`}>
+                        {STATUS[p.status]}
+                        {p.status === "key_changed" && p.pinned_code && <div className="font-mono text-[11px] text-ink-3">was {p.pinned_code}</div>}
+                      </td>
+                      <td className="py-1.5 pr-3 font-mono text-[11px] text-ink">{code}</td>
+                      <td className="py-1.5 text-right">
+                        {p.status !== "verified" && fp && (
+                          <Button
+                            variant="ghost"
+                            onClick={async () => {
+                              if (!window.confirm(`Does ${p.name ?? "the other device"} show exactly this safety code?\n\n${code}`)) return;
+                              try {
+                                await api.verifyPeer(p.device_id, fp);
+                                setMsg(`${p.name ?? "Peer"} verified.`);
+                                trust.refresh();
+                              } catch (e) {
+                                setMsg(e instanceof AgentError ? e.message : String(e));
+                              }
+                            }}
+                          >
+                            Mark verified
+                          </Button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            </TableWrap>
+          )}
+        </div>
+      ) : (
+        <Empty title="Agent not reachable" />
+      )}
+    </Card>
+  );
+}
 
 export function Security() {
-  const { status, refreshStatus } = useAgent();
+  const { status } = useAgent();
   const audit = usePoll(() => api.audit(), 10000);
   const signedIn = !!status?.control_plane.signed_in_as;
 
@@ -30,33 +107,27 @@ export function Security() {
             The ECDSA P-256 key never leaves this computer. Other devices verify this fingerprint on every encrypted connection.
           </p>
         </Card>
-        <Card title="Control plane account">
+        <Card title="Account and group host">
           {signedIn ? (
             <div className="flex flex-col gap-3">
               <KV
                 rows={[
                   ["Signed in as", status!.control_plane.signed_in_as],
-                  ["Control plane", status!.control_plane.url],
+                  ["Group host", status!.control_plane.url?.replace(/^https?:\/\//, "")],
+                  ["Host key", status!.control_plane.url?.startsWith("https://") ? "pinned (from your join code)" : "not pinned"],
                   ["Connection", status!.control_plane.connected ? `connected · last heartbeat ${ago(status!.control_plane.last_heartbeat_at)}` : "disconnected"],
                 ]}
               />
               {status!.control_plane.last_error && <Notice tone="warn">{status!.control_plane.last_error}</Notice>}
-              <div>
-                <Button
-                  onClick={async () => {
-                    await api.signOut();
-                    await refreshStatus();
-                  }}
-                >
-                  Sign out
-                </Button>
-              </div>
+              <p className="text-[11px] text-ink-3">Passwords are checked by the group host (Argon2id); this computer keeps only a session key, protected by Windows for your user. Five wrong passwords lock an account for 15 minutes.</p>
             </div>
           ) : (
-            <SignInForm onDone={refreshStatus} />
+            <Empty title="Not signed in" />
           )}
         </Card>
       </Grid>
+
+      <PeerKeys />
 
       <Card title="Local audit log" aside={<span>{audit.data?.length ?? 0} entries</span>} pad={false}>
         {audit.error ? (
@@ -64,6 +135,7 @@ export function Security() {
         ) : !audit.data?.length ? (
           <div className="p-4"><Empty title="No security events recorded yet" /></div>
         ) : (
+          <TableWrap>
           <table className="w-full text-[13px]">
             <thead className="bg-surface-2 text-left text-xs text-ink-2">
               <tr>
@@ -84,60 +156,9 @@ export function Security() {
               ))}
             </tbody>
           </table>
+          </TableWrap>
         )}
       </Card>
     </Page>
-  );
-}
-
-function SignInForm({ onDone }: { onDone: () => Promise<void> }) {
-  const [url, setUrl] = useState("http://127.0.0.1:47700");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [name, setName] = useState("");
-  const [create, setCreate] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setErr(null);
-    try {
-      await api.signIn({ control_plane_url: url, email, password, create_account: create, display_name: name || undefined });
-      await onDone();
-    } catch (e2) {
-      setErr(e2 instanceof AgentError ? e2.message : String(e2));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <form onSubmit={submit} className="flex flex-col gap-3">
-      <Field label="Control plane URL" hint="https:// required except for localhost development.">
-        <input className={inputClass} value={url} onChange={(e) => setUrl(e.target.value)} required />
-      </Field>
-      <Field label="Email">
-        <input className={inputClass} type="email" value={email} onChange={(e) => setEmail(e.target.value)} required autoComplete="username" />
-      </Field>
-      <Field label="Password" hint={create ? "At least 10 characters." : undefined}>
-        <input className={inputClass} type="password" value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete={create ? "new-password" : "current-password"} />
-      </Field>
-      {create && (
-        <Field label="Display name">
-          <input className={inputClass} value={name} onChange={(e) => setName(e.target.value)} />
-        </Field>
-      )}
-      {err && <Notice tone="error">{err}</Notice>}
-      <div className="flex items-center gap-3">
-        <Button type="submit" variant="primary" disabled={busy}>
-          {busy ? "Working…" : create ? "Create account & register" : "Sign in & register"}
-        </Button>
-        <button type="button" className="text-xs text-ink-2 hover:text-ink hover:underline" onClick={() => setCreate((c) => !c)}>
-          {create ? "I already have an account" : "Create an account"}
-        </button>
-      </div>
-    </form>
   );
 }

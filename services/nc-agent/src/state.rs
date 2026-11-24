@@ -27,8 +27,15 @@ pub struct Notification {
 #[derive(Debug, Default, Clone)]
 pub struct ControlState {
     pub url: Option<String>,
+    /// Pinned TLS key (fingerprint prefix) of a control plane without a public certificate.
+    pub pin: Option<Vec<u8>>,
     pub account_email: Option<String>,
+    /// The signed-in account's name.
+    pub display_name: Option<String>,
     pub session_token: Option<String>,
+    /// The control plane ended the session (expired, signed out elsewhere, password
+    /// changed); the owner signs in again.
+    pub session_expired: bool,
     pub device_id: Option<nc_core::DeviceId>,
     pub device_token: Option<String>,
     pub device_token_expires: Option<DateTime<Utc>>,
@@ -69,6 +76,12 @@ pub struct AppState {
     pub executor: crate::executor::Executor,
     /// Content-addressed store for checkpoints and artifacts.
     pub cas: Arc<nc_cas::Cas>,
+    /// Owner's upload cap, shared by everything the transfer server sends.
+    pub upload: Arc<nc_transfer::UploadLimiter>,
+    /// Checkpoint store housekeeping: retention list, drops to report, last pass.
+    pub store: Mutex<crate::storage::StoreState>,
+    /// Pinned and verified peer keys (defence against a compromised control plane).
+    pub trust: Mutex<crate::trust::Trust>,
     /// Runtime handle, so the telemetry thread can start async work (drains).
     pub runtime: tokio::runtime::Handle,
     /// Send a heartbeat now (e.g. a temperature trend predicts a critical state).
@@ -77,6 +90,15 @@ pub struct AppState {
     pub force_relay: bool,
     /// NAT traversal state: server-reflexive address, per-peer outage and relay attempts.
     pub reach: Mutex<crate::peers::Reach>,
+    /// The Ncompute engine (ADR-0017), when this agent manages one.
+    pub engine: Option<Arc<nc_engine::ManagedEngine>>,
+    /// The owner removed the engine: do not start it again until asked.
+    pub engine_paused: AtomicBool,
+    pub engine_wake: tokio::sync::Notify,
+    /// Standard job images: pinned list, exports for peers, transfers from peers.
+    pub images: crate::images::Images,
+    /// `POST /v1/agent/shutdown`.
+    pub shutdown_requested: tokio::sync::Notify,
 }
 
 pub type Shared = Arc<AppState>;

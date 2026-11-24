@@ -35,7 +35,7 @@ fn spec(ws: &Path, name: &str, script: &str, memory: u64) -> SandboxSpec {
         memory_bytes: memory,
         pids_limit: 64,
         gpu_uuid: None,
-        network: false,
+        network: NetworkAccess::None,
         workspace: ws.to_path_buf(),
         owner: "nc-executor-tests".into(),
     }
@@ -173,4 +173,148 @@ async fn stop_and_reconcile() {
             .iter()
             .any(|c| c.id == id)
     );
+}
+
+/// Network access goes only through the egress proxy: no direct route, no private or
+/// metadata addresses, no other jobs, and the owner's allow-list holds.
+#[tokio::test]
+async fn proxied_network_reaches_only_public_allowed_destinations() {
+    let Some(sb) = sandbox().await else { return };
+    if !sb.has_image(EGRESS_IMAGE).await {
+        eprintln!("skipping: image {EGRESS_IMAGE} not built (deploy/docker/egress-proxy)");
+        return;
+    }
+    let owner = format!("nc-executor-egress-test-{}", std::process::id());
+    let script = r#"
+import json, os, socket
+r = {"proxy": os.environ.get("HTTPS_PROXY")}
+def direct(host, port):
+    try:
+        socket.create_connection((host, port), timeout=3).close(); return "open"
+    except OSError as e: return type(e).__name__
+def via_proxy(target):
+    s = socket.create_connection(("nc-egress", 3128), timeout=10)
+    s.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+    line = s.makefile("rb").readline().decode().strip()
+    s.close(); return line
+r["direct_public"] = direct("1.1.1.1", 443)
+r["direct_dns"] = direct("8.8.8.8", 53)
+r["metadata"] = via_proxy("169.254.169.254:80")
+r["private"] = via_proxy("192.168.1.1:443")
+r["loopback_name"] = via_proxy("localhost:443")
+r["off_list"] = via_proxy("example.com:443")
+r["bad_port"] = via_proxy("pypi.org:22")
+r["allowed"] = via_proxy("pypi.org:443")
+try:
+    socket.getaddrinfo("pypi.org", 443); r["dns"] = "resolves"
+except OSError: r["dns"] = "blocked"
+json.dump(r, open("/nc/out/egress.json", "w"))
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("nc-test-egress-{}", std::process::id());
+    let mut s = spec(dir.path(), &name, script, 128 << 20);
+    s.owner = owner.clone();
+    s.network = NetworkAccess::Proxied {
+        allow: vec!["pypi.org".into(), "*.pythonhosted.org".into()],
+    };
+    let task = sb.launch(&s).await.unwrap();
+    let id = task.container_id.clone();
+    let exit = sb.wait(&id).await.unwrap();
+    let events = collect(task).await;
+    sb.remove(&id).await.unwrap();
+    // The job network went with the container; the proxy stays for the next job.
+    assert_eq!(sb.remove_managed_networks(&owner).await.unwrap(), 0);
+    let _ = sb.remove(&egress::proxy_name(&owner)).await;
+    assert_eq!(exit.exit_code, 0, "{events:?}");
+    let r: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("out/egress.json")).unwrap())
+            .unwrap();
+    assert_eq!(r["proxy"], "http://nc-egress:3128");
+    assert_ne!(r["direct_public"], "open", "{r}");
+    assert_ne!(r["direct_dns"], "open", "{r}");
+    assert_eq!(r["dns"], "blocked", "{r}");
+    for k in [
+        "metadata",
+        "private",
+        "loopback_name",
+        "off_list",
+        "bad_port",
+    ] {
+        assert!(
+            r[k].as_str().unwrap().starts_with("HTTP/1.1 403"),
+            "{k}: {r}"
+        );
+    }
+    // Allowed and public: tunnelled (200), or 502 when this machine has no internet.
+    let allowed = r["allowed"].as_str().unwrap();
+    assert!(
+        allowed.starts_with("HTTP/1.1 200") || allowed.starts_with("HTTP/1.1 502"),
+        "{r}"
+    );
+    eprintln!("allowed destination: {allowed}");
+}
+
+/// Phase 6: a granted GPU reaches the hardened sandbox (`--gpus device=<uuid>`), CUDA works
+/// as the unprivileged user with a read-only root, and nothing else changes. Needs an NVIDIA
+/// GPU (`nvidia-smi`) and `ncompute/worker-pytorch:2.5-cu121`; skipped otherwise.
+#[tokio::test]
+async fn granted_gpu_runs_cuda_in_the_hardened_sandbox() {
+    const CUDA_IMAGE: &str = "ncompute/worker-pytorch:2.5-cu121";
+    let Some(sb) = sandbox().await else { return };
+    if !sb.has_image(CUDA_IMAGE).await {
+        eprintln!("skipping: image {CUDA_IMAGE} not built (deploy/docker/worker-pytorch-cuda)");
+        return;
+    }
+    let uuid = std::env::var("NC_TEST_GPU_UUID").ok().or_else(|| {
+        let out = std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=uuid", "--format=csv,noheader"])
+            .output()
+            .ok()?;
+        String::from_utf8(out.stdout)
+            .ok()?
+            .lines()
+            .next()
+            .map(|l| l.trim().to_string())
+    });
+    let Some(uuid) = uuid.filter(|u| u.starts_with("GPU-")) else {
+        eprintln!("skipping: no NVIDIA GPU");
+        return;
+    };
+    let script = r#"
+import json, os, torch
+r = {"uid": os.getuid(), "available": torch.cuda.is_available()}
+if r["available"]:
+    r["count"] = torch.cuda.device_count()
+    r["name"] = torch.cuda.get_device_name(0)
+    a = torch.randn(1024, 1024, device="cuda")
+    b = a @ a
+    torch.cuda.synchronize()
+    r["matmul_finite"] = bool(torch.isfinite(b).all())
+    r["vram_bytes"] = torch.cuda.get_device_properties(0).total_memory
+try:
+    open("/etc/probe", "w"); r["rootfs_writable"] = True
+except OSError: r["rootfs_writable"] = False
+json.dump(r, open("/nc/out/gpu.json", "w"))
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("nc-test-gpu-{}", std::process::id());
+    let mut s = spec(dir.path(), &name, script, 2 << 30);
+    s.image = CUDA_IMAGE.into();
+    s.args = vec!["/nc/in/main.py".into()];
+    s.gpu_uuid = Some(uuid.clone());
+    let task = sb.launch(&s).await.unwrap();
+    let id = task.container_id.clone();
+    let exit = sb.wait(&id).await.unwrap();
+    let events = collect(task).await;
+    sb.remove(&id).await.unwrap();
+    assert_eq!(exit.exit_code, 0, "{events:?}");
+    let r: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("out/gpu.json")).unwrap())
+            .unwrap();
+    eprintln!("GPU sandbox: {r}");
+    assert_eq!(r["uid"], 65534);
+    assert_eq!(r["rootfs_writable"], false);
+    assert_eq!(r["available"], true, "CUDA not visible in the sandbox: {r}");
+    assert_eq!(r["count"], 1, "exactly the granted GPU");
+    assert_eq!(r["matmul_finite"], true);
 }

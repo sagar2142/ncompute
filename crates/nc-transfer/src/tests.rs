@@ -13,6 +13,7 @@ struct Node {
     fabric: Arc<Fabric>,
     info: PeerInfo,
     cas: Arc<Cas>,
+    upload: Arc<UploadLimiter>,
     _dir: tempfile::TempDir,
 }
 
@@ -23,8 +24,11 @@ fn node(name: &str, probe_interval: std::time::Duration) -> Node {
     let fp = id.fingerprint();
     let fabric = Fabric::bind(id, device_id, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
     let cas = Arc::new(Cas::open(dir.path().join("cas")).unwrap());
+    let upload = Arc::new(UploadLimiter::unlimited());
     fabric.spawn_accept(Arc::new(
-        TransferServer::new(cas.clone()).with_probe_interval(probe_interval),
+        TransferServer::new(cas.clone())
+            .with_probe_interval(probe_interval)
+            .with_upload_limiter(upload.clone()),
     ));
     let info = PeerInfo {
         device_id,
@@ -35,6 +39,7 @@ fn node(name: &str, probe_interval: std::time::Duration) -> Node {
         fabric,
         info,
         cas,
+        upload,
         _dir: dir,
     }
 }
@@ -232,6 +237,64 @@ async fn probe_measures_and_is_rate_limited() {
         .await
         .unwrap();
     assert_eq!(r.bytes, u64::from(MAX_PROBE_BYTES));
+}
+
+#[tokio::test]
+async fn owner_upload_cap_limits_chunks_and_probes() {
+    let n = mesh(&["a", "b"]).await;
+    // 40 Mbit/s = 5 MB/s. 4 MiB of incompressible data → ≥ ~0.74 s (minus the burst).
+    n[0].upload.set_mbps(Some(40));
+    let (_src, hash, data) = tree(4, &[&n[0]]);
+    let t = std::time::Instant::now();
+    let s = fetch(&n[1].fabric, &n[1].cas, &[n[0].info.device_id], &hash)
+        .await
+        .unwrap();
+    let secs = t.elapsed().as_secs_f64();
+    assert_eq!(restored(&n[1], &hash), data);
+    let floor = s.bytes_on_wire as f64 / 5_000_000.0 - UploadLimiter::BURST.as_secs_f64();
+    assert!(secs >= floor * 0.9, "{secs:.2} s for {} B", s.bytes_on_wire);
+    // A probe from the capped holder measures the cap, not the loopback.
+    // (4 MiB at 5 MB/s with a 100 ms burst allowance: at most ~45 Mbit/s.)
+    let r = probe(&n[1].fabric, n[0].info.device_id, 4 << 20)
+        .await
+        .unwrap();
+    assert!(
+        r.mbps < 50.0,
+        "probe saw {:.1} Mbit/s through a 40 Mbit/s cap",
+        r.mbps
+    );
+    // The cap belongs to the holder: the other direction has none. (Its speed is not
+    // asserted: under a loaded test run loopback can be slower than the cap.)
+    assert_eq!(n[1].upload.bytes_per_sec(), None);
+}
+
+#[tokio::test]
+async fn interrupted_transfer_resumes_with_only_the_missing_chunks() {
+    let n = mesh(&["a", "b"]).await;
+    // Slow the holder (40 Mbit/s) so the interruption lands mid-transfer.
+    n[0].upload.set_mbps(Some(40));
+    let (_src, hash, data) = tree(12, &[&n[0]]);
+    let holder = [n[0].info.device_id];
+    let cut = tokio::time::timeout(
+        std::time::Duration::from_millis(1200),
+        fetch(&n[1].fabric, &n[1].cas, &holder, &hash),
+    )
+    .await;
+    assert!(cut.is_err(), "the first transfer was interrupted");
+    n[0].upload.set_mbps(None);
+    let s = fetch(&n[1].fabric, &n[1].cas, &holder, &hash)
+        .await
+        .unwrap();
+    assert!(
+        s.chunks_already_present > 0,
+        "kept what arrived before the cut: {s:?}"
+    );
+    assert!(
+        s.chunks_fetched > 0 && s.chunks_fetched < s.chunks_total,
+        "{s:?}"
+    );
+    assert_eq!(s.chunks_already_present + s.chunks_fetched, s.chunks_total);
+    assert_eq!(restored(&n[1], &hash), data, "byte-identical after resume");
 }
 
 /// `cargo test -p nc-transfer --release -- --ignored --nocapture fetch_throughput`

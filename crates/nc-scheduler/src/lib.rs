@@ -299,7 +299,7 @@ pub fn place(req: &JobRequest<'_>, candidates: &[Candidate]) -> Decision {
             chosen: None,
             gpu_index: None,
             mode: ExecutionMode::Distributed,
-            summary: "DISTRIBUTED placement is not available in this build (Phase 5)".into(),
+            summary: "a DISTRIBUTED job is not placed itself: it runs as partition jobs".into(),
             candidates: Vec::new(),
         };
     }

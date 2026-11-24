@@ -1,15 +1,16 @@
-// Scenario 9: migration rollback. The destination refuses after the source has already
-// checkpointed and paused (its owner disables sharing). Expect FAILED → ROLLED_BACK, the
-// source resumes from where it paused, no epoch change, and a bitwise-identical result.
+// Scenario 9: migration rollback. The destination's owner disables sharing right after the
+// migration starts, so the destination refuses (while pre-warming, or after the source
+// paused). Expect FAILED → ROLLED_BACK, the source keeps ownership and continues (resumed
+// if it had paused), no epoch change, and a bitwise-identical result.
 import { readFileSync } from "node:fs";
-import { agent, A_DIR, B_DIR, follow, sleep, spec } from "./agent.mjs";
+import { A_DIR, agent, B_DIR, B_NAME, follow, sleep, spec } from "./agent.mjs";
 
 const REF = process.argv[2].split(",");
 const A = agent(A_DIR);
 const B = agent(B_DIR);
 const room = (await A.get("/v1/rooms"))[0];
-const aId = room.devices.find((d) => d.name === "HEMANTH").id;
-const bId = room.devices.find((d) => d.name === "agent-b").id;
+const aId = room.devices.find((d) => d.name !== B_NAME && d.name !== "agent-c").id;
+const bId = room.devices.find((d) => d.name === B_NAME).id;
 const script = readFileSync(new URL("./train.py", import.meta.url), "utf8");
 const job = await A.post(`/v1/rooms/${room.id}/jobs`, spec("train-rollback", script, {
   image: "ncompute/worker-pytorch:2.5-cpu",

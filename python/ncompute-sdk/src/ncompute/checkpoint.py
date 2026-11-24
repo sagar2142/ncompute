@@ -12,6 +12,12 @@ On restore the agent materializes the checkpoint into ``/nc/ckpt/<seq>/`` and se
 ``NC_RESTORE_SEQ``. ``restore()`` re-computes the digest (verifies the state) and announces
 ``restored``. With ``NC_HOLD=1`` (a migration destination) it then waits for the agent's
 go-ahead before the workload continues, so the source stops before the destination resumes.
+
+A pre-warmed destination starts before the source has checkpointed (``NC_RESTORE_WAIT=1``,
+no ``NC_RESTORE_SEQ``). ``restore()`` announces ``restore_waiting`` and blocks until the agent
+writes ``/nc/control/restore.json`` (``{"seq": n}``) after materializing the checkpoint. So
+put imports and model construction *before* ``restore()``: that work then overlaps with the
+source still running instead of adding to the interruption.
 """
 
 from __future__ import annotations
@@ -28,6 +34,7 @@ from . import CKPT_DIR, CONTROL_DIR, _emit
 
 REQUEST_FILE = os.path.join(CONTROL_DIR, "checkpoint.json")
 RESUME_FILE = os.path.join(CONTROL_DIR, "resume.json")
+RESTORE_FILE = os.path.join(CONTROL_DIR, "restore.json")
 
 
 def state_digest(directory: str) -> str:
@@ -87,6 +94,14 @@ class Checkpointer:
     def restore(self) -> str | None:
         """If this execution resumes from a checkpoint, verify it and return its directory."""
         seq = os.environ.get("NC_RESTORE_SEQ")
+        if not seq and os.environ.get("NC_RESTORE_WAIT") == "1":
+            _emit("restore_waiting")
+            while True:
+                r = _read_json(RESTORE_FILE)
+                if r is not None and "seq" in r:
+                    seq = str(int(r["seq"]))
+                    break
+                time.sleep(0.05)
         if not seq:
             return None
         directory = os.path.join(CKPT_DIR, seq)

@@ -1,0 +1,26 @@
+[package]
+name = "nc-engine"
+description = "The Ncompute engine (ADR-0017): a private WSL2 distro with the open-source container engine, installed, started and stopped by the agent, reached over per-start mutual TLS."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nc-executor.workspace = true
+rcgen.workspace = true
+serde.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

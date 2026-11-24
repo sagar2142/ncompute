@@ -2,25 +2,15 @@
 //  a) 5 s control-plane outage (< lease margin): running job is NOT disturbed.
 //  b) 25 s outage (> lease): worker self-fences at its local deadline; after the control
 //     plane returns, the expired lease is reaped and the job is re-placed (new epoch).
-import { execSync, spawn } from "node:child_process";
-import { openSync } from "node:fs";
-import { agent, A_DIR, B_DIR, follow, sleep, spec, shareForTest } from "./agent.mjs";
+import { execSync } from "node:child_process";
+import { A_DIR, agent, B_DIR, B_NAME, controlPlane, follow, shareForTest, sleep, spec } from "./agent.mjs";
 
-const CP = process.env.NC_E2E_CP_BIN ?? "C:/dev/ncompute/target/debug/nc-control-plane.exe";
-const LOG = process.env.NC_E2E_CP_LOG ?? "C:/dev/ncompute-e2e/cp.log";
-const stopCp = () => execSync("taskkill /F /IM nc-control-plane.exe");
-const startCp = () => {
-  const fd = openSync(LOG, "a");
-  spawn(CP, ["--bind", "127.0.0.1:47700", "--lease-ttl-s", "15", "--lease-grace-s", "5"], {
-    detached: true,
-    stdio: ["ignore", fd, fd],
-    env: { ...process.env, NC_DATABASE_URL: "postgres://ncompute:ncompute@127.0.0.1:55432/ncompute", RUST_LOG: "info" },
-  }).unref();
-};
+const stopCp = () => controlPlane.stop();
+const startCp = () => controlPlane.start();
 const A = agent(A_DIR);
 const B = agent(B_DIR);
 const room = (await A.get("/v1/rooms"))[0];
-const bId = room.devices.find((d) => d.name === "agent-b").id;
+const bId = room.devices.find((d) => d.name === B_NAME).id;
 const loop = (n) => `
 import ncompute, time
 for i in range(${n}):
@@ -35,16 +25,7 @@ const waitRunning = async (id) => {
     await sleep(300);
   }
 };
-const waitCp = async () => {
-  for (;;) {
-    try {
-      await A.get("/v1/rooms");
-      return;
-    } catch {
-      await sleep(300);
-    }
-  }
-};
+const waitCp = () => controlPlane.waitUp(A);
 
 await shareForTest(B);
 await sleep(6000);

@@ -11,14 +11,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN pip install "torch==2.5.1" "numpy==2.1.3" --index-url https://download.pytorch.org/whl/cpu \
       --extra-index-url https://pypi.org/simple
-COPY python/ncompute-sdk /opt/ncompute-sdk
-RUN pip install /opt/ncompute-sdk && rm -rf /opt/ncompute-sdk \
+# The SDK is pure Python with no dependencies: copied in directly, so rebuilding after an SDK
+# change needs no network (no build backend to download).
+COPY python/ncompute-sdk/src/ncompute /usr/local/lib/python3.12/site-packages/ncompute
+RUN python -c "import ncompute, ncompute.checkpoint, ncompute.objects, ncompute.supervise" \
     && mkdir -p /nc/in /nc/out /nc/ckpt /nc/control \
     && chmod 0777 /nc/out /nc/ckpt /nc/control
 
 LABEL org.opencontainers.image.vendor="Ncompute" \
       org.opencontainers.image.title="ncompute worker (pytorch, cpu)" \
-      com.ncompute.sandbox="1"
+      com.ncompute.sandbox="1" \
+      com.ncompute.prewarm="1"
 
 USER 65534:65534
 WORKDIR /nc/out

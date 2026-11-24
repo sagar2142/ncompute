@@ -1,0 +1,319 @@
+//! Distributed object memory (Phase 12, `docs/architecture/07-storage-and-checkpoints.md` §2).
+//!
+//! A deliberately **explicit, slower tier**, not transparent remote RAM:
+//! - a workload leaves files in `/nc/out/objects/<name>/`; when it exits successfully its
+//!   agent stores them in the content-addressed store and publishes the object here, fenced by
+//!   the execution epoch. Objects belong to the job, or to the DISTRIBUTED group a partition
+//!   or reduce stage is part of;
+//! - a job lists objects in `spec.objects`; it is placed only once all of them exist, with
+//!   placement preferring devices that already hold the bytes; its agent fetches them
+//!   peer-to-peer from the holders (multi-source, verified) and mounts them read-only at
+//!   `/nc/in/objects/<name>`. A group's reduce stage gets every object its partitions published;
+//! - `pin` keeps a copy near a chosen device (replication);
+//! - objects follow checkpoint retention: they live while their job does, plus the linger.
+
+use crate::AppState;
+use crate::auth::{DeviceAuth, UserAuth};
+use crate::error::{ApiResult, AppError};
+use crate::placement::DataSource;
+use axum::Json;
+use axum::extract::{Path, State};
+use nc_api::control::{DeviceCommand, ObjectRegistration, ObjectView};
+use nc_core::job::{JobSpec, ObjectInput, valid_object_name};
+use nc_core::{DeviceId, JobId};
+use serde::Deserialize;
+use sqlx::{Postgres, Row, Transaction};
+use std::sync::Arc;
+
+#[derive(Deserialize)]
+pub struct ExecPath {
+    job: uuid::Uuid,
+    epoch: i64,
+}
+
+/// The device publishes an object its workload produced. Fenced: only the current execution
+/// of a running job may publish.
+pub async fn register(
+    State(s): State<Arc<AppState>>,
+    dev: DeviceAuth,
+    Path(p): Path<ExecPath>,
+    Json(req): Json<ObjectRegistration>,
+) -> ApiResult<ObjectView> {
+    if !valid_object_name(&req.name) {
+        return Err(AppError::invalid(
+            "object name must be 1–64 of a-z 0-9 . _ -",
+        ));
+    }
+    let hash = hex::decode(&req.manifest_hash)
+        .ok()
+        .filter(|h| h.len() == 32)
+        .ok_or_else(|| AppError::invalid("manifest_hash must be 32 bytes of hex"))?;
+    let mut tx = s.pool.begin().await?;
+    let Some(row) = sqlx::query(
+        "SELECT kind, parent_id FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
+           AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING') FOR UPDATE",
+    )
+    .bind(p.job)
+    .bind(p.epoch)
+    .bind(dev.device_id.0)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Err(AppError::new(
+            axum::http::StatusCode::CONFLICT,
+            nc_api::codes::STALE_EPOCH,
+            "execution is no longer current (fenced)",
+        ));
+    };
+    // Stages publish into their group, so siblings and the reduce stage find them.
+    let scope: uuid::Uuid = row.get::<Option<uuid::Uuid>, _>(1).unwrap_or(p.job);
+    // A retried execution may publish different bytes under the same name: latest wins, and
+    // holders of the old bytes no longer count.
+    let id: uuid::Uuid = sqlx::query(
+        "INSERT INTO objects(id, scope_job, name, manifest_hash, size_bytes, producer_job, producer_epoch)
+         VALUES($1,$2,$3,$4,$5,$6,$7)
+         ON CONFLICT (scope_job, name) DO UPDATE SET manifest_hash = excluded.manifest_hash,
+           size_bytes = excluded.size_bytes, producer_job = excluded.producer_job,
+           producer_epoch = excluded.producer_epoch, created_at = now()
+         RETURNING id",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(scope)
+    .bind(&req.name)
+    .bind(&hash)
+    .bind(req.size_bytes as i64)
+    .bind(p.job)
+    .bind(p.epoch)
+    .fetch_one(&mut *tx)
+    .await?
+    .get(0);
+    sqlx::query("DELETE FROM object_replicas WHERE object_id = $1 AND manifest_hash <> $2")
+        .bind(id)
+        .bind(&hash)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO object_replicas(object_id, device_id, manifest_hash) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(dev.device_id.0)
+    .bind(&hash)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    tracing::info!(object = %req.name, scope = %scope, bytes = req.size_bytes, "object published");
+    let v = view(&s, id).await?;
+    Ok(Json(v))
+}
+
+/// Objects of one job or group.
+pub(crate) async fn for_scope(
+    s: &AppState,
+    scope: uuid::Uuid,
+) -> Result<Vec<ObjectView>, AppError> {
+    let ids: Vec<uuid::Uuid> =
+        sqlx::query("SELECT id FROM objects WHERE scope_job = $1 ORDER BY name")
+            .bind(scope)
+            .fetch_all(&s.pool)
+            .await?
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        out.push(view(s, id).await?);
+    }
+    Ok(out)
+}
+
+async fn view(s: &AppState, id: uuid::Uuid) -> Result<ObjectView, AppError> {
+    let r = sqlx::query(
+        "SELECT o.scope_job, o.name, o.manifest_hash, o.size_bytes, o.created_at,
+                COALESCE(array_agg(orp.device_id ORDER BY d.last_seen_at DESC NULLS LAST)
+                         FILTER (WHERE orp.device_id IS NOT NULL AND d.revoked_at IS NULL), '{}')
+         FROM objects o
+         LEFT JOIN object_replicas orp ON orp.object_id = o.id AND orp.manifest_hash = o.manifest_hash
+         LEFT JOIN devices d ON d.id = orp.device_id
+         WHERE o.id = $1 GROUP BY o.id",
+    )
+    .bind(id)
+    .fetch_one(&s.pool)
+    .await?;
+    Ok(ObjectView {
+        id,
+        scope: JobId(r.get(0)),
+        name: r.get(1),
+        manifest_hash: hex::encode(r.get::<Vec<u8>, _>(2)),
+        size_bytes: r.get::<i64, _>(3).max(0) as u64,
+        holders: r
+            .get::<Vec<uuid::Uuid>, _>(5)
+            .into_iter()
+            .map(DeviceId)
+            .collect(),
+        created_at: r.get(4),
+    })
+}
+
+/// Resolve a job's object inputs: `Err` names the first one that does not exist yet or has
+/// no holder left.
+pub(crate) async fn resolve(
+    s: &AppState,
+    spec: &JobSpec,
+) -> Result<Result<Vec<ObjectView>, String>, AppError> {
+    let mut out = Vec::with_capacity(spec.objects.len());
+    for o in &spec.objects {
+        let id: Option<uuid::Uuid> =
+            sqlx::query("SELECT id FROM objects WHERE scope_job = $1 AND name = $2")
+                .bind(o.scope.0)
+                .bind(&o.name)
+                .fetch_optional(&s.pool)
+                .await?
+                .map(|r| r.get(0));
+        let Some(id) = id else {
+            return Ok(Err(format!(
+                "waiting for object {}/{} to be published",
+                o.scope, o.name
+            )));
+        };
+        let v = view(s, id).await?;
+        if v.holders.is_empty() {
+            return Ok(Err(format!(
+                "object {}/{} has no holder left",
+                o.scope, o.name
+            )));
+        }
+        out.push(v);
+    }
+    Ok(Ok(out))
+}
+
+/// Locality for placement: the bytes a job needs, and the devices that hold all of its
+/// inputs (or, if none does, the holders of the largest one).
+pub(crate) fn data_source(objects: &[ObjectView]) -> Option<DataSource> {
+    if objects.is_empty() {
+        return None;
+    }
+    let bytes = objects.iter().map(|o| o.size_bytes).sum();
+    let mut all: Vec<DeviceId> = objects[0].holders.clone();
+    for o in &objects[1..] {
+        all.retain(|d| o.holders.contains(d));
+    }
+    let holders = if all.is_empty() {
+        objects
+            .iter()
+            .max_by_key(|o| o.size_bytes)
+            .map(|o| o.holders.clone())
+            .unwrap_or_default()
+    } else {
+        all
+    };
+    Some(DataSource { holders, bytes })
+}
+
+/// Everything a group's stages published, as inputs for its reduce stage.
+pub(crate) async fn of_group(
+    tx: &mut Transaction<'_, Postgres>,
+    group: uuid::Uuid,
+) -> Result<Vec<ObjectInput>, AppError> {
+    Ok(
+        sqlx::query("SELECT name FROM objects WHERE scope_job = $1 ORDER BY name")
+            .bind(group)
+            .fetch_all(&mut **tx)
+            .await?
+            .into_iter()
+            .map(|r| ObjectInput {
+                scope: JobId(group),
+                name: r.get(0),
+            })
+            .collect(),
+    )
+}
+
+/// A device in the job's room asks where to fetch the job's inputs (at execution start, for
+/// granted, held and pre-warmed executions alike).
+pub async fn inputs(
+    State(s): State<Arc<AppState>>,
+    dev: DeviceAuth,
+    Path(job): Path<uuid::Uuid>,
+) -> ApiResult<Vec<ObjectView>> {
+    let r = sqlx::query(
+        "SELECT j.spec FROM jobs j JOIN room_devices rd ON rd.room_id = j.room_id AND rd.device_id = $2
+         WHERE j.id = $1",
+    )
+    .bind(job)
+    .bind(dev.device_id.0)
+    .fetch_optional(&s.pool)
+    .await?
+    .ok_or_else(|| AppError::not_found("job not found in a room of this device"))?;
+    let spec: JobSpec = serde_json::from_value(r.get(0)).map_err(anyhow::Error::from)?;
+    match resolve(&s, &spec).await? {
+        Ok(v) => Ok(Json(v)),
+        Err(why) => Err(AppError::conflict(why)),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PinRequest {
+    pub device_id: DeviceId,
+}
+
+/// Keep a copy of an object on a device of the room (pin it near its consumer).
+pub async fn pin(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+    Path((job, name)): Path<(uuid::Uuid, String)>,
+    Json(req): Json<PinRequest>,
+) -> ApiResult<ObjectView> {
+    let r = sqlx::query(
+        "SELECT o.id FROM objects o JOIN jobs j ON j.id = o.scope_job
+         JOIN room_members m ON m.room_id = j.room_id AND m.account_id = $3
+         JOIN room_devices rd ON rd.room_id = j.room_id AND rd.device_id = $4
+         WHERE o.scope_job = $1 AND o.name = $2",
+    )
+    .bind(job)
+    .bind(&name)
+    .bind(user.account_id.0)
+    .bind(req.device_id.0)
+    .fetch_optional(&s.pool)
+    .await?
+    .ok_or_else(|| AppError::not_found("object not found, or the device is not in its room"))?;
+    let id: uuid::Uuid = r.get(0);
+    let v = view(&s, id).await?;
+    if !v.holders.contains(&req.device_id) {
+        let mut tx = s.pool.begin().await?;
+        crate::routes::migration::enqueue(
+            &mut tx,
+            req.device_id,
+            &DeviceCommand::ReplicateObject {
+                object_id: id,
+                manifest_hash: v.manifest_hash.clone(),
+                holders: v.holders.clone(),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        s.notifier.wake(req.device_id);
+    }
+    Ok(Json(v))
+}
+
+/// A device acknowledged `ReplicateObject`: it now holds the object.
+pub(crate) async fn add_replica(
+    tx: &mut Transaction<'_, Postgres>,
+    object: uuid::Uuid,
+    device: DeviceId,
+    manifest_hex: &str,
+) -> Result<(), AppError> {
+    let hash = hex::decode(manifest_hex).map_err(anyhow::Error::from)?;
+    sqlx::query(
+        "INSERT INTO object_replicas(object_id, device_id, manifest_hash)
+         SELECT $1, $2, $3 WHERE EXISTS (SELECT 1 FROM objects WHERE id = $1 AND manifest_hash = $3)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(object)
+    .bind(device.0)
+    .bind(&hash)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}

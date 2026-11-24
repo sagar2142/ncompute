@@ -36,6 +36,7 @@ impl Default for SharingPolicy {
             network: NetworkShare {
                 max_upload_mbps: None,
                 allow_relay: true,
+                require_verified_peers: false,
             },
             thermal: ThermalShare {
                 max_cpu_temp_c: None,
@@ -52,6 +53,7 @@ impl Default for SharingPolicy {
                 allow_gpu: false,
                 allow_network: false,
                 allowed_images: vec!["ncompute/worker-python:*".into()],
+                egress_allow: Vec::new(),
             },
         }
     }
@@ -86,8 +88,14 @@ pub struct StorageShare {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NetworkShare {
+    /// Cap on everything this device serves to peers (checkpoint chunks, link probes), in
+    /// Mbit/s. `None` = no cap. Must be ≥ 1: to stop serving, disable sharing.
     pub max_upload_mbps: Option<u32>,
     pub allow_relay: bool,
+    /// Connect only to peers whose safety code the owner verified (otherwise: keys are
+    /// pinned on first use and a changed key is refused).
+    #[serde(default)]
+    pub require_verified_peers: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,12 +150,42 @@ impl Availability {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkloadPermissions {
     pub allow_gpu: bool,
+    /// Workloads may use the network, always through the egress proxy: public addresses
+    /// only, never this computer's local network (threat model T3).
     pub allow_network: bool,
     /// Image references; a trailing `*` matches any tag/suffix.
     pub allowed_images: Vec<String>,
+    /// With network allowed: host names workloads may reach (`example.com`, or
+    /// `*.example.com` for its subdomains). Empty = any public destination.
+    #[serde(default)]
+    pub egress_allow: Vec<String>,
+}
+
+impl NetworkShare {
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.max_upload_mbps == Some(0) {
+            return Err(PolicyError::BadUploadCap);
+        }
+        Ok(())
+    }
 }
 
 impl WorkloadPermissions {
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.egress_allow.len() > 64 {
+            return Err(PolicyError::BadEgressPattern(format!(
+                "{} entries",
+                self.egress_allow.len()
+            )));
+        }
+        for p in &self.egress_allow {
+            if !egress_pattern_ok(p) {
+                return Err(PolicyError::BadEgressPattern(p.clone()));
+            }
+        }
+        Ok(())
+    }
+
     pub fn image_allowed(&self, image: &str) -> bool {
         self.allowed_images
             .iter()
@@ -156,6 +194,22 @@ impl WorkloadPermissions {
                 None => image == pat,
             })
     }
+}
+
+/// `example.com` or `*.example.com`: lowercase DNS labels of letters, digits and `-`.
+fn egress_pattern_ok(p: &str) -> bool {
+    let host = p.strip_prefix("*.").unwrap_or(p);
+    !host.is_empty()
+        && host.len() <= 253
+        && host.contains('.')
+        && host.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -172,6 +226,12 @@ pub enum PolicyError {
     BadUtilization,
     #[error("availability window minutes must be < 1440 and days 0..=6")]
     BadWindow,
+    #[error("network.max_upload_mbps must be at least 1 (leave it empty for no cap)")]
+    BadUploadCap,
+    #[error(
+        "workloads.egress_allow: {0:?} is not a host name or *.domain pattern (at most 64 entries)"
+    )]
+    BadEgressPattern(String),
     #[error("version must increase (current {current}, proposed {proposed})")]
     VersionNotIncreasing { current: u64, proposed: u64 },
 }
@@ -204,7 +264,8 @@ impl SharingPolicy {
                 return Err(PolicyError::BadWindow);
             }
         }
-        Ok(())
+        self.network.validate()?;
+        self.workloads.validate()
     }
 
     /// Effective cores after applying the utilization percentage, in millicores.
@@ -267,11 +328,45 @@ mod tests {
             allow_gpu: false,
             allow_network: false,
             allowed_images: vec!["ncompute/worker-python:*".into(), "exact:1".into()],
+            egress_allow: Vec::new(),
         };
         assert!(w.image_allowed("ncompute/worker-python:3.12-cpu"));
         assert!(w.image_allowed("exact:1"));
         assert!(!w.image_allowed("exact:2"));
         assert!(!w.image_allowed("evil/ncompute/worker-python:1"));
+    }
+
+    #[test]
+    fn egress_patterns_are_validated() {
+        let mut w = SharingPolicy::default().workloads;
+        w.egress_allow = vec!["pypi.org".into(), "*.pythonhosted.org".into()];
+        assert!(w.validate().is_ok());
+        for bad in [
+            "",
+            "*",
+            "*.",
+            "localhost",
+            "PyPI.org",
+            "a..b",
+            "-a.com",
+            "a b.com",
+            "*.*.com",
+            "10.0.0.1/8",
+            "http://x.com",
+        ] {
+            w.egress_allow = vec![bad.into()];
+            assert!(w.validate().is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn upload_cap_zero_is_rejected() {
+        let mut n = SharingPolicy::default().network;
+        assert!(n.validate().is_ok());
+        n.max_upload_mbps = Some(0);
+        assert_eq!(n.validate(), Err(PolicyError::BadUploadCap));
+        n.max_upload_mbps = Some(1);
+        assert!(n.validate().is_ok());
     }
 
     #[test]

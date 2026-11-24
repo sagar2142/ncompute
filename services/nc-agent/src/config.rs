@@ -12,6 +12,10 @@ pub struct AgentConfig {
     pub api_port: u16,
     /// QUIC peer fabric UDP bind address. The installer opens this port in the OS firewall.
     pub quic_bind: String,
+    /// Development and LAN testing only: accept a plain-`http://` control plane at a private
+    /// IPv4 address (10/8, 172.16/12, 192.168/16). Session tokens then cross the local
+    /// network unencrypted. Off by default; production control planes use `https://`.
+    pub allow_http_lan: bool,
     pub telemetry: TelemetryConfig,
     pub control: ControlConfig,
 }
@@ -41,6 +45,7 @@ impl Default for AgentConfig {
             device_name: default_device_name(),
             api_port: 47610,
             quic_bind: "0.0.0.0:47620".into(),
+            allow_http_lan: false,
             telemetry: TelemetryConfig::default(),
             control: ControlConfig::default(),
         }

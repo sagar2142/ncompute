@@ -1,13 +1,11 @@
 // Scenario 8: a fresh device C runs a checkpointed training job and dies. Expect the job to
 // go straight to a healthy device (C is "suspected failed", not re-granted), resume from the
 // replicated checkpoint, and finish bitwise identical.
-import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { agent, A_DIR, follow, sleep, spec } from "./agent.mjs";
+import { agent, A_DIR, follow, sleep, spec, killPid, C_DIR } from "./agent.mjs";
 
 const REF = process.argv[2].split(",");
-const C_DIR = process.env.NC_E2E_C_DIR ?? "C:/dev/ncompute-e2e/agent-c";
 const A = agent(A_DIR);
 const C = agent(C_DIR);
 const room = (await A.get("/v1/rooms"))[0];
@@ -32,7 +30,7 @@ const done = await follow(A, job.id, {
   timeoutMs: 400000,
   onTick: async (j) => {
     if (!killedAt && j.state === "RUNNING" && j.lease_holder_name === "agent-c" && (j.progress?.fraction ?? 0) >= 0.45) {
-      execSync(`taskkill /F /PID ${JSON.parse(readFileSync(join(C_DIR, "agent.json"), "utf8")).pid}`);
+      killPid(JSON.parse(readFileSync(join(C_DIR, "agent.json"), "utf8")).pid);
       killedAt = Date.now();
       console.log(`  KILLED agent-c at step ${j.progress.step}`);
     }

@@ -97,6 +97,11 @@ impl NvmlSource {
                 }
                 let mem = d.memory_info().ok();
                 let util = d.utilization_rates().ok();
+                let power_limit_w = d.enforced_power_limit().ok().map(|mw| mw as f32 / 1000.0);
+                let power_w = plausible_power(
+                    d.power_usage().ok().map(|mw| mw as f32 / 1000.0),
+                    power_limit_w,
+                );
                 let fans = d.num_fans().unwrap_or(0);
                 GpuSample {
                     index: i,
@@ -109,8 +114,8 @@ impl NvmlSource {
                     graphics_clock_mhz: d.clock_info(Clock::Graphics).ok(),
                     sm_clock_mhz: d.clock_info(Clock::SM).ok(),
                     memory_clock_mhz: d.clock_info(Clock::Memory).ok(),
-                    power_w: d.power_usage().ok().map(|mw| mw as f32 / 1000.0),
-                    power_limit_w: d.enforced_power_limit().ok().map(|mw| mw as f32 / 1000.0),
+                    power_w,
+                    power_limit_w,
                     fan_pct: if fans > 0 { d.fan_speed(0).ok() } else { None },
                     pstate: d
                         .performance_state()
@@ -125,6 +130,16 @@ impl NvmlSource {
             })
             .collect()
     }
+}
+
+/// Some laptop drivers report nonsense board power (590 W against an 80 W limit was seen
+/// on an RTX 4060 Laptop GPU): a reading far above the enforced limit is dropped.
+fn plausible_power(power_w: Option<f32>, limit_w: Option<f32>) -> Option<f32> {
+    let p = power_w?;
+    let max = limit_w
+        .filter(|l| *l > 0.0)
+        .map_or(1000.0, |l| l * 1.5 + 5.0);
+    (p.is_finite() && p >= 0.0 && p <= max).then_some(p)
 }
 
 fn describe(e: &NvmlError) -> String {
@@ -187,5 +202,19 @@ mod tests {
         assert_eq!(pstate_number("Zero"), Some(0));
         assert_eq!(pstate_number("Eight"), Some(8));
         assert_eq!(pstate_number("Unknown"), None);
+    }
+}
+
+#[cfg(test)]
+mod power_tests {
+    use super::plausible_power;
+
+    #[test]
+    fn implausible_board_power_is_dropped() {
+        assert_eq!(plausible_power(Some(590.0), Some(80.0)), None);
+        assert_eq!(plausible_power(Some(42.5), Some(80.0)), Some(42.5));
+        assert_eq!(plausible_power(Some(3.3), None), Some(3.3));
+        assert_eq!(plausible_power(Some(f32::NAN), Some(80.0)), None);
+        assert_eq!(plausible_power(None, Some(80.0)), None);
     }
 }

@@ -37,7 +37,7 @@ export function Hardware() {
 
   if (!s || !inventory) {
     return (
-      <Page title="Hardware monitoring">
+      <Page title="Hardware">
         <Empty title="Waiting for telemetry from the local agent" />
       </Page>
     );
@@ -46,7 +46,7 @@ export function Hardware() {
 
   return (
     <Page
-      title="Hardware monitoring"
+      title="Hardware"
       subtitle={`${inventory.cpu.brand} · ${inventory.cpu.logical_cores} threads · ${bytes(inventory.memory.total_bytes, 0)} RAM`}
       actions={sim ? <SimulatedTag /> : undefined}
     >

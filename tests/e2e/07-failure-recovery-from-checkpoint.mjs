@@ -1,15 +1,14 @@
 // Scenario 7: device failure WITH checkpoints. The worker dies mid-training; the job is
 // re-placed on the surviving device and resumes from the latest checkpoint REPLICA
 // (the dead device's copy is unreachable). Final weights must still be bitwise identical.
-import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { agent, A_DIR, B_DIR, follow, spec } from "./agent.mjs";
+import { A_DIR, agent, B_DIR, B_NAME, follow, killPid, spec } from "./agent.mjs";
 
 const REF = process.argv[2].split(",");
 const A = agent(A_DIR);
 const room = (await A.get("/v1/rooms"))[0];
-const bId = room.devices.find((d) => d.name === "agent-b").id;
+const bId = room.devices.find((d) => d.name === B_NAME).id;
 const script = readFileSync(new URL("./train.py", import.meta.url), "utf8");
 
 let job = await A.post(
@@ -25,9 +24,9 @@ let killedAt = null;
 const done = await follow(A, job.id, {
   timeoutMs: 400000,
   onTick: async (j) => {
-    if (!killedAt && j.state === "RUNNING" && j.lease_holder_name === "agent-b" && (j.progress?.fraction ?? 0) >= 0.45) {
+    if (!killedAt && j.state === "RUNNING" && j.lease_holder_name === B_NAME && (j.progress?.fraction ?? 0) >= 0.45) {
       const pid = JSON.parse(readFileSync(join(B_DIR, "agent.json"), "utf8")).pid;
-      execSync(`taskkill /F /PID ${pid}`);
+      killPid(pid);
       killedAt = Date.now();
       console.log(`  KILLED agent-b at step ${j.progress.step}`);
     }

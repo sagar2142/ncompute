@@ -1,50 +1,131 @@
+//! Accounts (ADR-0019): sign-up, sign-in, sign-out, password change, and claiming an
+//! account that a join code created for a device.
+
 use crate::AppState;
 use crate::audit::{self, Event};
 use crate::auth::{UserAuth, hash_password, issue_token, verify_password};
 use crate::error::{ApiResult, AppError};
+use crate::limits::ClientIp;
 use axum::Json;
 use axum::extract::State;
-use nc_api::control::{LoginRequest, RegisterAccountRequest, SessionResponse};
+use axum::http::StatusCode;
+use nc_api::codes;
+use nc_api::control::{
+    ChangePasswordRequest, ClaimAccountRequest, DEVICE_ACCOUNT_DOMAIN, LoginRequest,
+    RegisterAccountRequest, SessionResponse,
+};
 use nc_core::AccountId;
 use sqlx::Row;
 use std::sync::Arc;
+use std::time::Duration;
 
 fn validate_email(e: &str) -> Result<(), AppError> {
     let ok = e.len() <= 254
-        && e.split_once('@')
-            .is_some_and(|(l, d)| !l.is_empty() && d.contains('.'));
+        && !e.chars().any(char::is_whitespace)
+        && e.split_once('@').is_some_and(|(l, d)| {
+            !l.is_empty() && d.contains('.') && !d.starts_with('.') && !d.ends_with('.')
+        });
     if ok {
         Ok(())
     } else {
-        Err(AppError::invalid("invalid email"))
+        Err(AppError::invalid("Enter a valid email address."))
     }
+}
+
+/// Passwords that pass the length rule but are guessed first.
+const COMMON: &[&str] = &[
+    "1234567890",
+    "0123456789",
+    "12345678910",
+    "password12",
+    "password123",
+    "password1234",
+    "qwertyuiop",
+    "qwerty1234",
+    "qwerty12345",
+    "1q2w3e4r5t",
+    "iloveyou12",
+    "abcdefghij",
+    "letmein123",
+    "welcome123",
+    "ncompute123",
+];
+
+pub(crate) fn validate_password(pw: &str, email: &str) -> Result<(), AppError> {
+    let n = pw.chars().count();
+    if n < 10 {
+        return Err(AppError::invalid(
+            "Use at least 10 characters for the password.",
+        ));
+    }
+    if n > 128 {
+        return Err(AppError::invalid(
+            "Use at most 128 characters for the password.",
+        ));
+    }
+    let lower = pw.to_lowercase();
+    let first = lower.chars().next();
+    if lower.chars().all(|c| Some(c) == first) || COMMON.contains(&lower.as_str()) {
+        return Err(AppError::invalid(
+            "This password is too easy to guess. Choose another.",
+        ));
+    }
+    let email = email.trim().to_lowercase();
+    let local = email.split('@').next().unwrap_or_default();
+    if lower == email || (local.len() >= 4 && lower.contains(local)) {
+        return Err(AppError::invalid(
+            "The password must not contain your email address.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_name(name: &str) -> Result<&str, AppError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err(AppError::invalid("Enter your name (up to 80 characters)."));
+    }
+    Ok(name)
+}
+
+fn rate_limited(wait: Duration) -> AppError {
+    let min = wait.as_secs().div_ceil(60).max(1);
+    AppError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        codes::RATE_LIMITED,
+        format!(
+            "Too many attempts. Try again in {min} minute{}.",
+            if min == 1 { "" } else { "s" }
+        ),
+    )
 }
 
 pub async fn register(
     State(s): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
     Json(req): Json<RegisterAccountRequest>,
 ) -> ApiResult<SessionResponse> {
-    validate_email(&req.email)?;
-    if req.password.chars().count() < 10 {
-        return Err(AppError::invalid("password must be at least 10 characters"));
+    s.limits.check_signup(ip).map_err(rate_limited)?;
+    let email = req.email.trim();
+    validate_email(email)?;
+    if email.to_lowercase().ends_with(DEVICE_ACCOUNT_DOMAIN) {
+        return Err(AppError::invalid("Enter a valid email address."));
     }
-    let name = req.display_name.trim();
-    if name.is_empty() || name.len() > 80 {
-        return Err(AppError::invalid("display name must be 1–80 characters"));
-    }
+    validate_password(&req.password, email)?;
+    let name = validate_name(&req.display_name)?;
     let id = AccountId::new();
     let hash = hash_password(&req.password)?;
     let mut tx = s.pool.begin().await?;
     sqlx::query("INSERT INTO accounts(id, email, display_name, password_hash) VALUES($1,$2,$3,$4)")
         .bind(id.0)
-        .bind(req.email.trim())
+        .bind(email)
         .bind(name)
         .bind(hash)
         .execute(&mut *tx)
         .await
         .map_err(|e| match AppError::from(e) {
-            e if e.status == axum::http::StatusCode::CONFLICT => {
-                AppError::conflict("email already registered")
+            e if e.status == StatusCode::CONFLICT => {
+                AppError::conflict("An account with this email already exists. Sign in instead.")
             }
             e => e,
         })?;
@@ -60,11 +141,12 @@ pub async fn register(
     )
     .await?;
     tx.commit().await?;
+    s.limits.signed_up(ip);
     let (token, expires_at) =
         issue_token(&s.pool, "session", id, None, s.config.session_ttl).await?;
     Ok(Json(SessionResponse {
         account_id: id,
-        email: req.email.trim().to_string(),
+        email: email.to_string(),
         display_name: name.to_string(),
         token,
         expires_at,
@@ -73,8 +155,12 @@ pub async fn register(
 
 pub async fn login(
     State(s): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<SessionResponse> {
+    let key = req.email.trim().to_lowercase();
+    // A locked account or address is refused before any password check.
+    s.limits.check_login(&key, ip).map_err(rate_limited)?;
     let row = sqlx::query("SELECT id, email, display_name, password_hash FROM accounts WHERE lower(email) = lower($1)")
         .bind(req.email.trim())
         .fetch_optional(&s.pool)
@@ -89,8 +175,10 @@ pub async fn login(
         .unwrap_or_else(|| DUMMY.clone());
     let ok = verify_password(&req.password, &phc);
     let Some(row) = row.filter(|_| ok) else {
-        return Err(AppError::unauthorized("invalid email or password"));
+        s.limits.login_failed(&key, ip);
+        return Err(AppError::unauthorized("Wrong email or password."));
     };
+    s.limits.login_ok(&key);
     let id = AccountId(row.get(0));
     let (token, expires_at) =
         issue_token(&s.pool, "session", id, None, s.config.session_ttl).await?;
@@ -114,6 +202,140 @@ pub async fn login(
     }))
 }
 
+/// End this session (the token stops working at once).
+pub async fn logout(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+) -> Result<StatusCode, AppError> {
+    sqlx::query("DELETE FROM tokens WHERE token_hash = $1 AND kind = 'session'")
+        .bind(&user.token_hash)
+        .execute(&s.pool)
+        .await?;
+    audit::append(
+        &s.pool,
+        Event {
+            actor_account: Some(user.account_id),
+            actor_device: None,
+            action: "account.logout",
+            target: Some(format!("account:{}", user.account_id)),
+            detail: serde_json::json!({}),
+        },
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Change the password; every other session of the account ends (devices keep working:
+/// they authenticate with their own keys).
+pub async fn change_password(
+    State(s): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    user: UserAuth,
+    Json(req): Json<ChangePasswordRequest>,
+) -> Result<StatusCode, AppError> {
+    let key = user.email.to_lowercase();
+    s.limits.check_login(&key, ip).map_err(rate_limited)?;
+    let phc: String = sqlx::query("SELECT password_hash FROM accounts WHERE id = $1")
+        .bind(user.account_id.0)
+        .fetch_one(&s.pool)
+        .await?
+        .get(0);
+    if !verify_password(&req.current_password, &phc) {
+        s.limits.login_failed(&key, ip);
+        // 403, not 401: the session is valid (401 means "sign in again" to clients).
+        return Err(AppError::forbidden("The current password is wrong."));
+    }
+    validate_password(&req.new_password, &user.email)?;
+    if req.new_password == req.current_password {
+        return Err(AppError::invalid(
+            "Choose a password different from the current one.",
+        ));
+    }
+    let hash = hash_password(&req.new_password)?;
+    let mut tx = s.pool.begin().await?;
+    sqlx::query("UPDATE accounts SET password_hash = $2 WHERE id = $1")
+        .bind(user.account_id.0)
+        .bind(hash)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "DELETE FROM tokens WHERE account_id = $1 AND kind = 'session' AND token_hash <> $2",
+    )
+    .bind(user.account_id.0)
+    .bind(&user.token_hash)
+    .execute(&mut *tx)
+    .await?;
+    audit::append_tx(
+        &mut tx,
+        Event {
+            actor_account: Some(user.account_id),
+            actor_device: None,
+            action: "account.password_changed",
+            target: Some(format!("account:{}", user.account_id)),
+            detail: serde_json::json!({}),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    s.limits.login_ok(&key);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Give a device account (made by a join code) a real email, name and password. Its
+/// devices, rooms and jobs stay as they are.
+pub async fn claim(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+    Json(req): Json<ClaimAccountRequest>,
+) -> ApiResult<serde_json::Value> {
+    if !user.email.to_lowercase().ends_with(DEVICE_ACCOUNT_DOMAIN) {
+        return Err(AppError::conflict(
+            "This account already has an email address.",
+        ));
+    }
+    let email = req.email.trim();
+    validate_email(email)?;
+    if email.to_lowercase().ends_with(DEVICE_ACCOUNT_DOMAIN) {
+        return Err(AppError::invalid("Enter a valid email address."));
+    }
+    validate_password(&req.password, email)?;
+    let name = validate_name(&req.display_name)?;
+    let hash = hash_password(&req.password)?;
+    let mut tx = s.pool.begin().await?;
+    sqlx::query(
+        "UPDATE accounts SET email = $2, display_name = $3, password_hash = $4 WHERE id = $1",
+    )
+    .bind(user.account_id.0)
+    .bind(email)
+    .bind(name)
+    .bind(hash)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| match AppError::from(e) {
+        e if e.status == StatusCode::CONFLICT => {
+            AppError::conflict("An account with this email already exists.")
+        }
+        e => e,
+    })?;
+    audit::append_tx(
+        &mut tx,
+        Event {
+            actor_account: Some(user.account_id),
+            actor_device: None,
+            action: "account.claim",
+            target: Some(format!("account:{}", user.account_id)),
+            detail: serde_json::json!({}),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(serde_json::json!({
+        "account_id": user.account_id,
+        "email": email,
+        "display_name": name,
+    })))
+}
+
 pub async fn me(State(s): State<Arc<AppState>>, user: UserAuth) -> ApiResult<serde_json::Value> {
     let row = sqlx::query("SELECT display_name, created_at FROM accounts WHERE id = $1")
         .bind(user.account_id.0)
@@ -125,4 +347,28 @@ pub async fn me(State(s): State<Arc<AppState>>, user: UserAuth) -> ApiResult<ser
         "display_name": row.get::<String, _>(0),
         "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>(1),
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_rules() {
+        let email = "maria.lopez@example.org";
+        assert!(validate_password("short", email).is_err());
+        assert!(validate_password("aaaaaaaaaaaa", email).is_err());
+        assert!(validate_password("Password123", email).is_err());
+        assert!(validate_password("maria.lopez-2026", email).is_err());
+        assert!(validate_password(&"x".repeat(129), email).is_err());
+        assert!(validate_password("violet-harbour-71", email).is_ok());
+    }
+
+    #[test]
+    fn email_rules() {
+        assert!(validate_email("a@b.co").is_ok());
+        for bad in ["", "a", "a@b", "@b.co", "a b@c.de", "a@.de", "a@de."] {
+            assert!(validate_email(bad).is_err(), "{bad}");
+        }
+    }
 }

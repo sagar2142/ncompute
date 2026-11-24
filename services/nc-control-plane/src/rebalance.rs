@@ -3,7 +3,8 @@
 //!
 //! Every `interval` it looks at RUNNING, checkpointable jobs and the latest heartbeat of the
 //! device running each one. A trigger (sustained THROTTLING, a temperature trend predicted
-//! to reach critical, low battery) starts an evaluation:
+//! to reach critical, low battery, memory pressure, or the job running much slower than on
+//! another device that measured its workload class) starts an evaluation:
 //!
 //! 1. destination through the scheduler's hard filters, excluding the source (performance
 //!    moves only consider HEALTHY destinations), with thermal headroom ≥ 10 °C;
@@ -12,7 +13,12 @@
 //! 3. the benefit model: performance moves must gain 1.25 × their full cost.
 //!
 //! The move itself is the same code path as a manual migration (`start_migration`), so it
-//! passes the same checks and rolls back the same way. Each change of outcome or reason is
+//! passes the same checks and rolls back the same way.
+//!
+//! **Measured speeds.** Every running job with a reference runtime also yields a speed
+//! sample for its device and workload class (progress rate × reference; 1.0 = as fast as
+//! the reference) while that device is not throttling. Samples are averaged into
+//! `device_speeds`, which placement (ECT) and the cost model read. Each change of outcome or reason is
 //! written to `rebalance_decisions`, so the log explains why work moved and why it did not.
 
 use crate::AppState;
@@ -41,6 +47,9 @@ const DEFAULT_CHECKPOINT_S: f64 = 2.0;
 /// Progress samples older than this are dropped.
 const PROGRESS_HORIZON: Duration = Duration::from_secs(600);
 const SAMPLE_PERIOD: Duration = Duration::from_secs(5);
+/// Speed samples use the progress of the last minute, and are taken at most once a minute
+/// per execution.
+const SPEED_WINDOW_S: f64 = 60.0;
 
 #[derive(Default)]
 struct Memory {
@@ -50,6 +59,8 @@ struct Memory {
     streak: HashMap<uuid::Uuid, (Trigger, u32)>,
     /// Last logged (trigger, outcome, code), per job, to log changes only.
     logged: HashMap<uuid::Uuid, (Trigger, &'static str, &'static str)>,
+    /// When a speed sample was last recorded, per (job, epoch).
+    speed_recorded: HashMap<(uuid::Uuid, i64), f64>,
 }
 
 pub(crate) async fn run(s: Arc<AppState>) {
@@ -83,6 +94,7 @@ struct RunningJob {
     spec: JobSpec,
     fraction: Option<f64>,
     gpu_index: Option<u32>,
+    migratable: bool,
 }
 
 async fn pass(
@@ -104,11 +116,9 @@ async fn pass(
         let Ok(spec) = serde_json::from_value::<JobSpec>(r.get(4)) else {
             continue;
         };
-        if !spec.checkpoint.adapter.is_migratable() {
-            continue;
-        }
         let progress: Option<serde_json::Value> = r.get(5);
         jobs.push(RunningJob {
+            migratable: spec.checkpoint.adapter.is_migratable(),
             id: r.get(0),
             room: r.get(1),
             epoch: r.get(2),
@@ -140,9 +150,12 @@ async fn pass(
             q.pop_front();
         }
     }
+    record_speeds(s, mem, &jobs, now_s).await?;
     if !evaluate {
         return Ok(());
     }
+    // Only checkpointable work can move.
+    jobs.retain(|j| j.migratable);
     let running_jobs = jobs.len();
     mem.streak.retain(|k, _| jobs.iter().any(|j| j.id == *k));
     mem.logged.retain(|k, _| jobs.iter().any(|j| j.id == *k));
@@ -162,8 +175,12 @@ async fn pass(
             min_battery_pct: pol.power.min_battery_pct,
         };
         let now = Utc::now();
-        let Some(det) = policy::detect(&obs, j.gpu_index, now, s.config.rebalance.throttle_sustain)
-        else {
+        let det = match policy::detect(&obs, j.gpu_index, now, s.config.rebalance.throttle_sustain)
+        {
+            Some(d) => Some(d),
+            None => imbalance(s, mem, j, now_s).await?,
+        };
+        let Some(det) = det else {
             mem.streak.remove(&j.id);
             mem.logged.remove(&j.id);
             continue;
@@ -198,6 +215,108 @@ async fn pass(
         record(s, j, &det, outcome).await?;
     }
     Ok(())
+}
+
+/// Speed index of this execution over the last minute, if it has a reference runtime and
+/// enough progress reports.
+fn current_speed(mem: &Memory, j: &RunningJob, now_s: f64) -> Option<f64> {
+    let reference = j.spec.estimate.reference_runtime_s? as f64;
+    let samples: Vec<ProgressPoint> = mem
+        .progress
+        .get(&(j.id, j.epoch))?
+        .iter()
+        .copied()
+        .collect();
+    policy::observed_speed(&samples, now_s - SPEED_WINDOW_S, reference)
+}
+
+/// Fold each running execution's recent speed into `device_speeds` (once a minute), unless
+/// its device is throttling (that would record a degraded speed as the device's own).
+async fn record_speeds(
+    s: &AppState,
+    mem: &mut Memory,
+    jobs: &[RunningJob],
+    now_s: f64,
+) -> anyhow::Result<()> {
+    mem.speed_recorded
+        .retain(|k, _| jobs.iter().any(|j| (j.id, j.epoch) == *k));
+    for j in jobs {
+        if mem
+            .speed_recorded
+            .get(&(j.id, j.epoch))
+            .is_some_and(|t| now_s - t < SPEED_WINDOW_S)
+        {
+            continue;
+        }
+        let Some(speed) = current_speed(mem, j, now_s) else {
+            continue;
+        };
+        let Some((summary, _)) = source_snapshot(s, j.holder).await? else {
+            continue;
+        };
+        let degraded = summary.subsystems.iter().any(|d| {
+            (d.subsystem == "cpu"
+                || j.gpu_index
+                    .is_some_and(|i| d.subsystem == format!("gpu{i}")))
+                && matches!(d.state, HealthState::Throttling | HealthState::Critical)
+        }) || summary.cpu_perf_factor.is_some_and(|f| f < 0.95);
+        if degraded {
+            continue;
+        }
+        let prev: Option<f64> =
+            sqlx::query("SELECT speed FROM device_speeds WHERE device_id = $1 AND class = $2")
+                .bind(j.holder.0)
+                .bind(&j.spec.estimate.class)
+                .fetch_optional(&s.pool)
+                .await?
+                .map(|r| r.get(0));
+        let v = policy::ewma(prev, speed);
+        sqlx::query(
+            "INSERT INTO device_speeds(device_id, class, speed, samples) VALUES($1,$2,$3,1)
+             ON CONFLICT (device_id, class) DO UPDATE SET speed = $3,
+               samples = device_speeds.samples + 1, updated_at = now()",
+        )
+        .bind(j.holder.0)
+        .bind(&j.spec.estimate.class)
+        .bind(v)
+        .execute(&s.pool)
+        .await?;
+        mem.speed_recorded.insert((j.id, j.epoch), now_s);
+    }
+    Ok(())
+}
+
+/// Imbalance: this job runs much slower here than another room device that is online,
+/// healthy and has measured this workload class.
+async fn imbalance(
+    s: &AppState,
+    mem: &Memory,
+    j: &RunningJob,
+    now_s: f64,
+) -> anyhow::Result<Option<Detected>> {
+    let Some(here) = current_speed(mem, j, now_s) else {
+        return Ok(None);
+    };
+    let best = sqlx::query(
+        "SELECT d.name, ds.speed FROM device_speeds ds
+         JOIN room_devices rd ON rd.device_id = ds.device_id AND rd.room_id = $1
+         JOIN devices d ON d.id = ds.device_id
+         JOIN device_snapshots sn ON sn.device_id = d.id
+         WHERE ds.class = $2 AND ds.device_id <> $3 AND ds.samples >= $4
+           AND d.revoked_at IS NULL AND d.last_seen_at > $5 AND sn.health = 'HEALTHY'
+         ORDER BY ds.speed DESC LIMIT 1",
+    )
+    .bind(j.room)
+    .bind(&j.spec.estimate.class)
+    .bind(j.holder.0)
+    .bind(policy::MIN_SPEED_SAMPLES as i32)
+    .bind(Utc::now() - s.config.online_window)
+    .fetch_optional(&s.pool)
+    .await?;
+    Ok(best.and_then(|r| {
+        let name: String = r.get(0);
+        policy::detect_imbalance(here, Some((&name, r.get::<f64, _>(1))))
+    }))
 }
 
 async fn source_snapshot(
@@ -294,8 +413,10 @@ async fn consider_inner(
     let mut candidates =
         crate::placement::load_candidates(&mut tx, s, j.room, &j.spec, Some(&data)).await?;
     tx.commit().await?;
-    if !safety {
-        // Moving for speed onto a device that is itself warming would invite ping-pong.
+    if !safety || det.trigger == Trigger::MemoryPressure {
+        // Moving for speed onto a device that is itself warming would invite ping-pong. The
+        // same for memory: a destination short of memory too (WARM) would only push the job
+        // back (seen with two agents sharing one machine's RAM).
         candidates.retain(|c| c.health == HealthState::Healthy);
     }
     let excluded = [j.holder];
@@ -427,13 +548,16 @@ async fn consider_inner(
             "assumed (no restore measured on this destination)",
         ),
     };
-    // Source slowdown: what the platform reports, or a recorded assumption.
-    let (factor, factor_basis) = match (det.subsystem.as_str(), src.cpu_perf_factor) {
-        ("cpu", Some(f)) if f < 1.0 => (f64::from(f.max(0.05)), "reported CPU performance limit"),
-        _ => (
+    // Source slowdown (throttling only): what the platform reports, or a recorded assumption.
+    let (factor, factor_basis) = match (det.trigger, det.subsystem.as_str(), src.cpu_perf_factor) {
+        (Trigger::SustainedThrottling, "cpu", Some(f)) if f < 1.0 => {
+            (f64::from(f.max(0.05)), "reported CPU performance limit")
+        }
+        (Trigger::SustainedThrottling, _, _) => (
             ASSUMED_THROTTLE_FACTOR,
             "assumed (platform reports no slowdown factor)",
         ),
+        _ => (1.0, "not throttled"),
     };
     let fraction = j.fraction.unwrap_or(0.0);
     let (remaining_src, remaining_basis) = match policy::remaining_from_rate(samples, since_s) {
@@ -452,9 +576,20 @@ async fn consider_inner(
             ),
         },
     };
-    // Destinations run at full speed for this workload class; relative speeds per device
-    // are not measured yet, so both sides count as 1.0.
-    let remaining_dst = remaining_src.map(|r| r * factor);
+    // At the destination: its measured speed for this workload class when known; otherwise
+    // the source's own speed without its slowdown.
+    let dest_speed = dest_c.and_then(|c| c.relative_speed);
+    let (remaining_dst, dest_basis) = match (dest_speed, j.spec.estimate.reference_runtime_s) {
+        (Some(v), Some(reference)) if j.fraction.is_some() => (
+            Some((1.0 - fraction).max(0.0) * reference as f64 / v),
+            format!("measured speed of the destination for this workload class: {v:.2}× reference"),
+        ),
+        _ => (
+            remaining_src.map(|r| r * factor),
+            "same speed as the source without its slowdown (destination speed not measured)"
+                .to_string(),
+        ),
+    };
     let headroom = dest_c
         .and_then(|c| c.headroom.relevant(j.gpu_index))
         .map(f64::from);
@@ -476,6 +611,7 @@ async fn consider_inner(
         "basis": {
             "checkpoint": checkpoint_basis, "transfer": transfer_basis, "restore": restore_basis,
             "slowdown_factor": factor, "slowdown": factor_basis, "remaining": remaining_basis,
+            "destination_speed": dest_speed, "remaining_at_destination": dest_basis,
             "progress_fraction": j.fraction,
         },
         "destination": dest_c.map(|c| &c.name),

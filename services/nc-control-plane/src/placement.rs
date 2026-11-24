@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub async fn background(s: Arc<AppState>) {
+    let mut last_retention: Option<std::time::Instant> = None;
     let mut tick = tokio::time::interval(s.config.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -29,6 +30,15 @@ pub async fn background(s: Arc<AppState>) {
         }
         if let Err(e) = crate::routes::migration::sweep(&s).await {
             tracing::error!(error = ?e.body, "migration sweep failed");
+        }
+        if let Err(e) = crate::groups::sweep(&s).await {
+            tracing::error!(error = %e, "group sweep failed");
+        }
+        if last_retention.is_none_or(|t| t.elapsed() >= s.config.retention.sweep_every) {
+            last_retention = Some(std::time::Instant::now());
+            if let Err(e) = crate::routes::migration::retention_sweep(&s).await {
+                tracing::error!(error = ?e.body, "retention sweep failed");
+            }
         }
         let pending: Vec<uuid::Uuid> = match sqlx::query(
             "SELECT id FROM jobs WHERE state IN ('PENDING','LOST') ORDER BY created_at LIMIT 32",
@@ -53,6 +63,7 @@ pub async fn background(s: Arc<AppState>) {
 /// Expire leases past `lease_expires_at + grace`.
 pub async fn reap(s: &AppState) -> sqlx::Result<()> {
     let grace = s.config.lease_grace;
+    let mut wake = Vec::new();
     let mut tx = s.pool.begin().await?;
     let rows = sqlx::query(
         "UPDATE jobs SET state = 'LOST', lease_holder = NULL, lease_expires_at = NULL, updated_at = now(),
@@ -76,13 +87,10 @@ pub async fn reap(s: &AppState) -> sqlx::Result<()> {
         .await?
         .map(|r| r.get::<uuid::Uuid, _>(0));
         // A migration in flight cannot complete without its source lease.
-        sqlx::query(
-            "UPDATE migrations SET state = 'FAILED', error = 'source lease expired', updated_at = now(), finished_at = now()
-             WHERE job_id = $1 AND state NOT IN ('COMPLETED','FAILED','ROLLED_BACK')",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+        let woke = crate::routes::migration::abandon_for_job(&mut tx, id, "source lease expired")
+            .await
+            .map_err(|e| sqlx::Error::Protocol(format!("{:?}", e.body)))?;
+        wake.extend(woke);
         // Bound infinite rescheduling of jobs that keep losing their workers.
         if attempts > max_retries + 3 {
             sqlx::query("UPDATE jobs SET state = 'FAILED', finished_at = now(), error = 'too many lost executions' WHERE id = $1")
@@ -103,7 +111,11 @@ pub async fn reap(s: &AppState) -> sqlx::Result<()> {
         .await?;
         tracing::warn!(job = %id, epoch, "lease expired; job LOST");
     }
-    tx.commit().await
+    tx.commit().await?;
+    for d in wake {
+        s.notifier.wake(d);
+    }
+    Ok(())
 }
 
 #[derive(Default, Clone, Copy)]
@@ -138,8 +150,32 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
     let submitter: Option<DeviceId> = row.get::<Option<uuid::Uuid>, _>(4).map(DeviceId);
     let prev_reason: Option<String> = row.get(5);
 
-    // A job resuming from a checkpoint needs that checkpoint on the chosen device.
-    let data = checkpoint_data(&mut tx, job.0).await?;
+    // Object inputs (Phase 12) must exist before the job can run anywhere.
+    let objects = match crate::objects::resolve(s, &spec)
+        .await
+        .map_err(|e| anyhow::anyhow!("{:?}", e.body))?
+    {
+        Ok(v) => v,
+        Err(why) => {
+            if prev_reason.as_deref() != Some(why.as_str()) {
+                sqlx::query(
+                    "UPDATE jobs SET waiting_reason = $2, updated_at = now() WHERE id = $1",
+                )
+                .bind(job.0)
+                .bind(&why)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+            return Ok(None);
+        }
+    };
+    // A job resuming from a checkpoint needs that checkpoint on the chosen device; otherwise
+    // its object inputs decide where the data already is.
+    let data = match checkpoint_data(&mut tx, job.0).await? {
+        Some(d) => Some(d),
+        None => crate::objects::data_source(&objects),
+    };
     let candidates = load_candidates(&mut tx, s, room, &spec, data.as_ref()).await?;
     let t0 = std::time::Instant::now();
     let decision = place(
@@ -270,6 +306,26 @@ fn best_link(
         })
 }
 
+/// Measured speed of each device for a workload class, once trusted
+/// (`nc_migration::policy::MIN_SPEED_SAMPLES` samples).
+pub(crate) async fn measured_speeds(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    devices: &[uuid::Uuid],
+    class: &str,
+) -> sqlx::Result<HashMap<uuid::Uuid, f64>> {
+    Ok(sqlx::query(
+        "SELECT device_id, speed FROM device_speeds WHERE device_id = ANY($1) AND class = $2 AND samples >= $3",
+    )
+    .bind(devices)
+    .bind(class)
+    .bind(nc_migration::policy::MIN_SPEED_SAMPLES as i32)
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .map(|r| (r.get(0), r.get(1)))
+    .collect())
+}
+
 pub(crate) async fn load_candidates(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     s: &AppState,
@@ -289,6 +345,7 @@ pub(crate) async fn load_candidates(
     .fetch_all(&mut **tx)
     .await?;
     let ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.get(0)).collect();
+    let speeds = measured_speeds(tx, &ids, &spec.estimate.class).await?;
 
     // Resources already granted (control-plane truth), per device and per GPU.
     let mut granted: HashMap<uuid::Uuid, Granted> = HashMap::new();
@@ -298,9 +355,9 @@ pub(crate) async fn load_candidates(
          JOIN job_executions e ON e.job_id = j.id AND e.epoch = j.current_epoch
          WHERE j.lease_holder = ANY($1) AND j.state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING')
          UNION ALL
-         SELECT m.dest_device, j.spec, NULL::int FROM migrations m JOIN jobs j ON j.id = m.job_id
+         SELECT m.dest_device, j.spec, m.dest_gpu_index FROM migrations m JOIN jobs j ON j.id = m.job_id
          WHERE m.dest_device = ANY($1)
-           AND m.state IN ('DEST_RESERVED','CHECKPOINTING','TRANSFERRING','VERIFYING','RESTORING','DEST_READY')",
+           AND m.state IN ('DEST_RESERVED','DEST_PREPARING','CHECKPOINTING','TRANSFERRING','VERIFYING','RESTORING','DEST_READY')",
     )
     .bind(&ids)
     .fetch_all(&mut **tx)
@@ -405,7 +462,7 @@ pub(crate) async fn load_candidates(
             on_battery: summary.on_ac == Some(false),
             link: data.and_then(|d| best_link(&summary, &d.holders)),
             holds_inputs: data.is_some_and(|d| d.holders.contains(&DeviceId(id))),
-            relative_speed: None,
+            relative_speed: speeds.get(&id).copied(),
             reliability: reliability.get(&id).copied().unwrap_or(1.0),
             suspect: lost_at
                 .get(&id)

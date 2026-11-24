@@ -1,11 +1,55 @@
 // Tiny client for the local agent API (same path the desktop uses).
-import { readFileSync } from "node:fs";
+import { execSync, spawn } from "node:child_process";
+import { openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-export const A_DIR = process.env.NC_E2E_A_DIR ?? join(process.env.LOCALAPPDATA ?? "", "Ncompute", "Ncompute", "data", "agent");
-export const B_DIR = process.env.NC_E2E_B_DIR ?? "C:/dev/ncompute-e2e/agent-b";
+export const WINDOWS = process.platform === "win32";
+export const REPO = fileURLToPath(new URL("../..", import.meta.url));
+/** Where scripts/e2e-up.* put the test agents' data and logs (never the real agent's). */
+export const E2E_ROOT = process.env.NC_E2E_ROOT ?? (WINDOWS ? "C:/dev/ncompute-e2e" : "/tmp/ncompute-e2e");
+export const A_DIR = process.env.NC_E2E_A_DIR ?? join(E2E_ROOT, "agent-a");
+export const B_DIR = process.env.NC_E2E_B_DIR ?? join(E2E_ROOT, "agent-b");
+export const C_DIR = process.env.NC_E2E_C_DIR ?? join(E2E_ROOT, "agent-c");
+/**
+ * Two-device runs (docs/runbooks/two-device-test.md): B is another computer. Its local API
+ * is reachable only on that computer (loopback, by design), so its owner shares it with the
+ * device kit, and scenarios see B through the control plane (via A).
+ */
+export const B_REMOTE = process.env.NC_E2E_B_REMOTE === "1";
+export const B_NAME = process.env.NC_E2E_B_NAME ?? "agent-b";
+
+/** Kill a process at once (simulates a crash or power loss). */
+export function killPid(pid) {
+  if (WINDOWS) execSync(`taskkill /F /PID ${pid}`, { stdio: "ignore" });
+  else process.kill(pid, "SIGKILL");
+}
+
+/** B on another computer: sharing is set there (device kit); health comes from the control plane. */
+function remoteDevice(via, name) {
+  const local = (p) => {
+    throw new Error(`${p}: ${name} runs on another computer; its local API is reachable only there`);
+  };
+  return {
+    remote: true,
+    async get(p) {
+      if (p === "/v1/sharing") return {};
+      if (p === "/v1/telemetry/latest") {
+        const d = (await via.get("/v1/devices")).find((x) => x.name === name);
+        return { health: { overall: d?.online ? d.health ?? "UNAVAILABLE" : "UNAVAILABLE" } };
+      }
+      return local(p);
+    },
+    async put(p) {
+      return p === "/v1/sharing" ? { version: "set on the remote device" } : local(p);
+    },
+    post: async (p) => local(p),
+    del: async (p) => local(p),
+  };
+}
 
 export function agent(dir) {
+  if (B_REMOTE && dir === B_DIR) return remoteDevice(agent(A_DIR), B_NAME);
   const call = async (method, path, body) => {
     const ep = JSON.parse(readFileSync(join(dir, "agent.json"), "utf8"));
     const r = await fetch(`http://127.0.0.1:${ep.port}${path}`, {
@@ -27,6 +71,20 @@ export function agent(dir) {
 }
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Wait until the device can take new work (health not THROTTLING/CRITICAL). A scenario that
+ * injected SIMULATED throttling leaves the device recovering for its hysteresis (≈ 30–40 s).
+ */
+export async function waitSchedulable(api, name = "device", timeoutMs = 120000) {
+  const t0 = Date.now();
+  for (;;) {
+    const h = (await api.get("/v1/telemetry/latest")).health.overall;
+    if (h === "HEALTHY" || h === "WARM") return;
+    if (Date.now() - t0 > timeoutMs) throw new Error(`${name} stayed ${h}`);
+    await sleep(1000);
+  }
+}
 
 /** Owner opt-in used by the test devices (laptop may be on battery: allowed only ≥ 40%). */
 export async function shareForTest(api, cores = 4, gib = 4) {
@@ -80,3 +138,43 @@ export async function follow(api, jobId, { timeoutMs = 180000, onTick } = {}) {
     await sleep(500);
   }
 }
+
+/**
+ * The control plane as a process the scenario can stop and start (outages, restarts).
+ * Defaults match scripts/e2e-up.ps1: NC_DATABASE_URL from that shell (else the nc_e2e
+ * database), the debug binary, and NC_E2E_CP_ARGS (default: 15 s leases, 5 s grace).
+ */
+export const controlPlane = {
+  bin: process.env.NC_E2E_CP_BIN ?? join(REPO, "target", "debug", WINDOWS ? "nc-control-plane.exe" : "nc-control-plane"),
+  log: process.env.NC_E2E_CP_LOG ?? join(E2E_ROOT, "logs", "cp.log"),
+  db: process.env.NC_DATABASE_URL ?? "postgres://ncompute:ncompute@127.0.0.1:55432/nc_e2e",
+  args: (process.env.NC_E2E_CP_ARGS ?? "--lease-ttl-s 15 --lease-grace-s 5").split(" ").filter(Boolean),
+  stop() {
+    try {
+      if (WINDOWS) execSync("taskkill /F /IM nc-control-plane.exe", { stdio: "ignore" });
+      else execSync("pkill -9 -x nc-control-plane", { stdio: "ignore" });
+    } catch {
+      // not running
+    }
+  },
+  start() {
+    const fd = openSync(this.log, "a");
+    // Two-device runs bind the LAN address (NC_E2E_CP_BIND=0.0.0.0:47700).
+    spawn(this.bin, ["--bind", process.env.NC_E2E_CP_BIND ?? "127.0.0.1:47700", ...this.args], {
+      detached: true,
+      stdio: ["ignore", fd, fd],
+      env: { ...process.env, NC_DATABASE_URL: this.db, RUST_LOG: "info" },
+    }).unref();
+  },
+  /** Wait until `api` (a local agent) reaches the control plane again. */
+  async waitUp(api) {
+    for (;;) {
+      try {
+        await api.get("/v1/rooms");
+        return;
+      } catch {
+        await sleep(300);
+      }
+    }
+  },
+};

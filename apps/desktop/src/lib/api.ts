@@ -1,20 +1,4 @@
-import type {
-  AuditEntry,
-  DeviceView,
-  HardwareInventory,
-  JobSpec,
-  JobView,
-  LocalTask,
-  MigrationView,
-  RebalanceDecisionView,
-  Notification,
-  PeersResponse,
-  RoomView,
-  SharingPolicy,
-  StatusResponse,
-  TelemetryLatest,
-  TelemetrySample,
-} from "./types";
+import type { AccountAuthRequest, AccountAuthResponse, AuditEntry, DeviceView, EngineView, ImageView, JoinCodeResponse, HardwareInventory, JobSpec, JobView, LocalTask, MigrationView, Notification, PeersResponse, PeerTrustResponse, RebalanceDecisionView, RoomView, SharingPolicy, StatusResponse, StoreStatus, TelemetryLatest, TelemetrySample } from "./types";
 
 export class AgentError extends Error {
   constructor(
@@ -68,6 +52,9 @@ export const api = {
   signIn: (req: { control_plane_url: string; email: string; password: string; create_account: boolean; display_name?: string }) =>
     call<{ device_id: string; account_email: string }>("POST", "/v1/account/sign-in", req),
   signOut: () => call<void>("POST", "/v1/account/sign-out"),
+  auth: (req: AccountAuthRequest) => call<AccountAuthResponse>("POST", "/v1/account/auth", req),
+  claimAccount: (req: { email: string; display_name: string; password: string }) => call<{ email: string; display_name: string }>("POST", "/v1/account/claim", req),
+  changePassword: (current_password: string, new_password: string) => call<void>("POST", "/v1/account/password", { current_password, new_password }),
   devices: () => call<DeviceView[]>("GET", "/v1/devices"),
   rooms: () => call<RoomView[]>("GET", "/v1/rooms"),
   createRoom: (name: string) => call<RoomView>("POST", "/v1/rooms", { name }),
@@ -75,6 +62,7 @@ export const api = {
   invite: (roomId: string) => call<{ code: string; expires_at: string }>("POST", `/v1/rooms/${roomId}/invites`),
   shareThisDevice: (roomId: string) => call<RoomView>("POST", `/v1/rooms/${roomId}/share-this-device`),
   removeFromRoom: (roomId: string, deviceId: string) => call<RoomView>("DELETE", `/v1/rooms/${roomId}/devices/${deviceId}`),
+  removeMember: (roomId: string, accountId: string) => call<void>("DELETE", `/v1/rooms/${roomId}/members/${accountId}`),
   peers: () => call<PeersResponse>("GET", "/v1/peers"),
   jobs: (roomId: string) => call<JobView[]>("GET", `/v1/rooms/${roomId}/jobs`),
   job: (id: string) => call<JobView>("GET", `/v1/jobs/${id}`),
@@ -85,6 +73,16 @@ export const api = {
   migrations: (roomId: string) => call<MigrationView[]>("GET", `/v1/rooms/${roomId}/migrations`),
   rebalance: (roomId: string) => call<RebalanceDecisionView[]>("GET", `/v1/rooms/${roomId}/rebalance`),
   pingPeer: (deviceId: string) => call<{ rtt_ms: number }>("POST", `/v1/peers/${deviceId}/ping`),
+  storage: () => call<StoreStatus>("GET", "/v1/storage"),
+  peerTrust: () => call<PeerTrustResponse>("GET", "/v1/peers/trust"),
+  verifyPeer: (deviceId: string, fingerprint: string) => call<{ verified: boolean; code: string }>("POST", `/v1/peers/${deviceId}/verify`, { fingerprint }),
+  engine: () => call<EngineView>("GET", "/v1/engine"),
+  enableWsl: () => call<void>("POST", "/v1/engine/enable-wsl"),
+  restartEngine: () => call<void>("POST", "/v1/engine/restart"),
+  removeEngine: () => call<{ removed: boolean; stopped_workloads: number }>("POST", "/v1/engine/remove"),
+  images: () => call<ImageView[]>("GET", "/v1/images"),
+  joinWithCode: (join_code: string, share_gpu: boolean) => call<RoomView>("POST", "/v1/onboard/join", { join_code, share_gpu }),
+  joinCode: (roomId: string) => call<JoinCodeResponse>("POST", `/v1/rooms/${roomId}/join-code`),
 };
 
 /** Measures real round-trip latency of the local API from the UI (Performance page). */

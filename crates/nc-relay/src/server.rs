@@ -12,6 +12,12 @@
 //! Limits: idle sessions close after `session_idle`; at most `max_sessions`; each session is
 //! rate-limited (token bucket, `session_mbps`), and excess datagrams are dropped so QUIC's
 //! congestion control backs off.
+//!
+//! **Reflection.** A STUN answer is up to 2.2× its request, so a spoofed source could aim
+//! answers at a victim. The main port therefore answers each source IP at most
+//! `per_source_rps` times per second (burst `per_source_burst`), and all sources together at
+//! most `main_reply_rps`. Excess requests get no reply. Devices ask every few minutes, far
+//! below either limit.
 
 use crate::control::{self, Msg};
 use crate::stun;
@@ -19,7 +25,7 @@ use crate::ticket::Ticket;
 use nc_core::DeviceId;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +41,11 @@ pub struct RelayConfig {
     /// UDP ports for sessions (inclusive), so cloud firewalls can open a fixed range.
     /// `None` = any port the OS assigns.
     pub port_range: Option<(u16, u16)>,
+    /// Main-port replies per source IP per second, and the burst allowed after idle.
+    pub per_source_rps: f64,
+    pub per_source_burst: f64,
+    /// Main-port replies per second, all sources together.
+    pub main_reply_rps: f64,
 }
 
 impl RelayConfig {
@@ -46,6 +57,9 @@ impl RelayConfig {
             max_sessions: 1000,
             session_mbps: 50.0,
             port_range: None,
+            per_source_rps: 20.0,
+            per_source_burst: 40.0,
+            main_reply_rps: 2000.0,
         }
     }
 }
@@ -59,6 +73,8 @@ pub struct RelayStats {
     pub forwarded_packets: AtomicU64,
     pub forwarded_bytes: AtomicU64,
     pub dropped_packets: AtomicU64,
+    /// Main-port requests not answered because of the per-source or global limit.
+    pub rate_limited: AtomicU64,
 }
 
 struct Shared {
@@ -92,6 +108,7 @@ pub async fn spawn(
 
 async fn main_loop(sock: Arc<UdpSocket>, sh: Arc<Shared>) {
     let mut buf = vec![0u8; 2048];
+    let mut limit = SourceLimiter::new(&sh.cfg);
     loop {
         let (n, from) = match sock.recv_from(&mut buf).await {
             Ok(x) => x,
@@ -102,14 +119,27 @@ async fn main_loop(sock: Arc<UdpSocket>, sh: Arc<Shared>) {
             }
         };
         let pkt = &buf[..n];
-        if let Some(txid) = stun::parse_binding_request(pkt) {
+        let stun = stun::parse_binding_request(pkt);
+        let allocate_req = if stun.is_none() {
+            control::decode(pkt)
+        } else {
+            None
+        };
+        if stun.is_none() && allocate_req.is_none() {
+            continue; // not ours: no reply, no limiter state
+        }
+        if !limit.allow(from.ip(), Instant::now()) {
+            sh.stats.rate_limited.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        if let Some(txid) = stun {
             sh.stats.stun_answered.fetch_add(1, Ordering::Relaxed);
             let _ = sock
                 .send_to(&stun::binding_response(&txid, from), from)
                 .await;
             continue;
         }
-        let Some((id, Msg::Allocate { ticket })) = control::decode(pkt) else {
+        let Some((id, Msg::Allocate { ticket })) = allocate_req else {
             continue;
         };
         let reply = match allocate(&sh, &ticket).await {
@@ -180,24 +210,84 @@ struct Bucket {
 impl Bucket {
     fn new(mbps: f64) -> Self {
         let rate = mbps * 1e6 / 8.0;
+        Self::per_second(rate, rate, Instant::now()) // one second of burst
+    }
+    fn per_second(rate: f64, cap: f64, now: Instant) -> Self {
         Self {
-            tokens: rate, // one second of burst
-            cap: rate,
+            tokens: cap,
+            cap,
             rate,
-            at: Instant::now(),
+            at: now,
         }
     }
     fn take(&mut self, n: usize) -> bool {
-        let now = Instant::now();
-        self.tokens =
-            (self.tokens + now.duration_since(self.at).as_secs_f64() * self.rate).min(self.cap);
+        self.take_at(n as f64, Instant::now())
+    }
+    fn take_at(&mut self, n: f64, now: Instant) -> bool {
+        self.tokens = (self.tokens
+            + now.saturating_duration_since(self.at).as_secs_f64() * self.rate)
+            .min(self.cap);
         self.at = now;
-        if self.tokens >= n as f64 {
-            self.tokens -= n as f64;
+        if self.tokens >= n {
+            self.tokens -= n;
             true
         } else {
             false
         }
+    }
+    /// Refilled to the cap by `now`: equivalent to having no state at all.
+    fn is_full_at(&self, now: Instant) -> bool {
+        self.tokens + now.saturating_duration_since(self.at).as_secs_f64() * self.rate >= self.cap
+    }
+}
+
+/// Main-port admission: a token bucket per source IP plus a global one. The per-source
+/// table is bounded; entries that have refilled are pruned. If it is still full (a flood of
+/// spoofed sources, each sending once), new sources are checked against the global bucket
+/// only, which is what bounds a spread-out reflection anyway.
+struct SourceLimiter {
+    rate: f64,
+    burst: f64,
+    sources: HashMap<IpAddr, Bucket>,
+    global: Bucket,
+    last_prune: Instant,
+}
+
+impl SourceLimiter {
+    const MAX_SOURCES: usize = 100_000;
+    const PRUNE_EVERY: Duration = Duration::from_secs(10);
+
+    fn new(cfg: &RelayConfig) -> Self {
+        let now = Instant::now();
+        Self {
+            rate: cfg.per_source_rps,
+            burst: cfg.per_source_burst.max(1.0),
+            sources: HashMap::new(),
+            global: Bucket::per_second(cfg.main_reply_rps, cfg.main_reply_rps.max(1.0), now),
+            last_prune: now,
+        }
+    }
+
+    fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if now.saturating_duration_since(self.last_prune) >= Self::PRUNE_EVERY
+            || self.sources.len() >= Self::MAX_SOURCES
+        {
+            self.sources.retain(|_, b| !b.is_full_at(now));
+            self.last_prune = now;
+        }
+        use std::collections::hash_map::Entry;
+        let room = self.sources.len() < Self::MAX_SOURCES;
+        let per_source = match self.sources.entry(ip) {
+            Entry::Occupied(mut e) => e.get_mut().take_at(1.0, now),
+            Entry::Vacant(v) if room => {
+                let mut b = Bucket::per_second(self.rate, self.burst, now);
+                let ok = b.take_at(1.0, now);
+                v.insert(b);
+                ok
+            }
+            Entry::Vacant(_) => true,
+        };
+        per_source && self.global.take_at(1.0, now)
     }
 }
 
@@ -379,6 +469,58 @@ mod tests {
             let p = s.local_addr().unwrap().port();
             assert!((47900..=47909).contains(&p), "{p}");
         }
+    }
+
+    #[test]
+    fn source_limiter_caps_each_source_and_the_total() {
+        let mut cfg = RelayConfig::new("127.0.0.1:0".parse().unwrap(), b"k".to_vec());
+        cfg.per_source_rps = 10.0;
+        cfg.per_source_burst = 20.0;
+        cfg.main_reply_rps = 50.0;
+        let mut l = SourceLimiter::new(&cfg);
+        let t0 = Instant::now();
+        let victim: IpAddr = "198.51.100.1".parse().unwrap();
+        // A burst from one source: 20 answered, the rest dropped.
+        let ok = (0..100).filter(|_| l.allow(victim, t0)).count();
+        assert_eq!(ok, 20);
+        // One second later it has 10 more.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!((0..100).filter(|_| l.allow(victim, t1)).count(), 10);
+        // Many sources at once: each is within its own limit, but the global bucket (50/s,
+        // burst 50; refilled to 50 by now) binds.
+        let t2 = t1 + Duration::from_millis(400);
+        let spread = (0..200u32)
+            .filter(|i| l.allow(IpAddr::from([203, 0, 113, (*i % 250) as u8]), t2))
+            .count();
+        assert_eq!(spread, 50);
+        // Idle sources are forgotten.
+        let later = t2 + Duration::from_secs(60);
+        l.allow(victim, later);
+        assert_eq!(l.sources.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn main_port_stops_answering_a_flooding_source() {
+        let mut cfg = RelayConfig::new("127.0.0.1:0".parse().unwrap(), b"k".to_vec());
+        cfg.per_source_rps = 1.0;
+        cfg.per_source_burst = 5.0;
+        let (relay, stats, _h) = spawn(cfg).await.unwrap();
+        let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for i in 0..20u8 {
+            s.send_to(&stun::binding_request(&[i; 12]), relay)
+                .await
+                .unwrap();
+        }
+        let mut answers = 0;
+        while recv(&s).await.is_some() {
+            answers += 1;
+        }
+        assert_eq!(answers, 5);
+        assert_eq!(stats.rate_limited.load(Ordering::Relaxed), 15);
+        // Garbage is ignored without touching the limiter.
+        s.send_to(b"junk", relay).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(stats.rate_limited.load(Ordering::Relaxed), 15);
     }
 
     #[test]

@@ -40,6 +40,51 @@ pub struct ControlPlaneStatus {
     pub connected: bool,
     pub last_heartbeat_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    /// The signed-in account's name.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Signed in with an account that a join code created for this device, before sign-up
+    /// existed (no real email or password yet).
+    #[serde(default)]
+    pub device_account: bool,
+    /// The session ended on the control plane (expired, signed out elsewhere, password
+    /// changed): the owner signs in again. The device stays registered.
+    #[serde(default)]
+    pub session_expired: bool,
+    /// The account last signed in on this device (fills in the sign-in form).
+    #[serde(default)]
+    pub last_email: Option<String>,
+}
+
+/// Sign in or create an account (ADR-0019). The group host is the one in `join_code`, or
+/// the one this device used last. A join code's invite also joins its group and shares
+/// this computer there with modest limits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountAuthRequest {
+    pub mode: AuthMode,
+    #[serde(default)]
+    pub join_code: Option<String>,
+    pub email: String,
+    pub password: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub share_gpu: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    Login,
+    Register,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountAuthResponse {
+    pub account_email: String,
+    pub display_name: String,
+    /// The group the join code's invite joined.
+    pub room: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +124,10 @@ pub struct SignInRequest {
     pub create_account: bool,
     #[serde(default)]
     pub display_name: Option<String>,
+    /// Hex prefix (32-64 chars) of the control plane's TLS key fingerprint, for a control
+    /// plane without a public certificate (from a join code, ADR-0018).
+    #[serde(default)]
+    pub control_plane_pin: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

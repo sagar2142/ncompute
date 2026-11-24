@@ -6,6 +6,11 @@
 //! Ownership moves only at `OwnershipTransferred`, as a compare-and-set on the job's
 //! execution epoch. Before that point the source still holds the lease (paused at its
 //! checkpoint), so any failure rolls back by resuming the source: **no progress is lost**.
+//!
+//! `DestPreparing` (pre-warming) starts the destination sandbox before the source is asked
+//! to checkpoint: container start, imports and model construction happen while the source
+//! still runs, and the workload then waits in `restore()` for the checkpoint. The source
+//! pauses only once the destination is warm, which takes cold start out of the interruption.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -17,6 +22,7 @@ pub enum State {
     Authorized,
     DestValidated,
     DestReserved,
+    DestPreparing,
     Checkpointing,
     Transferring,
     Verifying,
@@ -31,11 +37,12 @@ pub enum State {
 }
 
 impl State {
-    pub const ALL: [State; 15] = [
+    pub const ALL: [State; 16] = [
         State::Requested,
         State::Authorized,
         State::DestValidated,
         State::DestReserved,
+        State::DestPreparing,
         State::Checkpointing,
         State::Transferring,
         State::Verifying,
@@ -55,6 +62,7 @@ impl State {
             State::Authorized => "AUTHORIZED",
             State::DestValidated => "DEST_VALIDATED",
             State::DestReserved => "DEST_RESERVED",
+            State::DestPreparing => "DEST_PREPARING",
             State::Checkpointing => "CHECKPOINTING",
             State::Transferring => "TRANSFERRING",
             State::Verifying => "VERIFYING",
@@ -77,6 +85,18 @@ impl State {
         matches!(self, State::Completed | State::RolledBack)
     }
 
+    /// The source has been asked to checkpoint and pause (and must be resumed on rollback).
+    pub fn source_paused(self) -> bool {
+        matches!(
+            self,
+            State::Checkpointing
+                | State::Transferring
+                | State::Verifying
+                | State::Restoring
+                | State::DestReady
+        )
+    }
+
     /// Ownership has moved to the destination (the source is fenced).
     pub fn ownership_moved(self) -> bool {
         matches!(
@@ -92,7 +112,8 @@ impl State {
             Requested => Authorized,
             Authorized => DestValidated,
             DestValidated => DestReserved,
-            DestReserved => Checkpointing,
+            DestReserved => DestPreparing,
+            DestPreparing => Checkpointing,
             Checkpointing => Transferring,
             Transferring => Verifying,
             Verifying => Restoring,
@@ -167,7 +188,8 @@ mod tests {
             steps.push(s);
         }
         assert_eq!(s, State::Completed);
-        assert_eq!(steps.len(), 13);
+        assert_eq!(steps.len(), 14);
+        assert!(!State::DestPreparing.source_paused() && State::Checkpointing.source_paused());
     }
 
     #[test]

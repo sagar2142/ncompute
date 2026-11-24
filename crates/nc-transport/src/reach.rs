@@ -207,6 +207,41 @@ impl Fabric {
         Ok(())
     }
 
+    /// While `peer` is reached through the relay, try its direct candidates once (the dialer
+    /// side; the other side keeps punching). On success the direct connection replaces the
+    /// relayed one, which closes after [`crate::SUPERSEDED_GRACE`]. Returns whether the
+    /// peer is now reached directly.
+    pub async fn try_direct(self: &Arc<Self>, peer: &PeerInfo) -> Result<bool, TransportError> {
+        let Some(session) = self.relay_path(peer.device_id) else {
+            return Ok(self.is_connected(peer.device_id));
+        };
+        if !self.should_dial(peer.device_id) {
+            return Ok(false);
+        }
+        let direct = PeerInfo {
+            candidates: peer
+                .candidates
+                .iter()
+                .copied()
+                .filter(|c| *c != session)
+                .collect(),
+            ..peer.clone()
+        };
+        if direct.candidates.is_empty() || !self.dialing.lock().insert(peer.device_id) {
+            return Ok(false);
+        }
+        let r = self.dial(&direct).await;
+        self.dialing.lock().remove(&peer.device_id);
+        match r {
+            Ok(()) => {
+                tracing::info!(peer = %peer.device_id, addr = ?self.peer_addr(peer.device_id), "relayed peer upgraded to a direct path");
+                Ok(true)
+            }
+            Err(TransportError::Timeout | TransportError::Unreachable(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The relay session address used for this peer, if it is reached through a relay.
     pub fn relay_path(&self, peer: DeviceId) -> Option<SocketAddr> {
         let session = self.relay_paths.read().get(&peer).copied()?;

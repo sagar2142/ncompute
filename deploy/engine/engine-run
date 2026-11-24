@@ -1,0 +1,109 @@
+#!/bin/bash
+# Supervisor for the Ncompute engine (ADR-0017). The agent starts it as
+#
+#   wsl.exe -d ncompute-engine -u root -e /opt/ncompute/engine-run
+#
+# and writes the start parameters on stdin, in sections:
+#
+#   -----NCOMPUTE ca.pem-----    CA that signed the agent's client certificate
+#   -----NCOMPUTE cert.pem-----  this engine's server certificate (127.0.0.1)
+#   -----NCOMPUTE key.pem-----   its private key
+#   -----NCOMPUTE port-----      TCP port for the engine API on 127.0.0.1
+#   -----NCOMPUTE work-----      the agent's job folder (a Windows path)
+#   -----NCOMPUTE end-----
+#
+# All of it is fresh for every start and never touches a disk here (tmpfs). The engine API
+# accepts only TLS clients holding a certificate from that CA, which only the agent has.
+# Keeping stdin open keeps the engine running: when the agent exits, stdin closes and the
+# engine stops (containers are stopped with it).
+set -euo pipefail
+umask 077
+
+run=/run/ncompute
+sec=$run/secrets
+mkdir -p "$run"
+if ! mountpoint -q "$sec"; then
+  mkdir -p "$sec"
+  mount -t tmpfs -o mode=0700,size=1m,noexec,nosuid,nodev tmpfs "$sec"
+fi
+rm -f "$sec"/*
+
+section=""
+while IFS= read -r line; do
+  line="${line%$'\r'}"
+  case "$line" in
+    "-----NCOMPUTE "*"-----")
+      name="${line#-----NCOMPUTE }"
+      name="${name%-----}"
+      [ "$name" = end ] && break
+      case "$name" in
+        ca.pem | cert.pem | key.pem | port | work) section="$name"; : >"$sec/$section" ;;
+        *) echo "NCOMPUTE-ENGINE FAILED unknown section" ; exit 2 ;;
+      esac
+      ;;
+    *) [ -n "$section" ] && printf '%s\n' "$line" >>"$sec/$section" ;;
+  esac
+done
+for f in ca.pem cert.pem key.pem port work; do
+  [ -s "$sec/$f" ] || { echo "NCOMPUTE-ENGINE FAILED missing $f"; exit 2; }
+done
+port="$(head -n1 "$sec/port")"
+work="$(head -n1 "$sec/work")"
+case "$port" in *[!0-9]* | '') echo "NCOMPUTE-ENGINE FAILED bad port"; exit 2 ;; esac
+
+# Only the agent's job folder from Windows is visible here, nothing else (wsl.conf turns
+# the drive automount off).
+mkdir -p /nc-work
+if mountpoint -q /nc-work; then umount /nc-work || umount -l /nc-work; fi
+if ! mount -t drvfs "$work" /nc-work -o uid=0,gid=0,umask=000,fmask=000,dmask=000; then
+  echo "NCOMPUTE-ENGINE FAILED could not mount the job folder"
+  exit 1
+fi
+
+# GPU: WSL exposes the Windows driver through /dev/dxg and /usr/lib/wsl/lib. Describe it
+# to the engine as a CDI device (nvidia.com/gpu=all).
+gpu=0
+if [ -e /dev/dxg ] && [ -e /usr/lib/wsl/lib/libnvidia-ml.so.1 ]; then
+  if nvidia-ctk cdi generate --mode=wsl --output=/etc/cdi/nvidia.yaml >/dev/null 2>&1; then
+    gpu=1
+  fi
+fi
+[ "$gpu" = 1 ] || rm -f /etc/cdi/nvidia.yaml
+
+# A stale socket or pid file from an unclean stop would block dockerd.
+rm -f /run/ncompute/docker.sock /run/ncompute/dockerd.pid
+
+dockerd --config-file /opt/ncompute/daemon.json \
+  -H "tcp://127.0.0.1:$port" --tlsverify \
+  --tlscacert "$sec/ca.pem" --tlscert "$sec/cert.pem" --tlskey "$sec/key.pem" \
+  -H unix:///run/ncompute/docker.sock 2>&1 &
+dpid=$!
+
+for _ in $(seq 1 240); do
+  [ -S /run/ncompute/docker.sock ] && break
+  if ! kill -0 "$dpid" 2>/dev/null; then
+    echo "NCOMPUTE-ENGINE FAILED dockerd exited"
+    exit 1
+  fi
+  sleep 0.25
+done
+echo "NCOMPUTE-ENGINE READY gpu=$gpu version=$(cat /opt/ncompute/VERSION)"
+
+# Background jobs get /dev/null as stdin in scripts, so hand the agent's pipe over as fd 3.
+exec 3<&0
+cat <&3 >/dev/null &
+cpid=$!
+wait -n "$dpid" "$cpid" || true
+
+echo "NCOMPUTE-ENGINE STOPPING"
+kill -TERM "$dpid" 2>/dev/null || true
+for _ in $(seq 1 60); do
+  kill -0 "$dpid" 2>/dev/null || break
+  sleep 0.25
+done
+kill -KILL "$dpid" 2>/dev/null || true
+kill "$cpid" 2>/dev/null || true
+umount /nc-work 2>/dev/null || umount -l /nc-work 2>/dev/null || true
+rm -f "$sec"/*
+umount "$sec" 2>/dev/null || true
+echo "NCOMPUTE-ENGINE STOPPED"

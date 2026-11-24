@@ -6,13 +6,21 @@
 //! - `--cap-drop=ALL`, `no-new-privileges`, read-only root filesystem, non-root user
 //! - CPU (`NanoCpus`), memory (no swap), and PID limits
 //! - `--init` (tini) as PID 1 so signals reach the workload
-//! - network disabled unless explicitly allowed by the owner's policy
+//! - no network unless the owner allows it, and then only through the egress proxy
+//!   ([`egress`]): public HTTP(S), never the owner's LAN, this host or metadata addresses
 //! - the only host mounts are the per-job workspace directories under the agent's data
 //!   directory: `/nc/in` (read-only), `/nc/out`, `/nc/ckpt`, `/nc/control` (read-only)
 //!
-//! On Windows (Docker Desktop) the engine runs inside the WSL2 VM, so a container escape
-//! still lands in a VM rather than on the Windows host.
+//! On Windows the engine runs inside the WSL2 VM, so a container escape still lands in a VM
+//! rather than on the Windows host. Two engines are supported ([`Endpoint`]):
+//!
+//! - the **Ncompute engine** (ADR-0017): a private WSL2 distro the desktop app installs,
+//!   reached over mutual TLS on 127.0.0.1 with per-start certificates. Job folders cross
+//!   into it through one mount ([`EngineLayout::path_map`]); GPUs are CDI devices.
+//! - the **local Docker engine** (Docker Desktop, or Docker Engine on Linux): development
+//!   and CI.
 
+pub mod egress;
 pub mod protocol;
 
 use bollard::Docker;
@@ -23,11 +31,13 @@ use bollard::container::{
 };
 use bollard::image::CreateImageOptions;
 use bollard::models::{DeviceRequest, HostConfig, Mount, MountTypeEnum};
+pub use egress::{EGRESS_IMAGE, NetworkAccess};
 use futures::StreamExt;
 pub use protocol::{TaskEvent, WorkloadEvent, parse_line};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub const LABEL_MANAGED: &str = "com.ncompute.managed";
@@ -38,6 +48,9 @@ pub const LABEL_EPOCH: &str = "com.ncompute.epoch";
 pub const LABEL_OWNER: &str = "com.ncompute.owner";
 /// UID:GID the workload runs as (nobody).
 pub const SANDBOX_USER: &str = "65534:65534";
+/// Image label: the bundled SDK waits in `restore()` when started as a pre-warmed migration
+/// destination (`NC_RESTORE_WAIT`). Images without it are migrated cold.
+pub const LABEL_PREWARM: &str = "com.ncompute.prewarm";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
@@ -77,7 +90,7 @@ pub struct SandboxSpec {
     pub pids_limit: i64,
     /// GPU UUID to expose, if the job was granted one.
     pub gpu_uuid: Option<String>,
-    pub network: bool,
+    pub network: NetworkAccess,
     /// Host directory that holds `in/`, `out/`, `ckpt/`, `control/`.
     pub workspace: PathBuf,
     /// Owner label value (the agent's device fingerprint).
@@ -135,29 +148,113 @@ pub struct RunningTask {
     pub events: mpsc::Receiver<TaskEvent>,
 }
 
+/// Where the engine API is.
 #[derive(Debug, Clone)]
-pub struct Sandbox {
-    docker: Docker,
+pub enum Endpoint {
+    /// The local Docker engine (Docker Desktop's named pipe, or the unix socket).
+    LocalDefault,
+    /// An engine reached over mutual TLS: the Ncompute engine (ADR-0017). `addr` is
+    /// `127.0.0.1:<port>`; the certificate files are the agent's per-start client identity
+    /// and the CA that signed the engine's server certificate.
+    Tls {
+        addr: String,
+        client_key: PathBuf,
+        client_cert: PathBuf,
+        ca: PathBuf,
+    },
 }
 
-fn mount(source: &Path, target: &str, read_only: bool) -> Mount {
-    Mount {
-        target: Some(target.to_string()),
-        source: Some(source.to_string_lossy().into_owned()),
-        typ: Some(MountTypeEnum::BIND),
-        read_only: Some(read_only),
-        ..Default::default()
+/// How the engine sees this host.
+#[derive(Debug, Clone, Default)]
+pub struct EngineLayout {
+    /// Host directory -> its path inside the engine. Job workspaces must live under it (the
+    /// Ncompute engine sees only this one host folder). `None`: host paths are used as-is.
+    pub path_map: Option<(PathBuf, String)>,
+    /// GPUs are requested as the CDI device `nvidia.com/gpu=all` (and narrowed to the
+    /// granted GPU with `CUDA_VISIBLE_DEVICES`) instead of the `--gpus` device request.
+    pub gpu_cdi: bool,
+}
+
+impl EngineLayout {
+    /// The engine-side path of a host path.
+    pub fn engine_path(&self, host: &Path) -> Result<String, ExecError> {
+        let Some((root, inside)) = &self.path_map else {
+            return Ok(host.to_string_lossy().into_owned());
+        };
+        let rel = host.strip_prefix(root).map_err(|_| {
+            ExecError::Invalid(format!(
+                "{} is outside the folder the engine can see",
+                host.display()
+            ))
+        })?;
+        let mut out = inside.trim_end_matches('/').to_string();
+        for c in rel.components() {
+            match c {
+                std::path::Component::Normal(p) => {
+                    out.push('/');
+                    out.push_str(&p.to_string_lossy());
+                }
+                _ => return Err(ExecError::Invalid("unexpected path component".into())),
+            }
+        }
+        Ok(out)
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct Sandbox {
+    docker: Docker,
+    layout: EngineLayout,
+    /// Serializes egress proxy (re)creation and job network setup.
+    egress_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
 impl Sandbox {
+    /// The local Docker engine (development, CI, and devices without the Ncompute engine).
     pub async fn connect() -> Result<Self, ExecError> {
-        let docker = Docker::connect_with_local_defaults()?;
+        Self::connect_to(&Endpoint::LocalDefault, EngineLayout::default()).await
+    }
+
+    pub async fn connect_to(endpoint: &Endpoint, layout: EngineLayout) -> Result<Self, ExecError> {
+        let docker = match endpoint {
+            Endpoint::LocalDefault => Docker::connect_with_local_defaults()?,
+            Endpoint::Tls {
+                addr,
+                client_key,
+                client_cert,
+                ca,
+            } => Docker::connect_with_ssl(
+                addr,
+                client_key,
+                client_cert,
+                ca,
+                120,
+                bollard::API_DEFAULT_VERSION,
+            )?,
+        };
         docker
             .ping()
             .await
             .map_err(|e| ExecError::Unavailable(e.to_string()))?;
-        Ok(Self { docker })
+        Ok(Self {
+            docker,
+            layout,
+            egress_lock: Arc::new(tokio::sync::Mutex::new(())),
+        })
+    }
+
+    pub fn layout(&self) -> &EngineLayout {
+        &self.layout
+    }
+
+    fn mount(&self, source: &Path, target: &str, read_only: bool) -> Result<Mount, ExecError> {
+        Ok(Mount {
+            target: Some(target.to_string()),
+            source: Some(self.layout.engine_path(source)?),
+            typ: Some(MountTypeEnum::BIND),
+            read_only: Some(read_only),
+            ..Default::default()
+        })
     }
 
     pub async fn info(&self) -> Result<EngineInfo, ExecError> {
@@ -177,12 +274,24 @@ impl Sandbox {
             kernel: i.kernel_version,
             cpus: i.ncpu,
             memory_bytes: i.mem_total,
-            gpu_capable: runtimes_nvidia || desktop,
+            gpu_capable: runtimes_nvidia || desktop || self.layout.gpu_cdi,
         })
     }
 
     pub async fn has_image(&self, image: &str) -> bool {
         self.docker.inspect_image(image).await.is_ok()
+    }
+
+    /// A label of a local image (`None` if the image or the label is missing).
+    pub async fn image_label(&self, image: &str, key: &str) -> Option<String> {
+        self.docker
+            .inspect_image(image)
+            .await
+            .ok()?
+            .config?
+            .labels?
+            .get(key)
+            .cloned()
     }
 
     /// Pull an image (callers must check the owner's allow-list first).
@@ -204,6 +313,27 @@ impl Sandbox {
     /// Create and start a hardened container, then stream its output as events.
     pub async fn launch(&self, spec: &SandboxSpec) -> Result<RunningTask, ExecError> {
         spec.validate()?;
+        let net = match &spec.network {
+            NetworkAccess::None => None,
+            NetworkAccess::Proxied { allow } => Some(
+                self.prepare_job_network(&spec.owner, &spec.name, &spec.job_id, allow)
+                    .await?,
+            ),
+        };
+        let r = self.launch_on(spec, net.as_deref()).await;
+        if r.is_err()
+            && let Some(n) = &net
+        {
+            self.remove_job_network(&spec.owner, n).await;
+        }
+        r
+    }
+
+    async fn launch_on(
+        &self,
+        spec: &SandboxSpec,
+        net: Option<&str>,
+    ) -> Result<RunningTask, ExecError> {
         let ws = &spec.workspace;
         let mut labels = HashMap::new();
         labels.insert(LABEL_MANAGED.to_string(), "true".to_string());
@@ -213,6 +343,15 @@ impl Sandbox {
         let mut env: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
         env.push(format!("NC_JOB_ID={}", spec.job_id));
         env.push(format!("NC_EPOCH={}", spec.epoch));
+        if net.is_some() {
+            env.extend(egress::proxy_env());
+        }
+        if self.layout.gpu_cdi
+            && let Some(u) = &spec.gpu_uuid
+        {
+            // The CDI device exposes every GPU WSL knows; CUDA sees only the granted one.
+            env.push(format!("CUDA_VISIBLE_DEVICES={u}"));
+        }
         let mut tmpfs = HashMap::new();
         tmpfs.insert(
             "/tmp".to_string(),
@@ -229,22 +368,26 @@ impl Sandbox {
             readonly_rootfs: Some(true),
             init: Some(true),
             tmpfs: Some(tmpfs),
-            network_mode: Some(if spec.network {
-                "bridge".into()
-            } else {
-                "none".into()
-            }),
+            network_mode: Some(net.unwrap_or("none").to_string()),
             mounts: Some(vec![
-                mount(&ws.join("in"), "/nc/in", true),
-                mount(&ws.join("out"), "/nc/out", false),
-                mount(&ws.join("ckpt"), "/nc/ckpt", false),
-                mount(&ws.join("control"), "/nc/control", true),
+                self.mount(&ws.join("in"), "/nc/in", true)?,
+                self.mount(&ws.join("out"), "/nc/out", false)?,
+                self.mount(&ws.join("ckpt"), "/nc/ckpt", false)?,
+                self.mount(&ws.join("control"), "/nc/control", true)?,
             ]),
             device_requests: spec.gpu_uuid.as_ref().map(|u| {
-                vec![DeviceRequest {
-                    device_ids: Some(vec![u.clone()]),
-                    capabilities: Some(vec![vec!["gpu".into()]]),
-                    ..Default::default()
+                vec![if self.layout.gpu_cdi {
+                    DeviceRequest {
+                        driver: Some("cdi".into()),
+                        device_ids: Some(vec!["nvidia.com/gpu=all".into()]),
+                        ..Default::default()
+                    }
+                } else {
+                    DeviceRequest {
+                        device_ids: Some(vec![u.clone()]),
+                        capabilities: Some(vec![vec!["gpu".into()]]),
+                        ..Default::default()
+                    }
                 }]
             }),
             ..Default::default()
@@ -256,7 +399,7 @@ impl Sandbox {
             labels: Some(labels),
             user: Some(SANDBOX_USER.into()),
             working_dir: Some("/nc/out".into()),
-            network_disabled: Some(!spec.network),
+            network_disabled: Some(net.is_none()),
             host_config: Some(host),
             ..Default::default()
         };
@@ -355,7 +498,19 @@ impl Sandbox {
         Ok(())
     }
 
+    /// Remove a container (forcefully) and its job network, if it had one.
     pub async fn remove(&self, id: &str) -> Result<(), ExecError> {
+        let job_net = self
+            .docker
+            .inspect_container(id, None::<InspectContainerOptions>)
+            .await
+            .ok()
+            .and_then(|c| {
+                let name = c.name?.trim_start_matches('/').to_string();
+                let owner = c.config?.labels?.get(LABEL_OWNER).cloned()?;
+                let mode = c.host_config?.network_mode?;
+                (mode == egress::job_network_name(&name)).then_some((owner, mode))
+            });
         self.docker
             .remove_container(
                 id,
@@ -366,6 +521,9 @@ impl Sandbox {
                 }),
             )
             .await?;
+        if let Some((owner, net)) = job_net {
+            self.remove_job_network(&owner, &net).await;
+        }
         Ok(())
     }
 
@@ -401,6 +559,59 @@ impl Sandbox {
             cpu_millicores,
             memory_bytes: st.memory_stats.usage.unwrap_or(0),
         })
+    }
+
+    /// The local image id (`sha256:...`) of a reference, if present.
+    pub async fn image_id(&self, image: &str) -> Option<String> {
+        self.docker.inspect_image(image).await.ok()?.id
+    }
+
+    /// Write `docker save` of one image to `dest`. Returns the bytes written.
+    pub async fn export_image(&self, image: &str, dest: &Path) -> Result<u64, ExecError> {
+        use tokio::io::AsyncWriteExt;
+        let mut f = tokio::fs::File::create(dest).await?;
+        let mut s = self.docker.export_image(image);
+        let mut n = 0u64;
+        while let Some(chunk) = s.next().await {
+            let chunk = chunk?;
+            n += chunk.len() as u64;
+            f.write_all(&chunk).await?;
+        }
+        f.flush().await?;
+        Ok(n)
+    }
+
+    /// `docker load` an image archive from a file (streamed, never fully in memory).
+    pub async fn load_image(&self, src: &Path) -> Result<(), ExecError> {
+        use bollard::image::ImportImageOptions;
+        let f = tokio::fs::File::open(src).await?;
+        let body = tokio_util::io::ReaderStream::with_capacity(f, 1 << 20)
+            .filter_map(|r| async move { r.ok() });
+        let mut s = self
+            .docker
+            .import_image_stream(ImportImageOptions { quiet: true }, body, None);
+        while let Some(r) = s.next().await {
+            let info = r?;
+            if let Some(e) = info.error {
+                return Err(ExecError::Invalid(format!("image load: {e}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove an image (used when a loaded image fails verification).
+    pub async fn remove_image(&self, image: &str) -> Result<(), ExecError> {
+        self.docker
+            .remove_image(
+                image,
+                Some(bollard::image::RemoveImageOptions {
+                    force: true,
+                    noprune: false,
+                }),
+                None,
+            )
+            .await?;
+        Ok(())
     }
 
     /// All containers this agent created (for crash recovery / reconciliation).

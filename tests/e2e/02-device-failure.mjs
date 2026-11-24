@@ -6,11 +6,11 @@
 import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { agent, A_DIR, B_DIR, follow, sleep, spec } from "./agent.mjs";
+import { A_DIR, agent, B_DIR, B_NAME, follow, killPid, sleep, spec } from "./agent.mjs";
 
 const A = agent(A_DIR);
 const room = (await A.get("/v1/rooms"))[0];
-const bId = room.devices.find((d) => d.name === "agent-b").id;
+const bId = room.devices.find((d) => d.name === B_NAME).id;
 
 const script = `
 import ncompute, time
@@ -33,9 +33,9 @@ let overlap = false;
 await follow(A, job.id, {
   timeoutMs: 240000,
   onTick: async (j) => {
-    if (!killedAt && j.state === "RUNNING" && j.lease_holder_name === "agent-b" && (j.progress?.fraction ?? 0) >= 0.2) {
+    if (!killedAt && j.state === "RUNNING" && j.lease_holder_name === B_NAME && (j.progress?.fraction ?? 0) >= 0.2) {
       const pid = JSON.parse(readFileSync(join(B_DIR, "agent.json"), "utf8")).pid;
-      execSync(`taskkill /F /PID ${pid}`);
+      killPid(pid);
       killedAt = Date.now();
       console.log(`  ${rel()}  KILLED agent-b (pid ${pid}) at progress ${(j.progress.fraction * 100).toFixed(0)}%`);
     }

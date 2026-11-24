@@ -304,3 +304,56 @@ pub async fn detach_device(
     tx.commit().await?;
     view(&s, id, &user).await.map(Json)
 }
+
+/// Remove a member: room managers remove anyone but the owner; a member may leave. The
+/// member's computers leave the room with them; their running jobs continue elsewhere.
+pub async fn remove_member(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+    Path((id, account_id)): Path<(uuid::Uuid, uuid::Uuid)>,
+) -> Result<axum::http::StatusCode, AppError> {
+    let role = require_role(&s, id, &user, false).await?;
+    let leaving = account_id == user.account_id.0;
+    if !leaving && !role.can_manage() {
+        return Err(AppError::forbidden(
+            "only the group owner or an admin can remove members",
+        ));
+    }
+    let target = role_in(&s, id, AccountId(account_id))
+        .await?
+        .ok_or_else(|| AppError::not_found("not a member of this group"))?;
+    if target == RoomRole::Owner {
+        return Err(AppError::conflict("the group owner cannot be removed"));
+    }
+    let mut tx = s.pool.begin().await?;
+    sqlx::query(
+        "DELETE FROM room_devices WHERE room_id = $1
+         AND device_id IN (SELECT id FROM devices WHERE owner_id = $2)",
+    )
+    .bind(id)
+    .bind(account_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM room_members WHERE room_id = $1 AND account_id = $2")
+        .bind(id)
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
+    audit::append_tx(
+        &mut tx,
+        Event {
+            actor_account: Some(user.account_id),
+            actor_device: None,
+            action: if leaving {
+                "room.leave"
+            } else {
+                "room.remove_member"
+            },
+            target: Some(format!("room:{id}")),
+            detail: serde_json::json!({ "account": account_id }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}

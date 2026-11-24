@@ -1,5 +1,7 @@
-# Worker images only need the Python SDK. Keep build context tiny (target/ is many GB).
+# Worker images only need the Python SDK; the egress proxy only its script. Keep build
+# context tiny (target/ is many GB).
 *
 !python/ncompute-sdk/**
+!deploy/docker/egress-proxy/nc_egress.py
 python/**/__pycache__
 python/**/*.egg-info

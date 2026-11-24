@@ -26,6 +26,7 @@ async fn heartbeat(http: &reqwest::Client, base: &str, d: &common::Device) -> He
         policy: nc_core::policy::SharingPolicy::default(),
         summary: TelemetrySummary::default(),
         candidates: vec!["198.51.100.7:47620".into()],
+        dropped_checkpoints: vec![],
     };
     http.post(format!("{base}/v1/devices/{}/heartbeat", d.id))
         .bearer_auth(&d.token)

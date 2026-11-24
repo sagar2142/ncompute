@@ -23,6 +23,25 @@ pub struct LoginRequest {
     pub password: String,
 }
 
+/// Change the signed-in account's password. Other sessions of the account end.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+/// Give an account that a join code created for a device (`…@devices.ncompute.invalid`)
+/// a real email address, name and password.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimAccountRequest {
+    pub email: String,
+    pub display_name: String,
+    pub password: String,
+}
+
+/// Domain of the accounts that join codes created before sign-up existed (ADR-0019).
+pub const DEVICE_ACCOUNT_DOMAIN: &str = "@devices.ncompute.invalid";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionResponse {
     pub account_id: AccountId,
@@ -91,6 +110,11 @@ pub struct DeviceHeartbeat {
     /// Externally reachable QUIC candidates (Phase 2).
     #[serde(default)]
     pub candidates: Vec<String>,
+    /// Checkpoint manifests (hex) from the last `retain` list that this device no longer
+    /// holds completely: evicted under the owner's storage cap, or lost. The control plane
+    /// stops treating the device as a holder of them.
+    #[serde(default)]
+    pub dropped_checkpoints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -154,6 +178,11 @@ pub struct HeartbeatResponse {
     /// STUN servers for address discovery (the relay answers STUN).
     #[serde(default)]
     pub stun: Vec<String>,
+    /// Checkpoint manifests (hex) this device is a registered holder of and should keep.
+    /// Anything else in its store may be garbage-collected after a grace period. `None`
+    /// (an older control plane) means: collect nothing.
+    #[serde(default)]
+    pub retain: Option<Vec<String>>,
 }
 
 /// A peer the device may connect to over the QUIC fabric.
@@ -353,6 +382,57 @@ pub struct JobView {
     pub checkpoints: Vec<CheckpointView>,
     #[serde(default)]
     pub migrations: Vec<MigrationView>,
+    /// Phase 5: `group` (a DISTRIBUTED job), `partition` / `reduce` (its stages), `single`.
+    #[serde(default)]
+    pub kind: nc_core::job::JobKind,
+    /// The group a partition or reduce job belongs to.
+    #[serde(default)]
+    pub parent_id: Option<JobId>,
+    /// 0-based partition index.
+    #[serde(default)]
+    pub partition: Option<u32>,
+    /// For a group: its stages, partitions first, in order.
+    #[serde(default)]
+    pub children: Vec<ChildJobView>,
+    /// Objects this job (or group) published.
+    #[serde(default)]
+    pub objects: Vec<ObjectView>,
+}
+
+/// A device publishes a named object its workload left in `/nc/out/objects/<name>`
+/// (`POST /v1/executions/{job}/{epoch}/objects`, fenced by epoch).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObjectRegistration {
+    pub name: String,
+    /// Hex BLAKE3 hash of the object's manifest in the publisher's store.
+    pub manifest_hash: String,
+    pub size_bytes: u64,
+}
+
+/// A published object (Phase 12).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObjectView {
+    pub id: uuid::Uuid,
+    /// The job (or group) it belongs to.
+    pub scope: JobId,
+    pub name: String,
+    pub manifest_hash: String,
+    pub size_bytes: u64,
+    /// Devices holding it, online first.
+    pub holders: Vec<DeviceId>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// One stage of a DISTRIBUTED job, as listed on its group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChildJobView {
+    pub id: JobId,
+    pub kind: nc_core::job::JobKind,
+    pub partition: Option<u32>,
+    pub state: JobState,
+    pub lease_holder_name: Option<String>,
+    pub fraction: Option<f64>,
+    pub error: Option<String>,
 }
 
 /// An execution grant delivered to a device (long-poll).
@@ -442,13 +522,29 @@ pub enum DeviceCommand {
         pause: bool,
         migration_id: Option<uuid::Uuid>,
     },
+    /// Pre-warm a migration destination: start the held sandbox now; the workload sets up
+    /// and waits in `restore()`. Acked once it waits. The checkpoint follows as
+    /// `PrepareRestore` for the same job.
+    Prewarm {
+        migration_id: uuid::Uuid,
+        job_id: JobId,
+        target_epoch: Epoch,
+        spec: Box<JobSpec>,
+        /// The destination's GPU for a GPU job (chosen by the scheduler).
+        #[serde(default)]
+        gpu_index: Option<u32>,
+    },
     /// Fetch + verify + restore a checkpoint into a held (paused) sandbox, then report ready.
+    /// Fills a pre-warmed sandbox of the same job if there is one.
     PrepareRestore {
         migration_id: uuid::Uuid,
         job_id: JobId,
         target_epoch: Epoch,
         spec: Box<JobSpec>,
         source: RestoreSource,
+        /// The destination's GPU for a GPU job (chosen by the scheduler).
+        #[serde(default)]
+        gpu_index: Option<u32>,
     },
     /// Continue execution: the source after a rolled-back migration, or the destination
     /// once it owns `epoch`.
@@ -461,6 +557,12 @@ pub enum DeviceCommand {
     AbortPrepare {
         job_id: JobId,
         migration_id: uuid::Uuid,
+    },
+    /// Keep a copy of a published object near this device (`pin`).
+    ReplicateObject {
+        object_id: uuid::Uuid,
+        manifest_hash: String,
+        holders: Vec<DeviceId>,
     },
     /// Keep a copy of a checkpoint (replication for recovery from unavailable devices).
     Replicate {
@@ -560,7 +662,7 @@ pub struct RebalanceDecisionView {
     pub job_name: String,
     pub source_device: DeviceId,
     pub source_name: String,
-    /// `sustained_throttling`, `predicted_critical`, `low_battery`.
+    /// `sustained_throttling`, `predicted_critical`, `low_battery`, `memory_pressure`, `imbalance`.
     pub trigger: String,
     /// `migrate` or `hold`.
     pub outcome: String,

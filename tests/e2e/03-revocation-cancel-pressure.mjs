@@ -5,12 +5,12 @@
 //  c) memory pressure (controlled fault injection on A) → A's admission closes →
 //     scheduler places new work on B instead, explaining why.
 import { execSync } from "node:child_process";
-import { agent, A_DIR, B_DIR, follow, sleep, spec, shareForTest } from "./agent.mjs";
+import { A_DIR, agent, B_DIR, B_NAME, follow, shareForTest, sleep, spec } from "./agent.mjs";
 
 const A = agent(A_DIR);
 const B = agent(B_DIR);
 const room = (await A.get("/v1/rooms"))[0];
-const bId = room.devices.find((d) => d.name === "agent-b").id;
+const bId = room.devices.find((d) => d.name === B_NAME).id;
 const loop = (n) => `
 import ncompute, time
 for i in range(${n}):
@@ -29,7 +29,7 @@ let revokedAt = null;
 let stoppedAt = null;
 await follow(A, j.id, {
   onTick: async (x) => {
-    if (!revokedAt && x.state === "RUNNING" && x.lease_holder_name === "agent-b" && (x.progress?.fraction ?? 0) > 0.1) {
+    if (!revokedAt && x.state === "RUNNING" && x.lease_holder_name === B_NAME && (x.progress?.fraction ?? 0) > 0.1) {
       const p = await B.get("/v1/sharing");
       await B.put("/v1/sharing", { ...p, enabled: false });
       revokedAt = Date.now();
@@ -65,7 +65,7 @@ await A.post("/v1/test/telemetry-override", { memory_available_bytes: Math.floor
 await sleep(7000); // let A's heartbeat report the closed admission
 j = await A.post(`/v1/rooms/${room.id}/jobs`, spec("under-pressure", loop(3)));
 const done = await follow(A, j.id);
-const why = done.decision.candidates.find((c) => c.name !== "agent-b");
+const why = done.decision.candidates.find((c) => c.name !== B_NAME);
 console.log(`  placed on ${done.executions.at(-1)?.device_name}; A filtered because: ${why?.rejections.join("; ")}`);
 await A.del("/v1/test/telemetry-override");
 const notes = await A.get("/v1/notifications");

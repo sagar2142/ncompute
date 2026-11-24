@@ -1,0 +1,16 @@
+{
+  "data-root": "/var/lib/ncompute/docker",
+  "exec-root": "/run/ncompute/docker",
+  "pidfile": "/run/ncompute/dockerd.pid",
+  "bip": "10.213.0.1/24",
+  "default-address-pools": [{ "base": "10.214.0.0/16", "size": 24 }],
+  "ip": "127.0.0.1",
+  "icc": false,
+  "userland-proxy": false,
+  "no-new-privileges": true,
+  "live-restore": false,
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "10m", "max-file": "2" },
+  "features": { "cdi": true, "containerd-snapshotter": true },
+  "cdi-spec-dirs": ["/etc/cdi"]
+}

@@ -1,8 +1,9 @@
 # System tests (multi-agent, real Docker, real control plane)
 
 These scripts drive real processes through the same local agent API the desktop app uses. They produced the
-results in `docs/benchmarks/phase-3-4.md` and `phase-7-8.md`. They run on one machine with 2–3 agents
-(separate identities, data dirs, accounts and ports) and need Docker plus the worker images.
+results in `docs/benchmarks/phase-3-4.md`, `phase-7-8.md`, `phase-10-11.md` and `hardening.md`. They run on one
+machine with 2–3 agents (separate identities, data dirs, accounts and ports) and need Docker plus the images.
+They never touch the real agent's data directory.
 
 ## Setup
 
@@ -10,16 +11,20 @@ results in `docs/benchmarks/phase-3-4.md` and `phase-7-8.md`. They run on one ma
 docker compose -f deploy/compose/dev.yml up -d postgres
 docker build -f deploy/docker/worker-python/Dockerfile  -t ncompute/worker-python:3.12-cpu .
 docker build -f deploy/docker/worker-pytorch/Dockerfile -t ncompute/worker-pytorch:2.5-cpu .
-cargo build -p nc-control-plane -p nc-agent
+docker build -f deploy/docker/egress-proxy/Dockerfile   -t ncompute/egress-proxy:1 .        # jobs with network access
+docker build -f deploy/docker/worker-pytorch-cuda/Dockerfile -t ncompute/worker-pytorch:2.5-cu121 .  # GPU scenario 16 (~8 GB)
 
-$env:NC_DATABASE_URL = "postgres://ncompute:ncompute@127.0.0.1:55432/ncompute"
-.\target\debug\nc-control-plane.exe --lease-ttl-s 15 --lease-grace-s 5          # short leases for tests
-.\target\debug\nc-agent.exe --quic-bind 127.0.0.1:47620 --enable-fault-injection  # agent A (default data dir)
-.\target\debug\nc-agent.exe --data-dir C:\dev\ncompute-e2e\agent-b --api-port 47611 --quic-bind 127.0.0.1:47621 --device-name agent-b
+. .\scripts\dev-env.ps1; .\scripts\e2e-up.ps1      # Linux/macOS: scripts/e2e-up.sh
+node tests\e2e\run-all.mjs                        # all scenarios, or one: node tests\e2e\05-migration.mjs
+.\scripts\e2e-up.ps1 -Down                         # stop
 ```
 
-Sign agent A in as the room owner and agent B as a second account. Join B to A's room and share both devices
-(the Compute rooms page, or the API as in `01-remote-run.mjs`).
+`e2e-up` builds the binaries, creates a fresh `nc_e2e` database, starts the control plane (15 s leases, 5 s
+grace) and agents A (`agent-a`, fault injection enabled) and B (`agent-b`) under `C:\dev\ncompute-e2e`
+(`/tmp/ncompute-e2e`), then runs `00-setup.mjs`: one account each, a room `e2e` with both devices shared.
+`run-all.mjs` passes the reference result of `05` to the scenarios that compare against it, restarts the
+control plane with rebalancer flags for `10`, and prints a summary (`NC_E2E_ONLY=05,13`, `NC_E2E_SKIP=10`).
+The same runs nightly in CI (`.github/workflows/nightly-e2e.yml`).
 
 | Script | Verifies |
 |---|---|
@@ -35,10 +40,19 @@ Sign agent A in as the room owner and agent B as a second account. Join B to A's
 | `10-auto-migration.mjs [<digest,loss>]` | SIMULATED sustained CPU throttling on A → the **rebalancer** migrates the job to B unasked; bitwise identical. Needs the control plane started with `--rebalance-interval-s 3 --throttle-sustain-s 15 --migration-budget-min-per-hour 10` (the default budget, 1 per hour for a single running job, holds a second run within the hour: "hourly automatic-migration budget used up") and agent A with `--enable-fault-injection` |
 | `11-drain.mjs <digest,loss> [a or b]` | a) owner revocation on A with no periodic checkpoints → final checkpoint in the 10 s window, resumes on B from it (not zero); b) SIMULATED CRITICAL on A → final checkpoint (last one measured < 5 s), resumes later than the periodic checkpoint. Both bitwise identical. Agent A needs `--enable-fault-injection` |
 | `12-links.mjs` | every sharing agent probes its peers; measured links (RTT, jitter, loss, throughput) reach the control plane through heartbeats |
+| `13-partition.mjs` | B reaches the control plane through a TCP proxy that is cut for 40 s while the control plane stays up: B stops its workload at its local lease deadline **before** the job is re-granted to A (no two writers); the job finishes under epoch 2 |
+| `14-cp-restart-migration.mjs <digest,loss>` | the control plane is killed 2 s into a migration and restarted 4 s later: the migration completes (durable commands, ack retries); bitwise identical |
+| `15-distributed-map.mjs` | Phase 5: Σx² split into 4 partitions over both agents plus a reduce stage; exact closed-form total, every element once, partitions in parallel |
+| `16-gpu-migration.mjs` | Phase 6: PyTorch training on the GPU (`TRAIN_DEVICE=cuda`, `worker-pytorch:2.5-cu121`), migrated mid-run; bitwise identical to an uninterrupted GPU run. Needs an NVIDIA GPU; `run-all` runs it with `NC_E2E_GPU=1` |
+| `17-objects.mjs` | Phase 12: two partitions on different agents publish 4 MiB objects; the reduce stage receives both (one over the network), read-only, byte-identical |
 
 `<digest,loss>` is the reference result printed by `05-migration.mjs`.
 
-Environment overrides: `NC_E2E_A_DIR`, `NC_E2E_B_DIR`, `NC_E2E_C_DIR`, `NC_E2E_CP_BIN`, `NC_E2E_CP_LOG`.
+Environment overrides: `NC_E2E_ROOT`, `NC_E2E_A_DIR`, `NC_E2E_B_DIR`, `NC_E2E_C_DIR`, `NC_E2E_B_NAME` (device
+name of B, default `agent-b`), `NC_E2E_CP_BIN`, `NC_E2E_CP_LOG`, `NC_E2E_CP_ARGS` (add `--tls-dir <dir>` for an
+HTTPS control plane), `NC_DATABASE_URL`. B can run on the Ncompute engine (`nc-agent --engine ncompute`, see
+`docs/benchmarks/engine.md`). Scenario `10` needs both agents HEALTHY: a laptop on battery
+reports power WARM, so run it plugged in (or skip it).
 
 ### Relay (NAT traversal) on one machine
 

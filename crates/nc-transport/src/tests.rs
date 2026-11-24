@@ -321,3 +321,136 @@ async fn relay_only_connection_is_end_to_end_pinned() {
     let err = a.fabric.relay_bind(&forged).await.unwrap_err().to_string();
     assert!(err.contains("signature"), "{err}");
 }
+
+#[tokio::test]
+async fn relayed_peer_upgrades_to_a_direct_path() {
+    let secret = b"relay-secret".to_vec();
+    let (relay, _stats, _h) = nc_relay::spawn(nc_relay::RelayConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        secret.clone(),
+    ))
+    .await
+    .unwrap();
+    let (a, b) = pair();
+    a.fabric.set_peers(std::slice::from_ref(&b.info));
+    b.fabric.set_peers(std::slice::from_ref(&a.info));
+    let sink = Arc::new(AtomicU64::new(0));
+    a.fabric.spawn_accept(Arc::new(RefuseHandler));
+    b.fabric.spawn_accept(Arc::new(Sink(sink.clone())));
+    // Start relayed (as when the direct path was not open yet).
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 300;
+    let ticket = |holder: &Node, peer: &Node| RelayTicket {
+        relay,
+        token: nc_relay::Ticket::new(holder.info.device_id, peer.info.device_id, exp).sign(&secret),
+    };
+    let wait = Duration::from_secs(10);
+    let (ta, tb) = (ticket(&a, &b), ticket(&b, &a));
+    let (ra, rb) = tokio::join!(
+        a.fabric.connect_relayed(&b.info, &ta, wait),
+        b.fabric.connect_relayed(&a.info, &tb, wait)
+    );
+    ra.unwrap();
+    rb.unwrap();
+    let session = a.fabric.relay_path(b.info.device_id).expect("relayed");
+    // The non-dialer never upgrades on its own; the dialer finds the direct path.
+    assert!(!b.fabric.try_direct(&a.info).await.unwrap());
+    assert!(a.fabric.try_direct(&b.info).await.unwrap());
+    assert_eq!(a.fabric.relay_path(b.info.device_id), None);
+    assert_eq!(
+        a.fabric.peer_addr(b.info.device_id),
+        Some(b.fabric.local_addr().unwrap())
+    );
+    assert_ne!(a.fabric.peer_addr(b.info.device_id), Some(session));
+    assert!(wait_connected(&b.fabric, a.info.device_id).await);
+    for _ in 0..50 {
+        if b.fabric.relay_path(a.info.device_id).is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        b.fabric.relay_path(a.info.device_id),
+        None,
+        "acceptor switched too"
+    );
+    let snap = a.fabric.snapshot();
+    assert!(snap.iter().all(|p| !p.relayed));
+    // Traffic now flows on the direct connection.
+    let (mut send, mut recv, _) = a
+        .fabric
+        .open(b.info.device_id, Channel::Artifact, priority::ARTIFACT)
+        .await
+        .unwrap();
+    send.write_all(&[1u8; 1024]).await.unwrap();
+    send.finish().unwrap();
+    let _: Envelope = read_msg(&mut recv).await.unwrap();
+    assert_eq!(sink.load(Ordering::Relaxed), 1024);
+    // Already direct: nothing to do.
+    assert!(a.fabric.try_direct(&b.info).await.unwrap());
+}
+
+/// Drive a TLS handshake between a client and a server config in memory.
+fn handshake(
+    client: rustls::ClientConfig,
+    server: rustls::ServerConfig,
+) -> Result<(), rustls::Error> {
+    use rustls::pki_types::ServerName;
+    let mut c = rustls::ClientConnection::new(
+        Arc::new(client),
+        ServerName::IpAddress(Ipv4Addr::new(192, 168, 1, 14).into()),
+    )?;
+    let mut s = rustls::ServerConnection::new(Arc::new(server))?;
+    for _ in 0..10 {
+        let mut buf = Vec::new();
+        while c.wants_write() {
+            c.write_tls(&mut buf).unwrap();
+        }
+        let mut rd = &buf[..];
+        while !rd.is_empty() {
+            s.read_tls(&mut rd).unwrap();
+        }
+        s.process_new_packets()?;
+        let mut buf = Vec::new();
+        while s.wants_write() {
+            s.write_tls(&mut buf).unwrap();
+        }
+        let mut rd = &buf[..];
+        while !rd.is_empty() {
+            c.read_tls(&mut rd).unwrap();
+        }
+        c.process_new_packets()?;
+        if !c.is_handshaking() && !s.is_handshaking() {
+            return Ok(());
+        }
+    }
+    Err(rustls::Error::General("handshake did not finish".into()))
+}
+
+#[test]
+fn pinned_https_accepts_only_the_pinned_control_plane_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let cp = DeviceIdentity::load_or_create(dir.path(), "ncompute-control-plane").unwrap();
+    let server = || tls::https_server_config(&cp).unwrap();
+    let fp = cp.fingerprint();
+    // The 16-byte prefix a join code carries, and the full fingerprint.
+    handshake(tls::pinned_https_client(&fp.0[..16]).unwrap(), server()).unwrap();
+    handshake(tls::pinned_https_client(&fp.0).unwrap(), server()).unwrap();
+    // Someone else's key (an impostor on the same network) is refused.
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = DeviceIdentity::load_or_create(other_dir.path(), "impostor").unwrap();
+    let err = handshake(
+        tls::pinned_https_client(&fp.0[..16]).unwrap(),
+        tls::https_server_config(&other).unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("does not match the join code"),
+        "{err}"
+    );
+    // A pin must be 16..=32 bytes.
+    assert!(tls::pinned_https_client(&fp.0[..8]).is_err());
+}

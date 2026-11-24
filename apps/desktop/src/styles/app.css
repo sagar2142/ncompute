@@ -33,14 +33,36 @@
   --font-mono: "Cascadia Mono", "Consolas", ui-monospace, "SF Mono", monospace;
 }
 
+/* A desktop window, not a web page: the frame never scrolls or bounces; only the page area
+   inside it scrolls, and only vertically. */
 html,
 body,
 #root {
   height: 100%;
+  width: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
 }
 
 body {
   margin: 0;
+  user-select: none;
+}
+
+input,
+textarea,
+select,
+[contenteditable],
+.select-text,
+.select-all,
+dd,
+td,
+pre,
+code {
+  user-select: text;
+}
+
+body {
   background: var(--bg);
   color: var(--text);
   font-family: var(--font-sans);
@@ -66,4 +88,15 @@ body {
 * {
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
+}
+
+@keyframes nc-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+.nc-indeterminate {
+  animation: nc-indeterminate 1.4s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .nc-indeterminate, .animate-spin { animation: none; }
 }

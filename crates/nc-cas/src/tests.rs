@@ -132,3 +132,103 @@ fn hostile_manifests_cannot_escape() {
         );
     }
 }
+
+/// Make every file under `root` look `age` old (GC decides by mtime).
+fn age_all(root: &Path, age: Duration) {
+    let t = SystemTime::now() - age;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                fs::File::options()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_modified(t)
+                    .unwrap();
+            }
+        }
+    }
+}
+
+/// Ingest a single-file tree and store its manifest.
+fn checkpoint(cas: &Cas, data: &[u8]) -> (Hash32, Manifest) {
+    let src = tempfile::tempdir().unwrap();
+    fs::write(src.path().join("model.bin"), data).unwrap();
+    let (m, _) = cas.ingest_dir(src.path(), serde_json::json!({})).unwrap();
+    (cas.put_manifest(&m).unwrap(), m)
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+#[test]
+fn gc_keeps_roots_and_sweeps_the_rest() {
+    let store = tempfile::tempdir().unwrap();
+    let cas = Cas::open(store.path()).unwrap();
+    let (a, ma) = checkpoint(&cas, &pseudo_random(3 << 20, 11));
+    let (b, mb) = checkpoint(&cas, &pseudo_random(3 << 20, 12));
+    fs::write(store.path().join("tmp").join("leftover"), b"x").unwrap();
+    let before = cas.usage().unwrap();
+    age_all(store.path(), 2 * HOUR);
+
+    let st = cas.gc(&HashSet::from([a]), HOUR).unwrap();
+    assert_eq!(st.manifests_kept, 1);
+    assert_eq!(st.objects_kept, ma.chunk_set().len() as u64 + 1);
+    assert_eq!(st.objects_deleted, mb.chunk_set().len() as u64 + 1);
+    assert_eq!(st.tmp_deleted, 1);
+    assert_eq!(st.bytes_kept + st.bytes_freed, before);
+    assert_eq!(cas.usage().unwrap(), st.bytes_kept);
+    assert!(cas.holds(&a) && cas.verify(&ma).is_ok());
+    assert!(!cas.holds(&b));
+    // B's marker went with it; A's stays while A is kept.
+    let markers: Vec<Hash32> = cas.manifests().unwrap().into_iter().map(|x| x.0).collect();
+    assert_eq!(markers, vec![a]);
+    // Dropping A from the keep set frees everything.
+    let st = cas.gc(&HashSet::new(), HOUR).unwrap();
+    assert_eq!(st.objects_kept, 0);
+    assert_eq!(cas.usage().unwrap(), 0);
+}
+
+#[test]
+fn gc_grace_protects_recent_unregistered_checkpoints() {
+    let store = tempfile::tempdir().unwrap();
+    let cas = Cas::open(store.path()).unwrap();
+    let (a, _) = checkpoint(&cas, &pseudo_random(2 << 20, 21));
+    // Nothing is kept by the control plane yet, but A was stored just now.
+    let st = cas.gc(&HashSet::new(), HOUR).unwrap();
+    assert_eq!(st.objects_deleted, 0);
+    assert!(cas.holds(&a));
+}
+
+#[test]
+fn gc_never_sweeps_a_chunk_a_new_checkpoint_is_reusing() {
+    let store = tempfile::tempdir().unwrap();
+    let cas = Cas::open(store.path()).unwrap();
+    let shared = pseudo_random(4 << 20, 31);
+    let (old, _) = checkpoint(&cas, &shared);
+    age_all(store.path(), 2 * HOUR);
+    // A new checkpoint with the same content is ingested (all chunks deduplicated), and GC
+    // runs before its manifest is stored. `old` is no longer kept.
+    let src = tempfile::tempdir().unwrap();
+    fs::write(src.path().join("model.bin"), &shared).unwrap();
+    let (m, stats) = cas
+        .ingest_dir(src.path(), serde_json::json!({ "seq": 2 }))
+        .unwrap();
+    assert_eq!(stats.new_chunks, 0);
+    let st = cas.gc(&HashSet::new(), HOUR).unwrap();
+    assert!(
+        !cas.holds(&old),
+        "the old manifest object is unreferenced and old"
+    );
+    assert_eq!(
+        st.objects_kept,
+        m.chunk_set().len() as u64,
+        "dedup hits were refreshed"
+    );
+    let new = cas.put_manifest(&m).unwrap();
+    assert!(cas.holds(&new));
+    assert_eq!(cas.verify(&m).unwrap(), shared.len() as u64);
+}

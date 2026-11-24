@@ -29,7 +29,7 @@ export function Dashboard({ go }: { go: (p: string) => void }) {
   const health = local?.health;
 
   return (
-    <Page title="Dashboard" subtitle="Live view of this computer and the computers shared with you.">
+    <Page title="Capacity" subtitle="What this computer and the computers shared with you can run right now.">
       <Grid cols={4}>
         <Stat
           label="Connected computers"
@@ -88,7 +88,7 @@ export function Dashboard({ go }: { go: (p: string) => void }) {
 
         <Card title="Computers" aside={signedIn && <button className="text-ink-2 hover:text-ink" onClick={() => go("devices")}>Manage</button>}>
           {!signedIn ? (
-            <Empty title="Not signed in" action={<button className="text-[13px] font-medium text-accent hover:underline" onClick={() => go("security")}>Sign in to a control plane</button>}>
+            <Empty title="Not signed in" action={<button className="text-[13px] font-medium text-accent hover:underline" onClick={() => go("account")}>Account</button>}>
               Signing in registers this computer and shows computers shared with you in compute rooms.
             </Empty>
           ) : devices.error ? (

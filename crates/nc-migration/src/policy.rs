@@ -10,6 +10,15 @@
 //!   owner does not allow work on battery at all;
 //! - **sustained throttling** (performance): a relevant subsystem has been THROTTLING for
 //!   at least the configured duration, and moving pays for itself by [`BENEFIT_MARGIN`].
+//! - **memory pressure** (safety): the device's memory has been WARM (≥ 90% used) for
+//!   [`MEMORY_SUSTAIN`]: move before the kernel's OOM killer picks a process, and give the
+//!   owner's applications their memory back;
+//! - **imbalance** (performance): the job runs here at under [`IMBALANCE_RATIO`]⁻¹ of the
+//!   speed another healthy device has measured for this workload class
+//!   ([`detect_imbalance`]); the benefit model still decides.
+//!
+//! Link congestion is not a trigger: a single-device job does not use the network while it
+//! runs, and the migration cost already uses the measured link.
 //!
 //! A device that is already CRITICAL is never a migration source: it stops its work at once
 //! (saving a checkpoint only if one fits in a few seconds) and the job resumes elsewhere
@@ -33,13 +42,23 @@ pub const CONFIRMATIONS: u32 = 3;
 pub const ASSUMED_THROTTLE_FACTOR: f64 = 0.8;
 /// Progress samples must span at least this long to estimate a rate.
 pub const MIN_RATE_WINDOW_S: f64 = 10.0;
+/// Memory must stay WARM this long before it counts as pressure.
+pub const MEMORY_SUSTAIN: Duration = Duration::from_secs(30);
+/// Another device must have measured at least this multiple of the observed speed.
+pub const IMBALANCE_RATIO: f64 = 1.5;
+/// Speed measurements of a device and class needed before they are trusted.
+pub const MIN_SPEED_SAMPLES: u32 = 3;
+/// Weight of a new speed sample in the running average.
+pub const SPEED_EWMA_ALPHA: f64 = 0.3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Trigger {
     PredictedCritical,
     LowBattery,
+    MemoryPressure,
     SustainedThrottling,
+    Imbalance,
 }
 
 impl Trigger {
@@ -47,7 +66,9 @@ impl Trigger {
         match self {
             Self::PredictedCritical => "predicted_critical",
             Self::LowBattery => "low_battery",
+            Self::MemoryPressure => "memory_pressure",
             Self::SustainedThrottling => "sustained_throttling",
+            Self::Imbalance => "imbalance",
         }
     }
 
@@ -55,7 +76,7 @@ impl Trigger {
     /// and the benefit requirement (staying means a forced stop). They never skip the
     /// destination checks.
     pub fn is_safety(self) -> bool {
-        !matches!(self, Self::SustainedThrottling)
+        !matches!(self, Self::SustainedThrottling | Self::Imbalance)
     }
 }
 
@@ -143,6 +164,24 @@ pub fn detect(
             });
         }
     }
+    if let Some(m) = obs.subsystems.iter().find(|d| {
+        d.subsystem == "memory"
+            && matches!(d.state, HealthState::Warm | HealthState::Throttling)
+            && (now - d.since).num_milliseconds() as f64 / 1000.0 >= MEMORY_SUSTAIN.as_secs_f64()
+    }) {
+        return Some(Detected {
+            trigger: Trigger::MemoryPressure,
+            subsystem: "memory".into(),
+            detail: format!(
+                "memory {} for {:.0} s{}",
+                m.state.as_str(),
+                (now - m.since).num_milliseconds() as f64 / 1000.0,
+                m.metric
+                    .map_or_else(String::new, |u| format!(" ({u:.0}% used)"))
+            ),
+            since: Some(m.since),
+        });
+    }
     let sustain_s = sustain.as_secs_f64();
     rel.iter()
         .filter(|d| d.state == HealthState::Throttling)
@@ -175,6 +214,44 @@ pub fn remaining_from_rate(samples: &[ProgressPoint], from_s: f64) -> Option<f64
         return None;
     }
     Some((1.0 - last.fraction).max(0.0) / (df / dt))
+}
+
+/// Speed index observed over the samples from `from_s` on: progress rate × the submitter's
+/// reference runtime (1.0 = as fast as the reference). `None` without enough data.
+pub fn observed_speed(samples: &[ProgressPoint], from_s: f64, reference_s: f64) -> Option<f64> {
+    let window: Vec<&ProgressPoint> = samples.iter().filter(|p| p.at_s >= from_s).collect();
+    let (first, last) = (window.first()?, window.last()?);
+    let dt = last.at_s - first.at_s;
+    let df = last.fraction - first.fraction;
+    if dt < MIN_RATE_WINDOW_S || df <= 0.0 || reference_s <= 0.0 {
+        return None;
+    }
+    Some((df / dt * reference_s).clamp(0.01, 100.0))
+}
+
+/// Fold a speed sample into a running average.
+pub fn ewma(previous: Option<f64>, sample: f64) -> f64 {
+    match previous {
+        Some(p) => p + SPEED_EWMA_ALPHA * (sample - p),
+        None => sample,
+    }
+}
+
+/// The job runs much slower here than on a device that measured this workload class.
+/// `best`: (device name, measured speed) of the fastest other device.
+pub fn detect_imbalance(observed: f64, best: Option<(&str, f64)>) -> Option<Detected> {
+    let (name, speed) = best?;
+    if speed < IMBALANCE_RATIO * observed {
+        return None;
+    }
+    Some(Detected {
+        trigger: Trigger::Imbalance,
+        subsystem: "cpu".into(),
+        detail: format!(
+            "runs at {observed:.2}× reference here; {name} measured {speed:.2}× for this workload class"
+        ),
+        since: None,
+    })
 }
 
 /// Inputs to the benefit model. `None` means unknown, and an unknown is never read as
@@ -300,6 +377,47 @@ mod tests {
     }
 
     const SUSTAIN: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn memory_pressure_is_a_sustained_safety_trigger() {
+        let now = Utc::now();
+        let mut m = digest("memory", HealthState::Warm, 10);
+        m.metric = Some(93.0);
+        assert_eq!(
+            detect(&obs(std::slice::from_ref(&m)), None, now, SUSTAIN),
+            None
+        );
+        m.since = now - chrono::Duration::seconds(45);
+        let d = detect(&obs(std::slice::from_ref(&m)), None, now, SUSTAIN).unwrap();
+        assert_eq!(d.trigger, Trigger::MemoryPressure);
+        assert!(d.trigger.is_safety());
+        assert!(d.detail.contains("93% used"), "{}", d.detail);
+    }
+
+    #[test]
+    fn speed_is_rate_times_reference_and_imbalance_needs_a_clear_gap() {
+        let pts = [
+            ProgressPoint {
+                at_s: 0.0,
+                fraction: 0.10,
+            },
+            ProgressPoint {
+                at_s: 20.0,
+                fraction: 0.20,
+            },
+        ];
+        // 0.1 of the job in 20 s with a 100 s reference: half the reference speed.
+        let s = observed_speed(&pts, 0.0, 100.0).unwrap();
+        assert!((s - 0.5).abs() < 1e-9);
+        assert_eq!(observed_speed(&pts[..1], 0.0, 100.0), None);
+        assert_eq!(ewma(None, 0.5), 0.5);
+        assert!((ewma(Some(1.0), 0.0) - 0.7).abs() < 1e-9);
+        assert!(detect_imbalance(0.5, Some(("b", 0.7))).is_none());
+        let d = detect_imbalance(0.5, Some(("b", 0.9))).unwrap();
+        assert_eq!(d.trigger, Trigger::Imbalance);
+        assert!(!d.trigger.is_safety());
+        assert!(detect_imbalance(0.5, None).is_none());
+    }
 
     #[test]
     fn throttling_must_be_sustained() {

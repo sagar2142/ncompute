@@ -15,14 +15,21 @@
 //! **Bandwidth probes** measure what a link actually delivers (the scheduler's ECT and the
 //! migration cost model use it). They are small, low priority, and rate-limited by the
 //! serving side.
+//!
+//! **Upload cap.** Everything a holder serves (chunks and probes) passes one shared
+//! [`UploadLimiter`] set from the owner's `max_upload_mbps`.
 
+mod catalog;
 mod fetch;
+mod limit;
 mod probe;
 mod server;
 
+pub use catalog::image_catalog;
 pub use fetch::{FetchOptions, FetchStats, HolderStats, fetch, fetch_with};
+pub use limit::UploadLimiter;
 pub use probe::{MAX_PROBE_BYTES, ProbeResult, probe};
-pub use server::TransferServer;
+pub use server::{ImageProvider, TransferServer};
 
 use std::time::Duration;
 

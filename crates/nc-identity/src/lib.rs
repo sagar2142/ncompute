@@ -5,10 +5,11 @@
 //! plane binds `DeviceId ↔ fingerprint` at registration. Peers pin that fingerprint when
 //! they verify QUIC handshakes, and the agent signs control-plane challenges with the key.
 //!
-//! Key storage: `<dir>/device.key.pem` holds the PKCS#8 key and `<dir>/device.crt.der` the
-//! certificate. Files are created inside the per-user data directory. On Linux the key is
-//! chmod 0600. Windows relies on the user-profile ACL; DPAPI wrapping is tracked in
-//! the threat model (T9).
+//! Key storage ([`keystore`]): on Windows the PKCS#8 key is DPAPI-protected for the current
+//! user in `<dir>/device.key.dpapi`; elsewhere it is `<dir>/device.key.pem`, mode 0600. The
+//! certificate (public) is `<dir>/device.crt.der`. Both live in the per-user data directory.
+
+pub mod keystore;
 
 use ring::rand::SystemRandom;
 use ring::signature::{
@@ -18,7 +19,6 @@ use ring::signature::{
 use std::fs;
 use std::path::Path;
 
-pub const KEY_FILE: &str = "device.key.pem";
 pub const CERT_FILE: &str = "device.crt.der";
 /// Domain-separation prefix for control-plane challenge signatures.
 pub const CHALLENGE_CONTEXT: &[u8] = b"nc-device-auth-v1";
@@ -133,10 +133,10 @@ impl std::fmt::Debug for DeviceIdentity {
 impl DeviceIdentity {
     /// Load the identity from `dir`, creating a new key and certificate on first run.
     pub fn load_or_create(dir: &Path, common_name: &str) -> Result<Self, IdentityError> {
-        let key_path = dir.join(KEY_FILE);
         let cert_path = dir.join(CERT_FILE);
-        if key_path.exists() && cert_path.exists() {
-            let pem = fs::read_to_string(&key_path)?;
+        if cert_path.exists()
+            && let Some(pem) = keystore::load_key(dir)?
+        {
             let cert_der = fs::read(&cert_path)?;
             let kp = rcgen::KeyPair::from_pem(&pem)?;
             return Self::from_parts(kp.serialize_der(), cert_der);
@@ -153,7 +153,7 @@ impl DeviceIdentity {
             .push(rcgen::DnType::OrganizationName, "Ncompute device");
         let cert = params.self_signed(&kp)?;
         let cert_der = cert.der().to_vec();
-        write_private(&key_path, kp.serialize_pem().as_bytes())?;
+        keystore::store_key(dir, &kp.serialize_pem())?;
         fs::write(&cert_path, &cert_der)?;
         tracing::info!(path = %dir.display(), "created new device identity");
         Self::from_parts(kp.serialize_der(), cert_der)
@@ -200,25 +200,6 @@ impl DeviceIdentity {
     }
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(bytes)?;
-        f.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, bytes)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,6 +220,66 @@ mod tests {
         let pk = public_key_of_cert(b.cert_der()).unwrap();
         verify(&pk, &msg, &sig).unwrap();
         assert!(verify(&pk, &challenge_message("device-2", b"nonce"), &sig).is_err());
+    }
+
+    #[test]
+    fn key_on_disk_is_not_plaintext_where_protection_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = DeviceIdentity::load_or_create(dir.path(), "d").unwrap();
+        let mut stored = Vec::new();
+        for e in fs::read_dir(dir.path()).unwrap().flatten() {
+            if e.file_name() != CERT_FILE {
+                stored.push((e.file_name(), fs::read(e.path()).unwrap()));
+            }
+        }
+        assert_eq!(stored.len(), 1, "exactly one key file");
+        let (name, bytes) = &stored[0];
+        let has_pem = bytes.windows(11).any(|w| w == b"PRIVATE KEY");
+        let has_der = bytes
+            .windows(a.key_pkcs8_der().len())
+            .any(|w| w == a.key_pkcs8_der());
+        if keystore::protects_at_rest() {
+            assert_eq!(name, keystore::KEY_FILE_PROTECTED);
+            assert!(!has_pem && !has_der, "key readable on disk");
+        } else {
+            assert_eq!(name, keystore::KEY_FILE_PLAIN);
+        }
+    }
+
+    #[test]
+    fn legacy_plaintext_key_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = DeviceIdentity::load_or_create(dir.path(), "d").unwrap();
+        // Recreate what an older build left: the PEM in the clear.
+        let pem = rcgen::KeyPair::try_from(a.key_pkcs8_der())
+            .unwrap()
+            .serialize_pem();
+        let _ = fs::remove_file(dir.path().join(keystore::KEY_FILE_PROTECTED));
+        fs::write(dir.path().join(keystore::KEY_FILE_PLAIN), pem).unwrap();
+        let b = DeviceIdentity::load_or_create(dir.path(), "d").unwrap();
+        assert_eq!(
+            a.fingerprint(),
+            b.fingerprint(),
+            "same identity after migration"
+        );
+        if keystore::protects_at_rest() {
+            assert!(!dir.path().join(keystore::KEY_FILE_PLAIN).exists());
+            assert!(dir.path().join(keystore::KEY_FILE_PROTECTED).exists());
+        }
+    }
+
+    #[test]
+    fn protected_secrets_roundtrip_and_reject_tampering() {
+        let secret = b"session-token-0123456789";
+        let c = keystore::protect(secret).unwrap();
+        assert_eq!(keystore::unprotect(&c).unwrap(), secret);
+        if keystore::protects_at_rest() {
+            assert!(!c.windows(secret.len()).any(|w| w == secret));
+            let mut bad = c.clone();
+            let mid = bad.len() / 2;
+            bad[mid] ^= 0x55;
+            assert!(keystore::unprotect(&bad).is_err());
+        }
     }
 
     #[test]

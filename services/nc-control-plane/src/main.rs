@@ -1,5 +1,7 @@
 //! `nc-control-plane` binary.
 
+mod tls;
+
 use anyhow::Context;
 use clap::Parser;
 use nc_control_plane::{AppState, Config, MIGRATOR, router, spawn_background};
@@ -12,6 +14,16 @@ struct Cli {
     database_url: String,
     #[arg(long, env = "NC_BIND", default_value = "127.0.0.1:47700")]
     bind: String,
+    /// Serve HTTPS with this control plane's own key, kept in this directory (created on
+    /// first start; DPAPI-protected on Windows). Devices pin the key's fingerprint from the
+    /// join code (ADR-0018). Without it: plain HTTP, for local development or behind a
+    /// reverse proxy that terminates TLS with a CA certificate.
+    #[arg(long, env = "NC_TLS_DIR")]
+    tls_dir: Option<std::path::PathBuf>,
+    /// Offer the signed app release in this directory (`latest.json` + installer, written by
+    /// `scripts/release.ps1`) to the group's devices (ADR-0020).
+    #[arg(long, env = "NC_UPDATES_DIR")]
+    updates_dir: Option<std::path::PathBuf>,
     #[arg(long)]
     json_logs: bool,
     /// Execution lease duration in seconds (default 30).
@@ -42,6 +54,12 @@ struct Cli {
     /// Secret shared with the relay for signing tickets (at least 16 bytes).
     #[arg(long, env = "NC_RELAY_SECRET", hide_env_values = true)]
     relay_secret: Option<String>,
+    /// Newest checkpoints whose replicas devices keep, per job (default 3).
+    #[arg(long)]
+    checkpoint_retain: Option<u32>,
+    /// Seconds after a job finishes before its checkpoint replicas are released (default 3600).
+    #[arg(long)]
+    checkpoint_linger_s: Option<u64>,
 }
 
 #[tokio::main]
@@ -86,6 +104,12 @@ async fn main() -> anyhow::Result<()> {
     if let Some(v) = cli.migration_budget_min_per_hour {
         config.rebalance.budget_min_per_hour = v;
     }
+    if let Some(n) = cli.checkpoint_retain {
+        config.retention.per_job = n.max(1);
+    }
+    if let Some(v) = cli.checkpoint_linger_s {
+        config.retention.linger = secs(v);
+    }
     if let Some(addr) = cli.relay_addr {
         let secret = cli
             .relay_secret
@@ -101,16 +125,45 @@ async fn main() -> anyhow::Result<()> {
             ticket_ttl: chrono::Duration::hours(1),
         });
     }
+    if let Some(d) = &cli.updates_dir {
+        tracing::info!(dir = %d.display(), "offering app updates to the group's devices");
+    }
+    config.updates_dir = cli.updates_dir.clone();
     let state = AppState::new(pool, config);
     let _bg = spawn_background(state.clone());
     let listener = tokio::net::TcpListener::bind(&cli.bind)
         .await
         .with_context(|| format!("binding {}", cli.bind))?;
-    tracing::info!(addr = %listener.local_addr()?, "control plane listening");
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+    let addr = listener.local_addr()?;
+    let app = router(state);
+    let stop = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    if let Some(dir) = cli.tls_dir {
+        let id = nc_identity::DeviceIdentity::load_or_create(&dir, "ncompute-control-plane")
+            .context("control plane TLS key")?;
+        let pin = id.fingerprint().to_hex();
+        std::fs::write(dir.join("pin.txt"), &pin)?;
+        let cfg = nc_transport::tls::https_server_config(&id)
+            .map_err(|e| anyhow::anyhow!("TLS configuration: {e}"))?;
+        tracing::info!(%addr, pin = %pin, "control plane listening (HTTPS, pinned key)");
+        // Connection info: sign-in limits count failures per client address (ADR-0019).
+        // `tap_io` gives any listener axum's `SocketAddr` connection info.
+        use axum::serve::ListenerExt as _;
+        axum::serve(
+            tls::TlsListener::new(listener, cfg)?.tap_io(|_| {}),
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(stop)
         .await?;
+    } else {
+        tracing::info!(%addr, "control plane listening (plain HTTP)");
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(stop)
+        .await?;
+    }
     Ok(())
 }

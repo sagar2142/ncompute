@@ -9,6 +9,12 @@
 //! - **Atomicity**: write to `tmp/`, fsync, rename. A crash never leaves a partial object
 //!   under a valid name.
 //! - **Verification**: every read that crosses a trust boundary re-hashes.
+//! - **Garbage collection** ([`Cas::gc`]): mark and sweep from a set of manifests to keep
+//!   (the control plane's retention list) plus every manifest stored or received within a
+//!   grace period (a checkpoint not yet registered, a transfer in progress). An object is
+//!   deleted only when no root references it **and** it was last written or deduplicated
+//!   before the grace period: every dedup hit refreshes the object's mtime, so a chunk that
+//!   a new checkpoint is reusing is never swept from under it.
 
 use nc_core::Hash32;
 use serde::{Deserialize, Serialize};
@@ -16,7 +22,9 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 pub const MIN_CHUNK: u32 = 256 * 1024;
 pub const AVG_CHUNK: u32 = 1024 * 1024;
@@ -118,10 +126,27 @@ fn safe_rel_path(p: &str) -> Option<PathBuf> {
         .then_some(pb)
 }
 
+/// Result of one [`Cas::gc`] pass.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct GcStats {
+    /// Manifests that acted as roots (kept, or within the grace period) and are present.
+    pub manifests_kept: u64,
+    pub objects_kept: u64,
+    /// Stored bytes still in use after the pass (headers included).
+    pub bytes_kept: u64,
+    pub objects_deleted: u64,
+    pub bytes_freed: u64,
+    /// Temporary files left by interrupted writes.
+    pub tmp_deleted: u64,
+}
+
 #[derive(Debug)]
 pub struct Cas {
     root: PathBuf,
     tmp_seq: AtomicU64,
+    /// Writers (and dedup touches) share it; the sweep takes it exclusively, so an object
+    /// cannot be touched between the sweep's age check and its delete.
+    gc_lock: RwLock<()>,
 }
 
 impl Cas {
@@ -129,10 +154,27 @@ impl Cas {
         let root = root.into();
         fs::create_dir_all(root.join("objects"))?;
         fs::create_dir_all(root.join("tmp"))?;
+        fs::create_dir_all(root.join("manifests"))?;
         Ok(Self {
             root,
             tmp_seq: AtomicU64::new(0),
+            gc_lock: RwLock::new(()),
         })
+    }
+
+    fn shared(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.gc_lock.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn marker(&self, h: &Hash32) -> PathBuf {
+        self.root.join("manifests").join(h.to_hex())
+    }
+
+    /// Mark an existing object as just used (see the module docs on garbage collection).
+    fn touch(path: &Path) {
+        if let Ok(f) = fs::File::options().write(true).open(path) {
+            let _ = f.set_modified(SystemTime::now());
+        }
     }
 
     fn path(&self, h: &Hash32) -> PathBuf {
@@ -157,6 +199,7 @@ impl Cas {
     ) -> Result<u64, CasError> {
         let dest = self.path(h);
         if dest.is_file() {
+            Self::touch(&dest);
             return Ok(0);
         }
         let n = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
@@ -192,8 +235,15 @@ impl Cas {
 
     /// Store raw bytes; returns (hash, bytes newly written; 0 if already present).
     pub fn put_chunk(&self, data: &[u8]) -> Result<(Hash32, u64), CasError> {
+        let _g = self.shared();
+        self.put_chunk_locked(data)
+    }
+
+    fn put_chunk_locked(&self, data: &[u8]) -> Result<(Hash32, u64), CasError> {
         let h = Hash32(*blake3::hash(data).as_bytes());
-        if self.has(&h) {
+        let dest = self.path(&h);
+        if dest.is_file() {
+            Self::touch(&dest);
             return Ok((h, 0));
         }
         let z = zstd::bulk::compress(data, 3)?;
@@ -258,7 +308,10 @@ impl Cas {
         raw_len: u64,
         payload: &[u8],
     ) -> Result<u64, CasError> {
-        if self.has(h) {
+        let _g = self.shared();
+        let dest = self.path(h);
+        if dest.is_file() {
+            Self::touch(&dest);
             return Ok(0);
         }
         Self::decode(h, compression, raw_len, payload)?;
@@ -271,6 +324,7 @@ impl Cas {
         dir: &Path,
         meta: serde_json::Value,
     ) -> Result<(Manifest, IngestStats), CasError> {
+        let _g = self.shared();
         let mut files = Vec::new();
         collect_files(dir, dir, &mut files)?;
         files.sort();
@@ -282,7 +336,7 @@ impl Cas {
             let mut size = 0u64;
             for c in fastcdc::v2020::StreamCDC::new(f, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
                 let c = c.map_err(|e| CasError::Chunking(e.to_string()))?;
-                let (h, written) = self.put_chunk(&c.data)?;
+                let (h, written) = self.put_chunk_locked(&c.data)?;
                 size += c.length as u64;
                 stats.chunks += 1;
                 if written > 0 {
@@ -310,11 +364,119 @@ impl Cas {
     }
 
     /// Store the manifest itself as an object; returns its hash (identity of the tree).
+    ///
+    /// Also records the manifest as a GC root candidate: it stays a root for the grace period
+    /// even if no retention list names it yet.
     pub fn put_manifest(&self, m: &Manifest) -> Result<Hash32, CasError> {
+        let _g = self.shared();
         let bytes = m.canonical_bytes();
         let h = Hash32(*blake3::hash(&bytes).as_bytes());
         self.write_object(&h, Compression::None, bytes.len() as u64, &bytes)?;
+        let marker = self.marker(&h);
+        if marker.is_file() {
+            Self::touch(&marker);
+        } else {
+            fs::write(&marker, b"")?;
+        }
         Ok(h)
+    }
+
+    /// Manifests stored here (from their markers), with the time each was last stored.
+    pub fn manifests(&self) -> Result<Vec<(Hash32, SystemTime)>, CasError> {
+        let mut out = Vec::new();
+        for e in fs::read_dir(self.root.join("manifests"))? {
+            let e = e?;
+            let Ok(h) = Hash32::from_hex(&e.file_name().to_string_lossy()) else {
+                continue;
+            };
+            let at = e.metadata()?.modified()?;
+            out.push((h, at));
+        }
+        Ok(out)
+    }
+
+    /// The manifest and every chunk it names are present (not re-hashed).
+    pub fn holds(&self, h: &Hash32) -> bool {
+        match self.get_manifest(h) {
+            Ok(m) => m.chunk_set().iter().all(|c| self.has(c)),
+            Err(_) => false,
+        }
+    }
+
+    /// Mark and sweep. Roots: `keep`, plus every manifest stored within `grace`. Objects not
+    /// reachable from a root and not written or deduplicated within `grace` are deleted, as
+    /// are markers of manifests that are no longer roots and leftover temporary files.
+    pub fn gc(&self, keep: &HashSet<Hash32>, grace: Duration) -> Result<GcStats, CasError> {
+        let _g = self.gc_lock.write().unwrap_or_else(|e| e.into_inner());
+        let now = SystemTime::now();
+        let old = |t: SystemTime| now.duration_since(t).is_ok_and(|age| age >= grace);
+        let mut stats = GcStats::default();
+
+        let mut roots: HashSet<Hash32> = keep.clone();
+        for (h, at) in self.manifests()? {
+            if !old(at) {
+                roots.insert(h);
+            } else if !keep.contains(&h) {
+                let _ = fs::remove_file(self.marker(&h));
+            }
+        }
+        let mut live: HashSet<Hash32> = HashSet::new();
+        for h in &roots {
+            // A root whose manifest is gone or unreadable protects nothing.
+            if let Ok(m) = self.get_manifest(h) {
+                stats.manifests_kept += 1;
+                live.insert(*h);
+                live.extend(m.chunk_set());
+            }
+        }
+
+        let mut stack = vec![self.root.join("objects")];
+        while let Some(dir) = stack.pop() {
+            for e in fs::read_dir(&dir)? {
+                let e = e?;
+                let p = e.path();
+                let md = e.metadata()?;
+                if md.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                let reachable = Hash32::from_hex(&e.file_name().to_string_lossy())
+                    .is_ok_and(|h| live.contains(&h));
+                // A delete that fails (a scanner holding the file) is retried next pass.
+                if reachable || !old(md.modified()?) || fs::remove_file(&p).is_err() {
+                    stats.objects_kept += 1;
+                    stats.bytes_kept += md.len();
+                } else {
+                    stats.objects_deleted += 1;
+                    stats.bytes_freed += md.len();
+                }
+            }
+        }
+        for e in fs::read_dir(self.root.join("tmp"))? {
+            let e = e?;
+            if old(e.metadata()?.modified()?) && fs::remove_file(e.path()).is_ok() {
+                stats.tmp_deleted += 1;
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Stored bytes of all objects (headers included).
+    pub fn usage(&self) -> Result<u64, CasError> {
+        let mut total = 0;
+        let mut stack = vec![self.root.join("objects")];
+        while let Some(dir) = stack.pop() {
+            for e in fs::read_dir(&dir)? {
+                let e = e?;
+                let md = e.metadata()?;
+                if md.is_dir() {
+                    stack.push(e.path());
+                } else {
+                    total += md.len();
+                }
+            }
+        }
+        Ok(total)
     }
 
     pub fn get_manifest(&self, h: &Hash32) -> Result<Manifest, CasError> {

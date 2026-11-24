@@ -173,11 +173,11 @@ export interface SharingPolicy {
   memory: { max_bytes: number };
   gpus: { uuid: string; shared: boolean; max_vram_bytes: number; max_power_w: number | null }[];
   storage: { max_bytes: number };
-  network: { max_upload_mbps: number | null; allow_relay: boolean };
+  network: { max_upload_mbps: number | null; allow_relay: boolean; require_verified_peers?: boolean };
   thermal: { max_cpu_temp_c: number | null; max_gpu_temp_c: number | null };
   power: { allow_on_battery: boolean; min_battery_pct: number };
   availability: { windows: AvailabilityWindow[] };
-  workloads: { allow_gpu: boolean; allow_network: boolean; allowed_images: string[] };
+  workloads: { allow_gpu: boolean; allow_network: boolean; allowed_images: string[]; egress_allow: string[] };
 }
 
 export interface StatusResponse {
@@ -195,6 +195,12 @@ export interface StatusResponse {
     connected: boolean;
     last_heartbeat_at: string | null;
     last_error: string | null;
+    display_name?: string | null;
+    /** Signed in with an account a join code made for this device (no email/password yet). */
+    device_account?: boolean;
+    /** The group host ended the session: sign in again. */
+    session_expired?: boolean;
+    last_email?: string | null;
   };
   sandbox: { available: boolean; engine_version: string | null; gpu_runtime: boolean; detail: string | null };
   fault_injection_enabled: boolean;
@@ -213,6 +219,20 @@ export interface AuditEntry {
   detail: unknown;
 }
 
+export interface SubsystemSummary {
+  subsystem: string;
+  state: HealthState;
+  metric: number | null;
+  critical_c: number | null;
+  seconds_to_critical: number | null;
+  since: string;
+}
+
+export interface LinkSummary {
+  peer: string;
+  link: { age_s: number; rtt_ms: number | null; rtt_p95_ms: number | null; jitter_ms: number | null; loss: number | null; throughput_mbps: number | null; relayed: boolean };
+}
+
 export interface TelemetrySummary {
   cpu_utilization_pct: number;
   cpu_temperature_c: number | null;
@@ -222,6 +242,11 @@ export interface TelemetrySummary {
   on_ac: boolean | null;
   battery_pct: number | null;
   simulated: boolean;
+  subsystems?: SubsystemSummary[];
+  links?: LinkSummary[];
+  cached_images?: string[];
+  cpu_perf_factor?: number | null;
+  sandbox_available?: boolean;
 }
 
 export interface DeviceView {
@@ -309,7 +334,24 @@ export interface JobSpec {
   max_retries: number;
   network: boolean;
   partitions: number | null;
+  /** With partitions: run a reduce stage over all partition results. */
+  reduce?: boolean;
+  /** Objects of other jobs, mounted at /nc/in/objects/<name>. */
+  objects?: { scope: string; name: string }[];
   inline_files: Record<string, string>;
+}
+
+export type JobKind = "single" | "group" | "partition" | "reduce";
+
+/** One stage of a DISTRIBUTED job, as listed on its group. */
+export interface ChildJobView {
+  id: string;
+  kind: JobKind;
+  partition: number | null;
+  state: JobState;
+  lease_holder_name: string | null;
+  fraction: number | null;
+  error: string | null;
 }
 
 export interface JobProgress {
@@ -416,7 +458,7 @@ export interface RebalanceDecisionView {
   job_name: string;
   source_device: string;
   source_name: string;
-  trigger: "sustained_throttling" | "predicted_critical" | "low_battery";
+  trigger: "sustained_throttling" | "predicted_critical" | "low_battery" | "memory_pressure" | "imbalance";
   outcome: "migrate" | "hold";
   reason: string;
   dest_device: string | null;
@@ -448,6 +490,22 @@ export interface JobView {
   spec: JobSpec;
   decision: Decision | null;
   executions: ExecutionView[];
+  kind?: JobKind;
+  parent_id?: string | null;
+  partition?: number | null;
+  children?: ChildJobView[];
+  objects?: ObjectView[];
+}
+
+/** A published object (distributed object memory). */
+export interface ObjectView {
+  id: string;
+  scope: string;
+  name: string;
+  manifest_hash: string;
+  size_bytes: number;
+  holders: string[];
+  created_at: string;
 }
 
 export interface LocalTask {
@@ -463,4 +521,104 @@ export interface LocalTask {
 export interface ApiErrorBody {
   code: string;
   message: string;
+}
+
+/** Checkpoint store on this device (`GET /v1/storage`). */
+export interface StoreStatus {
+  usage_bytes: number;
+  quota_bytes: number | null;
+  /** Checkpoints the control plane asked this device to keep; null before the first heartbeat. */
+  retained: number | null;
+  pending_drops: number;
+  last: {
+    at: string;
+    usage_bytes: number;
+    quota_bytes: number | null;
+    retained: number;
+    gc: { manifests_kept: number; objects_kept: number; bytes_kept: number; objects_deleted: number; bytes_freed: number; tmp_deleted: number };
+    evicted: string[];
+    over_quota: boolean;
+  } | null;
+}
+
+/** Trust in one peer's key (`GET /v1/peers/trust`). */
+export interface PeerTrust {
+  device_id: string;
+  name: string | null;
+  status: "verified" | "first_use" | "key_changed" | "pending";
+  offered: boolean;
+  pinned_fingerprint: string | null;
+  pinned_code: string | null;
+  offered_fingerprint: string | null;
+  offered_code: string | null;
+  first_seen: string | null;
+  verified_at: string | null;
+}
+
+export interface PeerTrustResponse {
+  self_code: string;
+  strict: boolean;
+  peers: PeerTrust[];
+}
+
+/** The Ncompute engine (ADR-0017): `GET /v1/engine`. */
+export type EngineState =
+  | { state: "checking" }
+  | { state: "wsl_missing"; detail: string }
+  | { state: "virtualization_off"; detail: string }
+  | { state: "enabling_wsl" }
+  | { state: "restart_required" }
+  | { state: "installing"; detail: string }
+  | { state: "starting" }
+  | { state: "running"; version: string; gpu: boolean; since: string }
+  | { state: "stopping" }
+  | { state: "stopped" }
+  | { state: "failed"; detail: string };
+
+export type ImageState =
+  | { state: "ready" }
+  | { state: "not_needed" }
+  | { state: "waiting"; detail: string }
+  | { state: "preparing"; from: string }
+  | { state: "downloading"; done: number; total: number; from: string[] }
+  | { state: "loading" }
+  | { state: "failed"; detail: string };
+
+export type ImageView = { reference: string; gpu: boolean; size: number } & ImageState;
+
+export interface EngineView {
+  kind: "ncompute" | "docker";
+  status: EngineState | null;
+  available: boolean;
+  detail: string | null;
+  version: string | null;
+  gpu: boolean;
+  cpus: number | null;
+  memory_bytes: number | null;
+  paused: boolean;
+  images: ImageView[];
+  image_lock: boolean;
+}
+
+export interface JoinCodeResponse {
+  join_code: string;
+  invite_code: string;
+  expires_at: string;
+}
+
+export type AuthMode = "login" | "register";
+
+export interface AccountAuthRequest {
+  mode: AuthMode;
+  join_code?: string | null;
+  email: string;
+  password: string;
+  display_name?: string | null;
+  share_gpu?: boolean;
+}
+
+export interface AccountAuthResponse {
+  account_email: string;
+  display_name: string;
+  room: RoomView | null;
 }

@@ -4,9 +4,13 @@
 pub mod audit;
 pub mod auth;
 pub mod error;
+pub(crate) mod groups;
+pub mod limits;
+pub(crate) mod objects;
 mod placement;
 mod rebalance;
 mod routes;
+mod updates;
 
 use axum::Router;
 use axum::routing::{get, post};
@@ -36,6 +40,31 @@ pub struct Config {
     pub rebalance: RebalanceConfig,
     /// Relay for devices without a direct path (ADR-0014). `None` = no relay offered.
     pub relay: Option<RelayIssuer>,
+    /// Checkpoint retention (`07-storage-and-checkpoints.md` §1.4).
+    pub retention: RetentionConfig,
+    /// Signed app releases offered to the group's devices (ADR-0020). `None` = none.
+    pub updates_dir: Option<std::path::PathBuf>,
+}
+
+/// Which checkpoint replicas devices keep. Everything else becomes garbage on the devices.
+#[derive(Debug, Clone)]
+pub struct RetentionConfig {
+    /// Newest checkpoints kept per job (older ones lose their replicas). At least 1.
+    pub per_job: u32,
+    /// Replicas of a finished job's checkpoints are released this long after it finished.
+    pub linger: std::time::Duration,
+    /// How often retention runs.
+    pub sweep_every: std::time::Duration,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            per_job: 3,
+            linger: std::time::Duration::from_secs(3600),
+            sweep_every: std::time::Duration::from_secs(60),
+        }
+    }
 }
 
 /// The control plane signs relay tickets; the relay verifies them with the same secret.
@@ -98,6 +127,8 @@ impl Default for Config {
             tick: std::time::Duration::from_secs(1),
             rebalance: RebalanceConfig::default(),
             relay: None,
+            retention: RetentionConfig::default(),
+            updates_dir: None,
         }
     }
 }
@@ -121,6 +152,8 @@ pub struct AppState {
     pub pool: PgPool,
     pub config: Config,
     pub notifier: Notifier,
+    /// Sign-in and sign-up limits (ADR-0019).
+    pub limits: limits::Limits,
 }
 
 impl AppState {
@@ -129,6 +162,7 @@ impl AppState {
             pool,
             config,
             notifier: Notifier::default(),
+            limits: limits::Limits::default(),
         })
     }
 }
@@ -147,7 +181,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/v1/accounts", post(accounts::register))
         .route("/v1/auth/login", post(accounts::login))
+        .route("/v1/auth/logout", post(accounts::logout))
         .route("/v1/me", get(accounts::me))
+        .route("/v1/updates/latest.json", get(updates::manifest))
+        .route("/v1/updates/files/{name}", get(updates::file))
+        .route("/v1/me/password", post(accounts::change_password))
+        .route("/v1/me/claim", post(accounts::claim))
         .route("/v1/devices", get(devices::list).post(devices::register))
         .route("/v1/devices/auth/challenge", post(devices::challenge))
         .route("/v1/devices/auth/token", post(devices::token))
@@ -164,6 +203,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/rooms/{id}/invites", post(rooms::invite))
         .route("/v1/rooms/{id}/devices", post(rooms::attach_device))
         .route(
+            "/v1/rooms/{id}/members/{account_id}",
+            axum::routing::delete(rooms::remove_member),
+        )
+        .route(
             "/v1/rooms/{id}/devices/{device_id}",
             axum::routing::delete(rooms::detach_device),
         )
@@ -176,6 +219,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/v1/executions/{job}/{epoch}/checkpoints",
             post(migration::register_checkpoint),
+        )
+        .route(
+            "/v1/executions/{job}/{epoch}/objects",
+            post(crate::objects::register),
+        )
+        .route("/v1/jobs/{id}/inputs", get(crate::objects::inputs))
+        .route(
+            "/v1/jobs/{id}/objects/{name}/pin",
+            post(crate::objects::pin),
         )
         .route("/v1/executions/{job}/{epoch}/start", post(jobs::start))
         .route("/v1/executions/{job}/{epoch}/renew", post(jobs::renew))

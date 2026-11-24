@@ -35,8 +35,8 @@ function JobChip({ state }: { state: JobState }) {
   };
   const dot: Partial<Record<JobState, string>> = { RUNNING: "bg-accent", SCHEDULED: "bg-accent", SUCCEEDED: "bg-ok", FAILED: "bg-critical", LOST: "bg-throttle" };
   return (
-    <span className={cx("inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium", tone[state])}>
-      <span className={cx("size-1.5 rounded-full", dot[state] ?? "bg-na")} aria-hidden />
+    <span className={cx("inline-flex h-[22px] items-center gap-1.5 rounded-[4px] px-1.5 text-[11px] font-medium whitespace-nowrap", tone[state])}>
+      <span className={cx("size-1.5 rounded-[1px]", dot[state] ?? "bg-na")} aria-hidden />
       {state.charAt(0) + state.slice(1).toLowerCase()}
     </span>
   );
@@ -44,8 +44,8 @@ function JobChip({ state }: { state: JobState }) {
 
 function ProgressBar({ fraction }: { fraction: number }) {
   return (
-    <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-3" role="progressbar" aria-valuenow={Math.round(fraction * 100)} aria-valuemin={0} aria-valuemax={100}>
-      <div className="h-full rounded-full bg-[var(--series)]" style={{ width: `${Math.min(100, fraction * 100)}%` }} />
+    <div className="h-1.5 w-full overflow-hidden rounded-[2px] bg-surface-3" role="progressbar" aria-valuenow={Math.round(fraction * 100)} aria-valuemin={0} aria-valuemax={100}>
+      <div className="h-full rounded-[2px] bg-[var(--series)]" style={{ width: `${Math.min(100, fraction * 100)}%` }} />
     </div>
   );
 }
@@ -63,22 +63,22 @@ export function Workloads({ go }: { go: (p: string) => void }) {
 
   if (!signedIn) {
     return (
-      <Page title="Workloads">
-        <Empty title="Sign in to run workloads" action={<button className="text-[13px] font-medium text-accent hover:underline" onClick={() => go("security")}>Go to sign-in</button>} />
+      <Page title="Jobs">
+        <Empty title="Sign in to run jobs" action={<button className="text-[13px] font-medium text-accent hover:underline" onClick={() => go("account")}>Account</button>} />
       </Page>
     );
   }
   if (rooms.data && rooms.data.length === 0) {
     return (
-      <Page title="Workloads">
-        <Empty title="Join or create a compute room first" action={<button className="text-[13px] font-medium text-accent hover:underline" onClick={() => go("rooms")}>Compute rooms</button>} />
+      <Page title="Jobs">
+        <Empty title="Join or create a group first" action={<button className="text-[13px] font-medium text-accent hover:underline" onClick={() => go("rooms")}>Groups</button>} />
       </Page>
     );
   }
 
   return (
     <Page
-      title="Workloads"
+      title="Jobs"
       subtitle="Jobs run in isolated containers on computers shared into the room: no host files, no network unless allowed, owner limits enforced."
       actions={
         rooms.data && rooms.data.length > 1 ? (
@@ -129,10 +129,10 @@ export function Workloads({ go }: { go: (p: string) => void }) {
               </tr>
             </thead>
             <tbody>
-              {jobs.data.map((j) => (
+              {jobs.data.filter((j) => !j.parent_id).map((j) => (
                 <tr key={j.id} onClick={() => setSelected(j.id)} className={cx("cursor-pointer border-t border-line hover:bg-surface-2", selected === j.id && "bg-surface-2")}>
                   <td className="px-4 py-2">
-                    <div className="text-ink">{j.name}</div>
+                    <div className="text-ink">{j.name}{j.kind === "group" && <span className="ml-1.5 rounded border border-line-strong px-1 text-[10px] text-ink-2">{j.children?.filter((c) => c.kind === "partition").length} partitions</span>}</div>
                     <div className="font-mono text-[11px] text-ink-3">{shortId(j.id)}</div>
                   </td>
                   <td className="px-4 py-2"><JobChip state={j.state} /></td>
@@ -164,6 +164,8 @@ function SubmitForm({ room, onSubmitted }: { room: RoomView; onSubmitted: (id: s
   const [pin, setPin] = useState("");
   const [estimate, setEstimate] = useState(60);
   const [retries, setRetries] = useState(2);
+  const [parts, setParts] = useState(1);
+  const [reduce, setReduce] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -179,12 +181,13 @@ function SubmitForm({ room, onSubmitted }: { room: RoomView; onSubmitted: (id: s
       resources: { cpu_millicores: Math.round(cores * 1000), memory_bytes: memMiB * 2 ** 20, storage_bytes: 0, gpu: null },
       checkpoint: { adapter: "none", interval_seconds: null, replicas: 2 },
       inputs: [],
-      mode,
+      mode: parts > 1 ? "DISTRIBUTED" : mode,
       placement: { prefer_device: null, avoid_devices: [], pin_device: pin || null },
       estimate: { class: "cpu-batch", reference_runtime_s: estimate, work_units: null, long_running: false },
       max_retries: retries,
       network: false,
-      partitions: null,
+      partitions: parts > 1 ? parts : null,
+      reduce: parts > 1 && reduce,
       inline_files: { "main.py": script },
     };
     try {
@@ -230,6 +233,15 @@ function SubmitForm({ room, onSubmitted }: { room: RoomView; onSubmitted: (id: s
             </select>
           </Field>
         </div>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Partitions" hint="More than 1: the job runs as that many partitions, spread over the room's computers. Use ncompute.shard_range(n) to pick this partition's share.">
+            <input type="number" min={1} max={256} className={inputClass} value={parts} onChange={(e) => setParts(Math.max(1, Math.min(256, Math.round(+e.target.value))))} />
+          </Field>
+          <label className={cx("flex items-center gap-2 pt-5 text-[13px]", parts > 1 ? "text-ink" : "text-ink-3")}>
+            <input type="checkbox" disabled={parts < 2} checked={reduce && parts > 1} onChange={(e) => setReduce(e.target.checked)} />
+            Reduce stage (ncompute.is_reduce(), ncompute.partials())
+          </label>
+        </div>
         {err && <Notice tone="error">{err}</Notice>}
         <div><Button type="submit" variant="primary" disabled={busy}>{busy ? "Submitting…" : "Submit"}</Button></div>
       </form>
@@ -268,6 +280,36 @@ function JobDetail({ job, onChanged }: { job: JobView; onChanged: () => void }) 
             </div>
           )}
           {job.error && <Notice tone="error">{job.error}</Notice>}
+          {!!job.children?.length && (
+            <div>
+              <div className="mb-1 text-xs font-medium text-ink">Stages</div>
+              <ul className="flex flex-col gap-1.5 text-xs">
+                {job.children.map((c) => (
+                  <li key={c.id} className="flex flex-col gap-0.5">
+                    <div className="flex justify-between gap-3">
+                      <span className="text-ink">{c.kind === "reduce" ? "reduce" : `partition ${(c.partition ?? 0) + 1}`}</span>
+                      <span className="text-ink-2">{c.state.toLowerCase()}{c.lease_holder_name ? ` · ${c.lease_holder_name}` : ""}</span>
+                    </div>
+                    <ProgressBar fraction={c.state === "SUCCEEDED" ? 1 : (c.fraction ?? 0)} />
+                    {c.error && <span className="text-[11px] text-ink-3">{c.error}</span>}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {!!job.objects?.length && (
+            <div>
+              <div className="mb-1 text-xs font-medium text-ink">Objects published</div>
+              <ul className="flex flex-col gap-1 text-xs">
+                {job.objects.map((o) => (
+                  <li key={o.id} className="num flex justify-between gap-3">
+                    <span className="font-mono text-ink">{o.name}</span>
+                    <span className="text-ink-2">{bytes(o.size_bytes)} · {o.holders.length} {o.holders.length === 1 ? "holder" : "holders"}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {job.result != null && (
             <div>
               <div className="mb-1 text-xs font-medium text-ink">Result</div>

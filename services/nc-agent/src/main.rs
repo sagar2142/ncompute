@@ -4,10 +4,16 @@ mod api;
 mod config;
 mod control;
 mod db;
+mod engine;
 mod executor;
+mod images;
+mod joincode;
 mod peers;
 mod state;
+mod storage;
 mod telemetry_loop;
+mod trust;
+mod updates;
 
 use anyhow::Context;
 use clap::Parser;
@@ -16,6 +22,14 @@ use state::AppState;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum EngineKind {
+    /// The local Docker engine (Docker Desktop, Docker Engine): development and CI.
+    Docker,
+    /// The Ncompute engine the desktop app installs into WSL 2 (ADR-0017).
+    Ncompute,
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "nc-agent", version, about = "Ncompute node agent")]
@@ -41,6 +55,23 @@ struct Cli {
     /// one machine). Never use in production.
     #[arg(long, hide = true)]
     force_relay: bool,
+    /// LAN testing only: allow a plain-http control plane at a private IPv4 address (session
+    /// tokens cross the local network unencrypted). Never on untrusted networks.
+    #[arg(long, env = "NC_AGENT_ALLOW_HTTP_LAN")]
+    allow_http_lan: bool,
+    /// Container engine for workloads.
+    #[arg(long, env = "NC_AGENT_ENGINE", value_enum, default_value_t = EngineKind::Docker)]
+    engine: EngineKind,
+    /// The Ncompute engine bundle: `engine-rootfs.tar.gz`, with `VERSION` next to it.
+    #[arg(long, env = "NC_AGENT_ENGINE_BUNDLE")]
+    engine_bundle: Option<PathBuf>,
+    /// WSL distro name of the Ncompute engine (tests run several side by side).
+    #[arg(long, env = "NC_AGENT_ENGINE_DISTRO", default_value = nc_engine::DISTRO, hide = true)]
+    engine_distro: String,
+    /// Standard job images, pinned by id, that this device may copy from peers
+    /// (`images.lock.json`, shipped with the desktop app).
+    #[arg(long, env = "NC_AGENT_IMAGE_LOCK")]
+    image_lock: Option<PathBuf>,
     /// Emit JSON logs.
     #[arg(long)]
     json_logs: bool,
@@ -64,6 +95,14 @@ async fn main() -> anyhow::Result<()> {
     if let Some(b) = cli.quic_bind {
         cfg.quic_bind = b;
     }
+    if cli.allow_http_lan {
+        cfg.allow_http_lan = true;
+    }
+    if cfg.allow_http_lan {
+        tracing::warn!(
+            "plain-http control planes on private LAN addresses are allowed (testing only)"
+        );
+    }
     tracing::info!(data_dir = %data_dir.display(), version = env!("CARGO_PKG_VERSION"), "starting nc-agent");
 
     let identity = Arc::new(
@@ -73,11 +112,37 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(fingerprint = %identity.fingerprint(), "device identity loaded");
 
     let db = db::Db::open(&data_dir).await?;
-    let executor = executor::Executor::init(&data_dir, identity.fingerprint().to_hex()).await;
-    if let Some(e) = &executor.engine {
-        tracing::info!(version = ?e.version, os = ?e.os_type, gpu_capable = e.gpu_capable, "sandbox engine ready");
-    }
+    let owner = identity.fingerprint().to_hex();
+    let (executor, managed) = match cli.engine {
+        EngineKind::Docker => (executor::Executor::init(&data_dir, owner).await, None),
+        EngineKind::Ncompute => {
+            let bundle = cli
+                .engine_bundle
+                .clone()
+                .context("--engine ncompute needs --engine-bundle")?;
+            let mut ecfg = nc_engine::EngineConfig::from_bundle(
+                bundle,
+                data_dir.join("engine"),
+                data_dir.join("work"),
+            )?;
+            ecfg.distro = cli.engine_distro.clone();
+            tracing::info!(distro = %ecfg.distro, version = %ecfg.version, "using the Ncompute engine");
+            (
+                executor::Executor::new(&data_dir, owner, "the Ncompute engine is starting"),
+                Some(nc_engine::ManagedEngine::new(ecfg)),
+            )
+        }
+    };
+    let image_lock = match &cli.image_lock {
+        Some(p) => Some(
+            images::ImageLock::load(p).with_context(|| format!("image lock {}", p.display()))?,
+        ),
+        None => None,
+    };
     let policy = db.load_policy().await?.unwrap_or_default();
+    let known_peers = db.load_known_peers().await.context("known peers")?;
+    let upload = Arc::new(nc_transfer::UploadLimiter::unlimited());
+    upload.set_mbps(policy.network.max_upload_mbps);
 
     let mut collector = nc_telemetry::Collector::new(&data_dir);
     let inventory = collector.inventory();
@@ -119,15 +184,24 @@ async fn main() -> anyhow::Result<()> {
         shutdown: AtomicBool::new(false),
         executor,
         cas: Arc::new(nc_cas::Cas::open(data_dir.join("cas")).context("opening CAS")?),
+        upload,
+        store: parking_lot::Mutex::new(Default::default()),
+        trust: parking_lot::Mutex::new(trust::Trust::new(known_peers)),
         runtime: tokio::runtime::Handle::current(),
         force_relay: cli.force_relay,
         reach: parking_lot::Mutex::new(Default::default()),
         heartbeat_now: tokio::sync::Notify::new(),
+        engine: managed.clone(),
+        engine_paused: AtomicBool::new(false),
+        engine_wake: tokio::sync::Notify::new(),
+        images: images::Images::new(image_lock, data_dir.join("tmp")),
+        shutdown_requested: tokio::sync::Notify::new(),
     });
     if cli.enable_fault_injection {
         tracing::warn!("fault injection ENABLED — for controlled tests only");
     }
     control::restore(&state).await?;
+    tokio::spawn(control::refresh_profile(state.clone()));
 
     write_endpoint_file(&data_dir, port, &api_token)?;
     let telemetry = telemetry_loop::spawn(state.clone(), collector);
@@ -137,11 +211,25 @@ async fn main() -> anyhow::Result<()> {
     let peer_task = tokio::spawn(peers::maintain(state.clone(), cancel.clone()));
     let exec_task = tokio::spawn(executor::assignment_loop(state.clone(), cancel.clone()));
     let usage_task = tokio::spawn(executor::usage_loop(state.clone(), cancel.clone()));
+    let store_task = tokio::spawn(storage::gc_loop(state.clone(), cancel.clone()));
+    let image_task = tokio::spawn(images::sync_loop(state.clone(), cancel.clone()));
+    // The engine outlives the other loops on shutdown: workloads stop (with a checkpoint
+    // where possible) before their engine does.
+    let engine_cancel = tokio_util::sync::CancellationToken::new();
+    let engine_task = managed
+        .clone()
+        .map(|e| tokio::spawn(engine::supervise(state.clone(), e, engine_cancel.clone())));
 
     tracing::info!(port, "local API listening on 127.0.0.1");
     let app = api::router(state.clone(), port);
+    let requested = state.clone();
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = shutdown_signal() => {}
+                _ = requested.shutdown_requested.notified() => {}
+            }
+        })
         .await
         .context("local API server")?;
 
@@ -152,10 +240,16 @@ async fn main() -> anyhow::Result<()> {
     let _ = peer_task.await;
     let _ = exec_task.await;
     let _ = usage_task.await;
+    let _ = store_task.await;
+    let _ = image_task.await;
     let stopped = state.executor.stop_all_local("agent shutting down");
     if stopped > 0 {
         tracing::warn!(stopped, "stopped running workloads on shutdown");
         tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    }
+    engine_cancel.cancel();
+    if let Some(t) = engine_task {
+        let _ = t.await;
     }
     let fabric = state.fabric.read().clone();
     if let Some(f) = fabric {

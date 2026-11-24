@@ -76,6 +76,70 @@ impl JobState {
     }
 }
 
+/// What a job row is (Phase 5: DISTRIBUTED map jobs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    /// An ordinary job: placed, leased and executed on one device.
+    #[default]
+    Single,
+    /// A DISTRIBUTED job: never placed itself; it runs as `partitions` partition jobs (and
+    /// an optional reduce job) and aggregates their results.
+    Group,
+    /// One partition of a group: an ordinary job with `NC_PARTITION` / `NC_PARTITIONS`.
+    Partition,
+    /// The group's reduce stage: an ordinary job whose input is every partition's result.
+    Reduce,
+}
+
+impl JobKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Group => "group",
+            Self::Partition => "partition",
+            Self::Reduce => "reduce",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "single" => Self::Single,
+            "group" => Self::Group,
+            "partition" => Self::Partition,
+            "reduce" => Self::Reduce,
+            _ => return None,
+        })
+    }
+}
+
+/// Most partitions one DISTRIBUTED job may have.
+pub const MAX_PARTITIONS: u32 = 256;
+
+/// A named object another job of the room published (Phase 12, distributed object
+/// memory). It is fetched peer-to-peer from its holders and mounted read-only at
+/// `/nc/in/objects/<name>` before the workload starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectInput {
+    /// The job (or DISTRIBUTED group) that published it.
+    pub scope: crate::ids::JobId,
+    pub name: String,
+}
+
+/// Object names: 1–64 of `a-z 0-9 . _ -`, starting with a letter or digit.
+pub fn valid_object_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 64
+        && n.as_bytes()[0].is_ascii_alphanumeric()
+        && n.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
+/// Most object inputs one job may declare.
+pub const MAX_OBJECT_INPUTS: usize = 64;
+/// Inline file holding every partition's result for the reduce stage.
+pub const PARTIALS_FILE: &str = "partials.json";
+
 impl fmt::Display for JobState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -181,8 +245,18 @@ pub struct JobSpec {
     pub max_retries: u32,
     /// Requests outbound network; requires owner `allow_network`.
     pub network: bool,
-    /// For DISTRIBUTED map jobs: number of independent partitions.
+    /// For DISTRIBUTED map jobs: number of independent partitions (2..=256). Each runs as
+    /// its own job with `NC_PARTITION` (0-based) and `NC_PARTITIONS` set.
     pub partitions: Option<u32>,
+    /// With `partitions`: run a reduce stage after every partition succeeded. It gets the
+    /// partition results as `/nc/in/partials.json` (a JSON array, in partition order) and
+    /// `NC_REDUCE=1`; its result becomes the job's result.
+    #[serde(default)]
+    pub reduce: bool,
+    /// Objects published by other jobs of the room, mounted at `/nc/in/objects/<name>`
+    /// (Phase 12). The job is placed only once all of them exist.
+    #[serde(default)]
+    pub objects: Vec<ObjectInput>,
     /// Small inputs shipped inside the spec (relative path under `/nc/in` → UTF-8 content),
     /// e.g. the entry script. Large inputs use content-addressed `inputs`.
     #[serde(default)]
@@ -227,7 +301,62 @@ impl JobSpec {
         if self.max_retries > 10 {
             return Err("max_retries must be ≤ 10".into());
         }
+        match self.partitions {
+            Some(p) if !(2..=MAX_PARTITIONS).contains(&p) => {
+                return Err(format!("partitions must be 2..={MAX_PARTITIONS}"));
+            }
+            None if self.mode == ExecutionMode::Distributed => {
+                return Err("DISTRIBUTED jobs need partitions (2 or more)".into());
+            }
+            None if self.reduce => return Err("reduce needs partitions".into()),
+            _ => {}
+        }
+        if self.partitions.is_some() && self.mode == ExecutionMode::Local {
+            return Err("a partitioned job cannot be LOCAL".into());
+        }
+        if self.objects.len() > MAX_OBJECT_INPUTS {
+            return Err(format!("at most {MAX_OBJECT_INPUTS} object inputs"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for o in &self.objects {
+            if !valid_object_name(&o.name) {
+                return Err(format!(
+                    "object name {:?} must be 1–64 of a-z 0-9 . _ -",
+                    o.name
+                ));
+            }
+            if !seen.insert(&o.name) {
+                return Err(format!(
+                    "object {:?} is listed twice (inputs are mounted by name)",
+                    o.name
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// The job one partition (or the reduce stage) runs: same image, command, resources and
+    /// checkpointing, its own name and environment, placed like an ordinary job.
+    pub fn stage(&self, kind: JobKind, partition: u32) -> JobSpec {
+        let k = self.partitions.unwrap_or(1);
+        let mut s = self.clone();
+        s.partitions = None;
+        s.reduce = false;
+        if s.mode == ExecutionMode::Distributed {
+            s.mode = ExecutionMode::Auto;
+        }
+        s.env.insert("NC_PARTITIONS".into(), k.to_string());
+        match kind {
+            JobKind::Reduce => {
+                s.name = format!("{} [reduce]", self.name);
+                s.env.insert("NC_REDUCE".into(), "1".into());
+            }
+            _ => {
+                s.name = format!("{} [{}/{k}]", self.name, partition + 1);
+                s.env.insert("NC_PARTITION".into(), partition.to_string());
+            }
+        }
+        s
     }
 }
 
@@ -265,12 +394,55 @@ mod tests {
             max_retries: 1,
             network: false,
             partitions: None,
+            reduce: false,
+            objects: vec![],
             inline_files: BTreeMap::from([("main.py".to_string(), "print(1)".to_string())]),
         };
         assert!(spec.validate().is_ok());
         for bad in ["../x", "/etc/passwd", "a/../../b", "a\\b", ""] {
             spec.inline_files = BTreeMap::from([(bad.to_string(), String::new())]);
             assert!(spec.validate().is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn partitioned_jobs_validate_and_split_into_stages() {
+        let mut spec: JobSpec = serde_json::from_value(serde_json::json!({
+            "name": "squares", "image": "img", "command": [], "env": {},
+            "resources": { "cpu_millicores": 1000, "memory_bytes": 67108864u64, "storage_bytes": 0, "gpu": null },
+            "checkpoint": { "adapter": "none", "interval_seconds": null, "replicas": 1 }, "inputs": [],
+            "mode": "DISTRIBUTED", "placement": { "prefer_device": null, "avoid_devices": [], "pin_device": null },
+            "estimate": { "class": "c", "reference_runtime_s": null, "work_units": null, "long_running": false },
+            "max_retries": 1, "network": false, "partitions": 4, "inline_files": {}
+        }))
+        .unwrap();
+        assert!(!spec.reduce, "older clients omit reduce");
+        assert!(spec.validate().is_ok());
+        let p = spec.stage(JobKind::Partition, 2);
+        assert_eq!(p.name, "squares [3/4]");
+        assert_eq!((p.partitions, p.mode), (None, ExecutionMode::Auto));
+        assert_eq!(p.env["NC_PARTITION"], "2");
+        assert_eq!(p.env["NC_PARTITIONS"], "4");
+        let r = spec.stage(JobKind::Reduce, 0);
+        assert_eq!(r.env["NC_REDUCE"], "1");
+        assert!(!r.env.contains_key("NC_PARTITION"));
+        for bad in [Some(1), Some(MAX_PARTITIONS + 1), None] {
+            spec.partitions = bad;
+            assert!(spec.validate().is_err(), "{bad:?}");
+        }
+        spec.mode = ExecutionMode::Auto;
+        spec.reduce = true;
+        assert!(spec.validate().is_err(), "reduce without partitions");
+        assert_eq!(JobKind::parse("reduce"), Some(JobKind::Reduce));
+    }
+
+    #[test]
+    fn object_names_are_plain() {
+        for ok in ["part-0", "a", "model.v2", "x_y"] {
+            assert!(valid_object_name(ok), "{ok}");
+        }
+        for bad in ["", "-a", "A", "a/b", "..", "a b", &"x".repeat(65)] {
+            assert!(!valid_object_name(bad), "{bad:?}");
         }
     }
 

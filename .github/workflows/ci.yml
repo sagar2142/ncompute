@@ -89,3 +89,4 @@ jobs:
           python-version: "3.12"
       - run: pip install -e "python/ncompute-sdk[test]"
       - run: pytest python/ncompute-sdk -q
+      - run: pytest deploy/docker/egress-proxy -q

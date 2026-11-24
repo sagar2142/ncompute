@@ -35,5 +35,6 @@ pub mod codes {
     pub const STALE_EPOCH: &str = "STALE_EPOCH";
     pub const UNSUPPORTED: &str = "UNSUPPORTED";
     pub const UNAVAILABLE: &str = "UNAVAILABLE";
+    pub const RATE_LIMITED: &str = "RATE_LIMITED";
     pub const INTERNAL: &str = "INTERNAL";
 }

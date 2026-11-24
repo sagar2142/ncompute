@@ -184,6 +184,91 @@ pub(crate) fn client_config(
     Ok(cfg)
 }
 
+/// Client side of HTTPS to a control plane that has no certificate from a public CA (a
+/// laptop hosting a room on a home network): accept exactly the server whose SPKI
+/// fingerprint starts with `pin` (16 bytes from a join code, or all 32). Names and CAs are
+/// not consulted; the TLS 1.3 handshake signature is still verified against the key.
+pub fn pinned_https_client(pin: &[u8]) -> Result<rustls::ClientConfig, Error> {
+    if pin.len() < 16 || pin.len() > 32 {
+        return Err(Error::General("a pin is 16 to 32 bytes".into()));
+    }
+    let p = provider();
+    Ok(rustls::ClientConfig::builder_with_provider(p.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedPrefix {
+            pin: pin.to_vec(),
+            provider: p,
+        }))
+        .with_no_client_auth())
+}
+
+/// HTTPS server side for such a control plane: its own key and self-signed certificate.
+pub fn https_server_config(id: &DeviceIdentity) -> Result<rustls::ServerConfig, Error> {
+    let (certs, key) = chain(id);
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(cfg)
+}
+
+#[derive(Debug)]
+struct PinnedPrefix {
+    pin: Vec<u8>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for PinnedPrefix {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let fp = fingerprint(end_entity)?;
+        if fp.0.starts_with(&self.pin) {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(Error::General(
+                "the server's key does not match the join code (wrong address, or someone in between)".into(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _m: &[u8],
+        _c: &CertificateDer<'_>,
+        _d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        tls12_refused()
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 /// Fingerprint of the peer on an established connection.
 pub(crate) fn peer_fingerprint(conn: &quinn::Connection) -> Option<Fingerprint> {
     let any = conn.peer_identity()?;

@@ -99,7 +99,7 @@ async fn device_lifecycle_rooms_and_audit() {
         .unwrap();
     assert_eq!(r.status(), 409);
 
-    // Challenge–response device auth.
+    // Challengeâ€“response device auth.
     let ch: DeviceChallengeResponse = http
         .post(format!("{base}/v1/devices/auth/challenge"))
         .json(&DeviceChallengeRequest {
@@ -156,6 +156,7 @@ async fn device_lifecycle_rooms_and_audit() {
         policy,
         summary: TelemetrySummary::default(),
         candidates: vec![],
+        dropped_checkpoints: vec![],
     };
     let r = http
         .post(format!("{base}/v1/devices/{}/heartbeat", reg.device_id))
@@ -287,5 +288,269 @@ async fn device_lifecycle_rooms_and_audit() {
         .await;
     assert!(tamper.is_err(), "audit_log must reject UPDATE");
 
+    db.drop().await;
+}
+
+/// ADR-0019: sign-out ends exactly that session, a password change ends the others, a
+/// device account can be claimed once, weak passwords are refused, and wrong passwords
+/// lock the account for the rest of the window.
+#[tokio::test]
+async fn accounts_sign_out_password_claim_and_limits() {
+    let Some(db) = TestDb::new("acct").await else {
+        return;
+    };
+    let base = serve(db.pool.clone()).await;
+    let http = reqwest::Client::new();
+    let login = |email: &'static str, password: &'static str| {
+        let http = http.clone();
+        let base = base.clone();
+        async move {
+            http.post(format!("{base}/v1/auth/login"))
+                .json(&json!({ "email": email, "password": password }))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let me = |token: String| {
+        let http = http.clone();
+        let base = base.clone();
+        async move {
+            http.get(format!("{base}/v1/me"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    // Weak or email-based passwords are refused at sign-up.
+    for pw in ["short", "password123", "carol.smith-2026"] {
+        let r = http
+            .post(format!("{base}/v1/accounts"))
+            .json(&json!({ "email": "carol.smith@example.com", "password": pw, "display_name": "Carol" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{pw}");
+    }
+    let carol = account(&http, &base, "carol.smith@example.com").await;
+    let second: SessionResponse = login("carol.smith@example.com", "correct-horse-battery")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me(carol.token.clone()).await, 200);
+
+    // Sign-out ends only that session.
+    let r = http
+        .post(format!("{base}/v1/auth/logout"))
+        .bearer_auth(&carol.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    assert_eq!(me(carol.token.clone()).await, 401);
+    assert_eq!(me(second.token.clone()).await, 200);
+
+    // A password change needs the current password and ends every other session.
+    let third: SessionResponse = login("carol.smith@example.com", "correct-horse-battery")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let r = http
+        .post(format!("{base}/v1/me/password"))
+        .bearer_auth(&second.token)
+        .json(
+            &json!({ "current_password": "not-the-password", "new_password": "violet-harbour-71" }),
+        )
+        .send()
+        .await
+        .unwrap();
+    // 403: the session itself is fine (401 would tell clients to sign in again).
+    assert_eq!(r.status(), 403);
+    assert_eq!(me(second.token.clone()).await, 200);
+    let r = http
+        .post(format!("{base}/v1/me/password"))
+        .bearer_auth(&second.token)
+        .json(&json!({ "current_password": "correct-horse-battery", "new_password": "violet-harbour-71" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    assert_eq!(me(second.token.clone()).await, 200);
+    assert_eq!(me(third.token.clone()).await, 401);
+    assert_eq!(
+        login("carol.smith@example.com", "correct-horse-battery")
+            .await
+            .status(),
+        401
+    );
+    assert_eq!(
+        login("carol.smith@example.com", "violet-harbour-71")
+            .await
+            .status(),
+        200
+    );
+
+    // Wrong passwords lock the account (5 per window); even the right one is refused then.
+    let dave = account(&http, &base, "dave@example.com").await;
+    for _ in 0..nc_control_plane::limits::MAX_FAILS_PER_ACCOUNT {
+        assert_eq!(
+            login("dave@example.com", "guess-guess-guess")
+                .await
+                .status(),
+            401
+        );
+    }
+    let r = login("dave@example.com", "correct-horse-battery").await;
+    assert_eq!(r.status(), 429);
+    let e: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(e["code"], json!("RATE_LIMITED"), "{e}");
+    // The existing session is unaffected.
+    assert_eq!(me(dave.token.clone()).await, 200);
+
+    // A device account (made by a join code in an earlier version) is claimed once.
+    let hash = nc_control_plane::auth::hash_password("random-device-password-1").unwrap();
+    sqlx::query("INSERT INTO accounts(id, email, display_name, password_hash) VALUES($1,$2,$3,$4)")
+        .bind(uuid::Uuid::new_v4())
+        .bind("friend.1a2b3c4d@devices.ncompute.invalid")
+        .bind("Friend")
+        .bind(hash)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let dev: SessionResponse = login(
+        "friend.1a2b3c4d@devices.ncompute.invalid",
+        "random-device-password-1",
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let claim = |token: String, email: &'static str| {
+        let http = http.clone();
+        let base = base.clone();
+        async move {
+            http.post(format!("{base}/v1/me/claim"))
+                .bearer_auth(token)
+                .json(&json!({ "email": email, "display_name": "Shreya", "password": "amber-lantern-58" }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert_eq!(claim(dev.token.clone(), "dave@example.com").await, 409); // taken
+    assert_eq!(claim(dev.token.clone(), "shreya@example.com").await, 200);
+    assert_eq!(claim(dev.token.clone(), "other@example.com").await, 409); // only once
+    assert_eq!(
+        login("shreya@example.com", "amber-lantern-58")
+            .await
+            .status(),
+        200
+    );
+    // New accounts cannot use the device-account domain.
+    let r = http
+        .post(format!("{base}/v1/accounts"))
+        .json(&json!({ "email": "x.00000000@devices.ncompute.invalid", "password": "amber-lantern-58", "display_name": "x" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+
+    db.drop().await;
+}
+
+/// Group owners remove members (and their computers leave with them); members may leave;
+/// nobody removes the owner; a member cannot remove others.
+#[tokio::test]
+async fn members_are_removed_by_managers_and_can_leave() {
+    let Some(db) = TestDb::new("mem").await else {
+        return;
+    };
+    let base = serve(db.pool.clone()).await;
+    let http = reqwest::Client::new();
+    let owner = account(&http, &base, "owner@example.com").await;
+    let bob = account(&http, &base, "bob@example.com").await;
+    let eve = account(&http, &base, "eve@example.com").await;
+    let room: RoomView = http
+        .post(format!("{base}/v1/rooms"))
+        .bearer_auth(&owner.token)
+        .json(&json!({ "name": "lab" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for who in [&bob, &eve] {
+        let inv: InviteResponse = http
+            .post(format!("{base}/v1/rooms/{}/invites", room.id))
+            .bearer_auth(&owner.token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let r = http
+            .post(format!("{base}/v1/rooms/join"))
+            .bearer_auth(&who.token)
+            .json(&JoinRoomRequest { code: inv.code })
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+    }
+    let remove = |token: String, account: nc_core::AccountId| {
+        let http = http.clone();
+        let base = base.clone();
+        let room = room.id;
+        async move {
+            http.delete(format!("{base}/v1/rooms/{room}/members/{account}"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    let get = |token: String| {
+        let http = http.clone();
+        let base = base.clone();
+        let room = room.id;
+        async move {
+            http.get(format!("{base}/v1/rooms/{room}"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    // A member cannot remove another member or the owner.
+    assert_eq!(remove(bob.token.clone(), eve.account_id).await, 403);
+    assert_eq!(remove(bob.token.clone(), owner.account_id).await, 403);
+    // The owner cannot be removed, not even by themself.
+    assert_eq!(remove(owner.token.clone(), owner.account_id).await, 409);
+    // The owner removes Eve; Bob leaves on his own.
+    assert_eq!(remove(owner.token.clone(), eve.account_id).await, 204);
+    assert_eq!(get(eve.token.clone()).await, 404);
+    assert_eq!(remove(bob.token.clone(), bob.account_id).await, 204);
+    assert_eq!(get(bob.token.clone()).await, 404);
+    let v: RoomView = http
+        .get(format!("{base}/v1/rooms/{}", room.id))
+        .bearer_auth(&owner.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v.members.len(), 1);
     db.drop().await;
 }

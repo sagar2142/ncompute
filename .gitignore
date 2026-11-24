@@ -51,3 +51,10 @@ bench-out/
 !.vscode/settings.json
 .DS_Store
 Thumbs.db
+
+# Desktop installer inputs (built by scripts/build-desktop.ps1, never committed)
+apps/desktop/src-tauri/binaries/
+apps/desktop/src-tauri/resources/
+
+# Signed app releases made by scripts/release.ps1 (published, not committed)
+/release/

@@ -7,7 +7,7 @@ use nc_api::control::*;
 mod common;
 
 use common::{TestDb, layers};
-use nc_control_plane::{AppState, Config, router, spawn_background};
+use nc_control_plane::{AppState, Config, RetentionConfig, router, spawn_background};
 use nc_core::resources::CapacityView;
 use serde_json::json;
 use std::time::Duration;
@@ -28,6 +28,11 @@ async fn setup(pool: sqlx::PgPool) -> Ctx {
         lease_grace: chrono::Duration::seconds(0),
         tick: Duration::from_millis(100),
         long_poll: Duration::from_secs(2),
+        retention: RetentionConfig {
+            per_job: 2,
+            linger: Duration::ZERO,
+            sweep_every: Duration::from_millis(100),
+        },
         ..Config::default()
     };
     let state = AppState::new(pool, config);
@@ -154,6 +159,10 @@ async fn setup(pool: sqlx::PgPool) -> Ctx {
 }
 
 async fn heartbeat(c: &Ctx) {
+    heartbeat_with(c, vec![]).await;
+}
+
+async fn heartbeat_with(c: &Ctx, dropped: Vec<String>) -> HeartbeatResponse {
     let policy = nc_core::policy::SharingPolicy {
         enabled: true,
         version: 1,
@@ -176,6 +185,7 @@ async fn heartbeat(c: &Ctx) {
             ..Default::default()
         },
         candidates: vec![],
+        dropped_checkpoints: dropped,
     };
     let r = c
         .http
@@ -186,6 +196,7 @@ async fn heartbeat(c: &Ctx) {
         .await
         .unwrap();
     assert!(r.status().is_success());
+    r.json().await.unwrap()
 }
 
 fn job_spec(name: &str) -> serde_json::Value {
@@ -421,6 +432,9 @@ async fn checkpoints_are_fenced_and_used_for_restore() {
                                  "step": seq * 10, "state_digest": "d", "create_ms": 1, "ingest_ms": 1 })
     };
     assert_eq!(exec(&c, j.id, 1, "checkpoints", reg(1)).await, 200);
+    // A device that retries after a lost reply (control plane restart) gets the same
+    // checkpoint, not an error or a second one (checked by `checkpoints.len()` below).
+    assert_eq!(exec(&c, j.id, 1, "checkpoints", reg(1)).await, 200);
     // Let the lease lapse → re-granted under epoch 2 with a restore source.
     let mut v = job(&c, j.id).await;
     for _ in 0..100 {
@@ -445,5 +459,358 @@ async fn checkpoints_are_fenced_and_used_for_restore() {
     assert_eq!(src.seq, 1);
     assert_eq!(src.holders, vec![c.device]);
     assert_eq!(v.checkpoints.len(), 1);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn retention_releases_old_and_finished_checkpoints() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let mut body = job_spec("retain");
+    body["spec"]["checkpoint"]["adapter"] = json!("pytorch");
+    let j: JobView = c
+        .http
+        .post(format!("{}/v1/rooms/{}/jobs", c.base, c.room))
+        .bearer_auth(&c.user)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(exec(&c, j.id, 1, "start", json!({})).await, 200);
+    let hash = |seq: u64| format!("{seq:02}").repeat(32);
+    for seq in 1..=3u64 {
+        let reg = json!({ "seq": seq, "manifest_hash": hash(seq), "size_bytes": 10, "new_bytes": 10,
+                          "step": seq * 10, "state_digest": "d", "create_ms": 1, "ingest_ms": 1 });
+        assert_eq!(exec(&c, j.id, 1, "checkpoints", reg).await, 200);
+    }
+    let retained = |r: &HeartbeatResponse| {
+        let mut v = r.retain.clone().expect("retain list");
+        v.sort();
+        v
+    };
+    // Keep the newest 2 per job: seq 1 is released.
+    let mut r = heartbeat_with(&c, vec![]).await;
+    for _ in 0..50 {
+        if retained(&r).len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        r = heartbeat_with(&c, vec![]).await;
+    }
+    assert_eq!(retained(&r), vec![hash(2), hash(3)]);
+    // The device reports it lost seq 2: no longer a holder.
+    let r = heartbeat_with(&c, vec![hash(2)]).await;
+    assert_eq!(retained(&r), vec![hash(3)]);
+    let v = job(&c, j.id).await;
+    assert_eq!(
+        v.checkpoints.len(),
+        3,
+        "checkpoint records stay; only replicas go"
+    );
+    // Once the job finished (linger 0 here), its last checkpoint is released too.
+    let done = json!({ "exit_code": 0, "oom_killed": false, "error": null, "result": { "x": 1 }, "log_lines": [], "duration_ms": 5 });
+    assert_eq!(exec(&c, j.id, 1, "complete", done).await, 200);
+    let mut r = heartbeat_with(&c, vec![]).await;
+    for _ in 0..50 {
+        if retained(&r).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        r = heartbeat_with(&c, vec![]).await;
+    }
+    assert_eq!(retained(&r), Vec::<String>::new());
+    db.drop().await;
+}
+
+async fn wait_holder(c: &Ctx, id: nc_core::JobId) -> JobView {
+    let mut v = job(c, id).await;
+    for _ in 0..100 {
+        if v.lease_holder.is_some() {
+            break;
+        }
+        heartbeat(c).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        v = job(c, id).await;
+    }
+    assert_eq!(
+        v.lease_holder,
+        Some(c.device),
+        "{} not placed: {:?}",
+        v.name,
+        v.waiting_reason
+    );
+    v
+}
+
+async fn wait_group(c: &Ctx, id: nc_core::JobId, until: impl Fn(&JobView) -> bool) -> JobView {
+    let mut v = job(c, id).await;
+    for _ in 0..100 {
+        if until(&v) {
+            break;
+        }
+        heartbeat(c).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        v = job(c, id).await;
+    }
+    v
+}
+
+fn done(result: serde_json::Value, exit_code: i64) -> serde_json::Value {
+    json!({ "exit_code": exit_code, "oom_killed": false, "error": null, "result": result, "log_lines": [], "duration_ms": 5 })
+}
+
+#[tokio::test]
+async fn distributed_job_runs_partitions_then_reduce() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let mut body = job_spec("squares");
+    body["spec"]["mode"] = json!("DISTRIBUTED");
+    body["spec"]["partitions"] = json!(3);
+    body["spec"]["reduce"] = json!(true);
+    let g: JobView = c
+        .http
+        .post(format!("{}/v1/rooms/{}/jobs", c.base, c.room))
+        .bearer_auth(&c.user)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(g.kind, nc_core::job::JobKind::Group);
+    assert_eq!(g.state, JobState::Running);
+    assert_eq!(g.lease_holder, None, "a group is never placed itself");
+    assert_eq!(g.children.len(), 3);
+    // Each partition is an ordinary job: placed, started, completed with its own result.
+    for (i, ch) in g.children.iter().enumerate() {
+        assert_eq!(ch.partition, Some(i as u32));
+        let v = wait_holder(&c, ch.id).await;
+        assert_eq!(v.parent_id, Some(g.id));
+        assert_eq!(v.spec.env["NC_PARTITION"], i.to_string());
+        assert_eq!(v.spec.env["NC_PARTITIONS"], "3");
+        assert_eq!(exec(&c, ch.id, 1, "start", json!({})).await, 200);
+        assert_eq!(
+            exec(&c, ch.id, 1, "complete", done(json!({ "sum": i * 10 }), 0)).await,
+            200
+        );
+    }
+    // All partitions done: the reduce stage starts with their results, in partition order.
+    // (The view reads the group row and its stages separately: wait for both.)
+    let v = wait_group(&c, g.id, |v| {
+        v.children
+            .iter()
+            .any(|x| x.kind == nc_core::job::JobKind::Reduce)
+            && v.progress.as_ref().is_some_and(|p| p.fraction >= 0.74)
+    })
+    .await;
+    let reduce = v
+        .children
+        .iter()
+        .find(|x| x.kind == nc_core::job::JobKind::Reduce)
+        .unwrap();
+    let r = wait_holder(&c, reduce.id).await;
+    assert_eq!(r.spec.env["NC_REDUCE"], "1");
+    let partials: serde_json::Value =
+        serde_json::from_str(&r.spec.inline_files["partials.json"]).unwrap();
+    assert_eq!(
+        partials,
+        json!([{ "sum": 0 }, { "sum": 10 }, { "sum": 20 }])
+    );
+    let p = v.progress.clone().unwrap();
+    assert!(p.fraction >= 0.74, "3 of 4 stages done: {p:?}");
+    assert_eq!(exec(&c, reduce.id, 1, "start", json!({})).await, 200);
+    assert_eq!(
+        exec(
+            &c,
+            reduce.id,
+            1,
+            "complete",
+            done(json!({ "total": 30 }), 0)
+        )
+        .await,
+        200
+    );
+    let v = wait_group(&c, g.id, |v| v.state.is_terminal()).await;
+    assert_eq!(v.state, JobState::Succeeded);
+    assert_eq!(v.result, Some(json!({ "total": 30 })));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_failed_partition_fails_the_group_and_cancels_the_rest() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let mut body = job_spec("fragile");
+    body["spec"]["partitions"] = json!(2);
+    body["spec"]["max_retries"] = json!(0);
+    let g: JobView = c
+        .http
+        .post(format!("{}/v1/rooms/{}/jobs", c.base, c.room))
+        .bearer_auth(&c.user)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (first, second) = (g.children[0].id, g.children[1].id);
+    for id in [first, second] {
+        wait_holder(&c, id).await;
+        assert_eq!(exec(&c, id, 1, "start", json!({})).await, 200);
+    }
+    assert_eq!(
+        exec(&c, first, 1, "complete", done(serde_json::Value::Null, 1)).await,
+        200
+    );
+    let v = wait_group(&c, g.id, |v| v.state.is_terminal()).await;
+    assert_eq!(v.state, JobState::Failed);
+    assert!(
+        v.error
+            .as_deref()
+            .unwrap()
+            .starts_with("partition 1/2 failed"),
+        "{:?}",
+        v.error
+    );
+    let s = job(&c, second).await;
+    assert_eq!(
+        s.state,
+        JobState::Cancelled,
+        "the other partition was cancelled"
+    );
+    // Its worker is fenced: completing now is refused.
+    assert_eq!(
+        exec(&c, second, 1, "complete", done(json!({}), 0)).await,
+        409
+    );
+    db.drop().await;
+}
+
+async fn publish(
+    c: &Ctx,
+    job: nc_core::JobId,
+    epoch: u64,
+    name: &str,
+    fill: u8,
+) -> reqwest::StatusCode {
+    exec(c, job, epoch, "objects", json!({ "name": name, "manifest_hash": format!("{fill:02x}").repeat(32), "size_bytes": 1000 })).await
+}
+
+#[tokio::test]
+async fn objects_gate_placement_and_flow_into_reduce() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    // A producer runs; a consumer that needs its object waits until it is published.
+    let producer = submit(&c, "producer").await;
+    wait_holder(&c, producer.id).await;
+    assert_eq!(exec(&c, producer.id, 1, "start", json!({})).await, 200);
+    let mut body = job_spec("consumer");
+    body["spec"]["objects"] = json!([{ "scope": producer.id, "name": "weights" }]);
+    let consumer: JobView = c
+        .http
+        .post(format!("{}/v1/rooms/{}/jobs", c.base, c.room))
+        .bearer_auth(&c.user)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let v = wait_group(&c, consumer.id, |v| v.waiting_reason.is_some()).await;
+    assert_eq!(v.lease_holder, None);
+    assert!(
+        v.waiting_reason
+            .as_deref()
+            .unwrap()
+            .contains("waiting for object"),
+        "{:?}",
+        v.waiting_reason
+    );
+    // Only the current execution may publish.
+    assert_eq!(publish(&c, producer.id, 7, "weights", 1).await, 409);
+    assert_eq!(publish(&c, producer.id, 1, "Bad Name", 1).await, 400);
+    assert_eq!(publish(&c, producer.id, 1, "weights", 1).await, 200);
+    let p = job(&c, producer.id).await;
+    assert_eq!(p.objects.len(), 1);
+    assert_eq!(p.objects[0].holders, vec![c.device]);
+    // Now the consumer is placed, and its agent learns where to fetch the input.
+    wait_holder(&c, consumer.id).await;
+    let inputs: Vec<ObjectView> = c
+        .http
+        .get(format!("{}/v1/jobs/{}/inputs", c.base, consumer.id))
+        .bearer_auth(&c.device_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].manifest_hash, "01".repeat(32));
+    assert_eq!(inputs[0].holders, vec![c.device]);
+
+    // Partitions publish into their group; the reduce stage inherits every object.
+    let mut body = job_spec("shards");
+    body["spec"]["partitions"] = json!(2);
+    body["spec"]["reduce"] = json!(true);
+    let g: JobView = c
+        .http
+        .post(format!("{}/v1/rooms/{}/jobs", c.base, c.room))
+        .bearer_auth(&c.user)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for (i, ch) in g.children.iter().enumerate() {
+        wait_holder(&c, ch.id).await;
+        assert_eq!(exec(&c, ch.id, 1, "start", json!({})).await, 200);
+        assert_eq!(
+            publish(&c, ch.id, 1, &format!("part-{i}"), 2 + i as u8).await,
+            200
+        );
+        assert_eq!(
+            exec(&c, ch.id, 1, "complete", done(json!({ "i": i }), 0)).await,
+            200
+        );
+    }
+    let v = wait_group(&c, g.id, |v| {
+        v.children
+            .iter()
+            .any(|x| x.kind == nc_core::job::JobKind::Reduce)
+    })
+    .await;
+    assert_eq!(
+        v.objects
+            .iter()
+            .map(|o| o.name.as_str())
+            .collect::<Vec<_>>(),
+        ["part-0", "part-1"]
+    );
+    let reduce = v
+        .children
+        .iter()
+        .find(|x| x.kind == nc_core::job::JobKind::Reduce)
+        .unwrap();
+    let r = job(&c, reduce.id).await;
+    let names: Vec<&str> = r.spec.objects.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(names, ["part-0", "part-1"]);
+    assert!(r.spec.objects.iter().all(|o| o.scope == g.id));
     db.drop().await;
 }

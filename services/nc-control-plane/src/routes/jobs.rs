@@ -63,9 +63,12 @@ pub async fn submit(
     }
     let id = JobId::new();
     let mut tx = s.pool.begin().await?;
+    // A DISTRIBUTED job becomes a group (never placed) and one ordinary job per partition.
+    let partitions = req.spec.partitions.unwrap_or(0);
+    let group = partitions >= 2;
     sqlx::query(
-        "INSERT INTO jobs(id, room_id, submitter_id, submitter_device, name, spec, state, max_retries)
-         VALUES($1,$2,$3,$4,$5,$6,'PENDING',$7)",
+        "INSERT INTO jobs(id, room_id, submitter_id, submitter_device, name, spec, state, max_retries, kind, started_at)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9, CASE WHEN $9 = 'group' THEN now() END)",
     )
     .bind(id.0)
     .bind(room)
@@ -73,9 +76,27 @@ pub async fn submit(
     .bind(req.submitter_device.map(|d| d.0))
     .bind(req.spec.name.trim())
     .bind(serde_json::to_value(&req.spec).map_err(anyhow::Error::from)?)
+    .bind(if group { "RUNNING" } else { "PENDING" })
     .bind(req.spec.max_retries as i32)
+    .bind(if group { "group" } else { "single" })
     .execute(&mut *tx)
     .await?;
+    let mut stages = Vec::new();
+    for i in 0..if group { partitions } else { 0 } {
+        stages.push(
+            crate::groups::insert_stage(
+                &mut tx,
+                id.0,
+                room,
+                user.account_id,
+                req.submitter_device,
+                &req.spec,
+                nc_core::job::JobKind::Partition,
+                i,
+            )
+            .await?,
+        );
+    }
     audit::append_tx(
         &mut tx,
         Event {
@@ -89,7 +110,12 @@ pub async fn submit(
     .await?;
     tx.commit().await?;
     // Place immediately (the background loop retries if nothing is eligible yet).
-    placement::try_place(&s, id).await?;
+    if stages.is_empty() {
+        placement::try_place(&s, id).await?;
+    }
+    for st in stages {
+        placement::try_place(&s, JobId(st)).await?;
+    }
     view(&s, id.0).await.map(Json)
 }
 
@@ -150,6 +176,7 @@ pub async fn cancel(
     .ok_or_else(|| AppError::not_found("job not found"))?;
     let (room, submitter, holder, epoch): (uuid::Uuid, uuid::Uuid, Option<uuid::Uuid>, i64) =
         (row.get(0), row.get(1), row.get(2), row.get(3));
+    let mut holders = Vec::new();
     let role = room_role(&s, room, &user).await?;
     if submitter != user.account_id.0 && !role.can_manage() {
         return Err(AppError::forbidden(
@@ -166,12 +193,16 @@ pub async fn cancel(
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    let mut wake = Vec::new();
     if n == 1 {
         sqlx::query("UPDATE job_executions SET state = 'CANCELLED', ended_at = now(), reason = 'cancelled by user' WHERE job_id = $1 AND epoch = $2 AND state IN ('GRANTED','RUNNING')")
             .bind(id)
             .bind(epoch)
             .execute(&mut *tx)
             .await?;
+        wake = crate::routes::migration::abandon_for_job(&mut tx, id, "job cancelled").await?;
+        // A DISTRIBUTED job: cancel its stages too.
+        holders = crate::groups::cancel_stages(&mut tx, id, "group cancelled by user").await?;
         audit::append_tx(
             &mut tx,
             Event {
@@ -187,6 +218,9 @@ pub async fn cancel(
     tx.commit().await?;
     if let Some(h) = holder {
         s.notifier.wake(DeviceId(h)); // fast fencing via the long-poll `valid` set
+    }
+    for d in wake.into_iter().chain(holders) {
+        s.notifier.wake(d);
     }
     view(&s, id).await.map(Json)
 }
@@ -426,7 +460,18 @@ pub async fn complete(
         },
     )
     .await?;
+    // The source finished before a pending migration paused it (e.g. while the destination
+    // was still pre-warming): nothing left to move.
+    let wake = crate::routes::migration::abandon_for_job(
+        &mut tx,
+        p.job,
+        "the job's execution ended before the migration checkpoint",
+    )
+    .await?;
     tx.commit().await?;
+    for d in wake {
+        s.notifier.wake(d);
+    }
     view(&s, p.job).await.map(Json)
 }
 
@@ -460,7 +505,16 @@ pub async fn reject(
         .bind(req.reason.chars().take(500).collect::<String>())
         .execute(&mut *tx)
         .await?;
+    let wake = crate::routes::migration::abandon_for_job(
+        &mut tx,
+        p.job,
+        "the source device gave the job back",
+    )
+    .await?;
     tx.commit().await?;
+    for d in wake {
+        s.notifier.wake(d);
+    }
     view(&s, p.job).await.map(Json)
 }
 
@@ -470,7 +524,7 @@ pub(crate) async fn view(s: &AppState, id: uuid::Uuid) -> Result<JobView, AppErr
     let r = sqlx::query(
         "SELECT j.room_id, a.email, j.name, j.state, j.current_epoch, j.lease_holder, d.name, j.attempts,
                 j.max_retries, j.progress, j.result, j.error, j.waiting_reason, j.log_tail, j.created_at,
-                j.started_at, j.finished_at, j.spec
+                j.started_at, j.finished_at, j.spec, j.kind, j.parent_id, j.partition
          FROM jobs j JOIN accounts a ON a.id = j.submitter_id LEFT JOIN devices d ON d.id = j.lease_holder
          WHERE j.id = $1",
     )
@@ -539,6 +593,13 @@ pub(crate) async fn view(s: &AppState, id: uuid::Uuid) -> Result<JobView, AppErr
     {
         migrations.push(crate::routes::migration::migration_view(s, m.get(0)).await?);
     }
+    let kind = nc_core::job::JobKind::parse(&r.get::<String, _>(18)).unwrap_or_default();
+    let children = if kind == nc_core::job::JobKind::Group {
+        crate::groups::children(s, id).await?
+    } else {
+        Vec::new()
+    };
+    let objects = crate::objects::for_scope(s, id).await?;
     Ok(JobView {
         id: JobId(id),
         room_id: RoomId(r.get(0)),
@@ -565,5 +626,10 @@ pub(crate) async fn view(s: &AppState, id: uuid::Uuid) -> Result<JobView, AppErr
         executions,
         checkpoints,
         migrations,
+        kind,
+        parent_id: r.get::<Option<uuid::Uuid>, _>(19).map(JobId),
+        partition: r.get::<Option<i32>, _>(20).map(|p| p as u32),
+        children,
+        objects,
     })
 }

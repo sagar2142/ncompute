@@ -48,6 +48,9 @@ message Envelope {
     // Link measurement
     BandwidthProbe bandwidth_probe = 36;
     ProbeData probe_data = 37;
+    // Job images between peers (ADR-0017)
+    ImageCatalogQuery image_catalog_query = 38;
+    ImageCatalog image_catalog = 39;
   }
 }
 
@@ -75,6 +78,32 @@ message BandwidthProbe {
 
 message ProbeData {
   uint32 bytes = 1;
+}
+
+// Job images (ADR-0017). A device that lacks a standard job image asks its peers which of
+// the exact images it wants (reference + image id) they can give. A holder answers only for
+// images it has under that id, exporting each into its content-addressed store the first
+// time (`preparing` until then); the asker then fetches the archive like any manifest tree
+// and checks it against its own pinned list before loading it.
+message ImageCatalogQuery {
+  repeated ImageWant wants = 1;
+}
+
+message ImageWant {
+  string reference = 1;  // e.g. ncompute/worker-python:3.12-cpu
+  string id = 2;         // sha256:... (the image id the asker's lock pins)
+}
+
+message ImageCatalog {
+  repeated ImageOffer offers = 1;
+}
+
+message ImageOffer {
+  string reference = 1;
+  string id = 2;
+  string manifest_hash = 3;  // hex; empty while the holder is still exporting it
+  uint64 size = 4;           // archive bytes
+  bool preparing = 5;
 }
 
 message Ping { uint64 sent_unix_nanos = 1; }

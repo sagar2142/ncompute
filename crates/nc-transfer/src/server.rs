@@ -1,6 +1,6 @@
 //! Holder side: serves manifests, chunks, and bandwidth probes to pinned peers.
 
-use crate::{MAX_BATCH, MAX_PROBE_BYTES};
+use crate::{MAX_BATCH, MAX_PROBE_BYTES, UploadLimiter};
 use async_trait::async_trait;
 use nc_cas::{Cas, CasError, Compression};
 use nc_core::{DeviceId, Hash32};
@@ -21,6 +21,16 @@ pub struct TransferServer {
     cas: Arc<Cas>,
     probe_interval: Duration,
     last_probe: Mutex<HashMap<DeviceId, Instant>>,
+    upload: Arc<UploadLimiter>,
+    images: Option<Arc<dyn ImageProvider>>,
+}
+
+/// Answers image catalog queries (ADR-0017): which of the wanted images this device can
+/// give, exporting them into the CAS on demand. The archive itself is then served as an
+/// ordinary manifest tree.
+#[async_trait]
+pub trait ImageProvider: Send + Sync {
+    async fn offers(&self, peer: DeviceId, wants: Vec<v1::ImageWant>) -> Vec<v1::ImageOffer>;
 }
 
 impl TransferServer {
@@ -32,7 +42,21 @@ impl TransferServer {
             cas,
             probe_interval: Self::PROBE_INTERVAL,
             last_probe: Mutex::new(HashMap::new()),
+            upload: Arc::new(UploadLimiter::unlimited()),
+            images: None,
         }
+    }
+
+    /// Offer job images to peers.
+    pub fn with_images(mut self, p: Arc<dyn ImageProvider>) -> Self {
+        self.images = Some(p);
+        self
+    }
+
+    /// Share the owner's upload cap (the agent updates it when the policy changes).
+    pub fn with_upload_limiter(mut self, l: Arc<UploadLimiter>) -> Self {
+        self.upload = l;
+        self
     }
 
     pub fn with_probe_interval(mut self, d: Duration) -> Self {
@@ -159,13 +183,29 @@ impl TransferServer {
                     },
                 )
                 .await?;
-                let block = vec![0u8; 64 * 1024];
+                let block = vec![0u8; crate::limit::PIECE];
                 let mut left = bytes as usize;
                 while left > 0 {
                     let n = left.min(block.len());
-                    send.write_all(&block[..n]).await?;
+                    self.upload.write_all(send, &block[..n]).await?;
                     left -= n;
                 }
+                Ok(())
+            }
+            Some(envelope::Body::ImageCatalogQuery(q)) => {
+                let wants: Vec<v1::ImageWant> = q.wants.into_iter().take(32).collect();
+                let offers = match &self.images {
+                    Some(p) => p.offers(peer, wants).await,
+                    None => Vec::new(),
+                };
+                write_msg(
+                    send,
+                    &Envelope {
+                        request_id: id,
+                        body: Some(envelope::Body::ImageCatalog(v1::ImageCatalog { offers })),
+                    },
+                )
+                .await?;
                 Ok(())
             }
             _ => {
@@ -210,7 +250,7 @@ impl TransferServer {
                 })),
             };
             write_msg(send, &header).await?;
-            send.write_all(&payload).await?;
+            self.upload.write_all(send, &payload).await?;
         }
         Ok(())
     }

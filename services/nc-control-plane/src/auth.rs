@@ -73,6 +73,8 @@ fn bearer(parts: &Parts) -> Option<&str> {
 pub struct UserAuth {
     pub account_id: AccountId,
     pub email: String,
+    /// Hash of the session token used for this request (sign-out ends exactly this one).
+    pub token_hash: Vec<u8>,
 }
 
 impl FromRequestParts<Arc<AppState>> for UserAuth {
@@ -94,6 +96,7 @@ impl FromRequestParts<Arc<AppState>> for UserAuth {
         Ok(Self {
             account_id: AccountId(row.get(0)),
             email: row.get(1),
+            token_hash: token_hash(t),
         })
     }
 }

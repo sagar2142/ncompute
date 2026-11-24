@@ -2,6 +2,8 @@
 
 Same seed, same data, same order: an uninterrupted run and a run that is checkpointed,
 migrated to another computer, and restored must end with bitwise-identical weights.
+TRAIN_DEVICE=cuda trains on the granted GPU (Phase 6); data and the shuffle are generated
+on the CPU either way, so only the arithmetic moves.
 """
 import os
 import time
@@ -15,6 +17,7 @@ STEPS = 400
 # Pacing only (wall-clock length of the job); does not change any computed value.
 STEP_SLEEP_S = float(os.environ.get("TRAIN_STEP_SLEEP_S", "0.08"))
 BATCH = 64
+DEVICE = torch.device(os.environ.get("TRAIN_DEVICE", "cpu"))
 torch.manual_seed(1234)
 torch.use_deterministic_algorithms(True)
 
@@ -23,8 +26,9 @@ g = torch.Generator().manual_seed(42)
 X = torch.randn(4096, 32, generator=g)
 w_true = torch.randn(32, 1, generator=g)
 Y = X @ w_true + 0.1 * torch.randn(4096, 1, generator=g)
+X, Y = X.to(DEVICE), Y.to(DEVICE)
 
-model = torch.nn.Sequential(torch.nn.Linear(32, 64), torch.nn.Tanh(), torch.nn.Linear(64, 1))
+model = torch.nn.Sequential(torch.nn.Linear(32, 64), torch.nn.Tanh(), torch.nn.Linear(64, 1)).to(DEVICE)
 opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-2)
 sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=STEPS)
 
@@ -48,7 +52,7 @@ while step < STEPS:
         # Shuffle with the global RNG: its state is part of the checkpoint.
         torch.manual_seed(1000 + epoch)
         perm = torch.randperm(len(X))
-    idx = perm[pos : pos + BATCH]
+    idx = perm[pos : pos + BATCH].to(DEVICE)
     pos += BATCH
     loss = torch.nn.functional.mse_loss(model(X[idx]), Y[idx])
     opt.zero_grad()
@@ -70,4 +74,5 @@ ncompute.result({
     "resumed_from_step": resumed_from,
     "steps_run_in_this_execution": steps_here,
     "execution_epoch": ncompute.epoch(),
+    "device": torch.cuda.get_device_name(0) if DEVICE.type == "cuda" else "cpu",
 })

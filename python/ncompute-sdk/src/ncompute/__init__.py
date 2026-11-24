@@ -19,7 +19,10 @@ import sys
 import time
 from typing import Any
 
-__all__ = ["progress", "result", "log", "job_id", "epoch", "OUT_DIR", "IN_DIR", "CKPT_DIR", "CONTROL_DIR"]
+__all__ = [
+    "progress", "result", "log", "job_id", "epoch", "partition", "shard_range", "is_reduce", "partials",
+    "OUT_DIR", "IN_DIR", "CKPT_DIR", "CONTROL_DIR",
+]
 
 IN_DIR = os.environ.get("NC_IN_DIR", "/nc/in")
 OUT_DIR = os.environ.get("NC_OUT_DIR", "/nc/out")
@@ -70,3 +73,35 @@ def result(value: Any) -> str:
     os.replace(tmp, path)
     _emit("result", path="result.json", bytes=len(data))
     return path
+
+
+# ---------------------------------------------------------------- DISTRIBUTED jobs (Phase 5)
+
+def partition() -> tuple[int, int] | None:
+    """``(index, count)`` when this execution is one partition of a DISTRIBUTED job (index
+    is 0-based), else ``None``."""
+    i, k = os.environ.get("NC_PARTITION"), os.environ.get("NC_PARTITIONS")
+    if i is None or k is None:
+        return None
+    return int(i), int(k)
+
+
+def shard_range(n: int) -> range:
+    """The contiguous slice of ``range(n)`` this partition owns (all of it outside a
+    DISTRIBUTED job). Slices of all partitions cover ``range(n)`` exactly once."""
+    p = partition()
+    if p is None:
+        return range(n)
+    i, k = p
+    return range(n * i // k, n * (i + 1) // k)
+
+
+def is_reduce() -> bool:
+    """This execution is the reduce stage of a DISTRIBUTED job."""
+    return os.environ.get("NC_REDUCE") == "1"
+
+
+def partials() -> list[Any]:
+    """In the reduce stage: every partition's result, in partition order."""
+    with open(os.path.join(IN_DIR, "partials.json"), encoding="utf-8") as f:
+        return json.load(f)

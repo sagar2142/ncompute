@@ -4,13 +4,13 @@
 // zero, complete, and verify integrity + ownership. Correctness check: the migrated run's
 // final weights are bitwise identical to an uninterrupted reference run.
 import { readFileSync } from "node:fs";
-import { agent, A_DIR, B_DIR, follow, sleep, spec } from "./agent.mjs";
+import { A_DIR, agent, B_DIR, B_NAME, follow, sleep, spec } from "./agent.mjs";
 
 const A = agent(A_DIR);
 const B = agent(B_DIR);
 const room = (await A.get("/v1/rooms"))[0];
-const aId = room.devices.find((d) => d.name !== "agent-b").id;
-const bId = room.devices.find((d) => d.name === "agent-b").id;
+const aId = room.devices.find((d) => d.name !== B_NAME).id;
+const bId = room.devices.find((d) => d.name === B_NAME).id;
 const script = readFileSync(new URL("./train.py", import.meta.url), "utf8");
 
 for (const api of [A, B]) {
@@ -50,7 +50,7 @@ const done = await follow(A, job.id, {
   onTick: async (j) => {
     if (!requested && j.state === "RUNNING" && (j.progress?.fraction ?? 0) >= 0.3) {
       const dest = j.lease_holder === aId ? bId : aId;
-      const destName = j.lease_holder === aId ? "agent-b" : "HEMANTH";
+      const destName = j.lease_holder === aId ? B_NAME : "agent A";
       console.log(`  requesting migration ${j.lease_holder_name} → ${destName} at step ${j.progress.step}`);
       migration = await A.post(`/v1/jobs/${j.id}/migrate`, { dest_device: dest, reason: "e2e: manual migration" });
       requested = true;

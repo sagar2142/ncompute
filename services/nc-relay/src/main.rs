@@ -34,6 +34,12 @@ struct Cli {
     /// UDP port range for sessions, e.g. `49152-49407` (open it in the firewall). Default: any.
     #[arg(long)]
     port_range: Option<String>,
+    /// STUN/allocation replies per source IP per second (anti-reflection).
+    #[arg(long, default_value_t = 20.0)]
+    per_source_rps: f64,
+    /// STUN/allocation replies per second, all sources together.
+    #[arg(long, default_value_t = 2000.0)]
+    main_reply_rps: f64,
     #[arg(long)]
     json_logs: bool,
 }
@@ -59,6 +65,13 @@ async fn main() -> anyhow::Result<()> {
     cfg.session_mbps = cli.session_mbps;
     cfg.max_sessions = cli.max_sessions;
     cfg.session_idle = Duration::from_secs(cli.idle_s);
+    anyhow::ensure!(
+        cli.per_source_rps > 0.0 && cli.main_reply_rps > 0.0,
+        "--per-source-rps and --main-reply-rps must be positive"
+    );
+    cfg.per_source_rps = cli.per_source_rps;
+    cfg.per_source_burst = (cli.per_source_rps * 2.0).max(1.0);
+    cfg.main_reply_rps = cli.main_reply_rps;
     if let Some(r) = &cli.port_range {
         let (lo, hi) = r.split_once('-').context("--port-range LOW-HIGH")?;
         let (lo, hi): (u16, u16) = (lo.trim().parse()?, hi.trim().parse()?);
@@ -81,6 +94,7 @@ async fn main() -> anyhow::Result<()> {
                     dropped = stats.dropped_packets.load(Ordering::Relaxed),
                     stun = stats.stun_answered.load(Ordering::Relaxed),
                     rejected = stats.rejected_tickets.load(Ordering::Relaxed),
+                    rate_limited = stats.rate_limited.load(Ordering::Relaxed),
                     "relay stats"
                 );
             }

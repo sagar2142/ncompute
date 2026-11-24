@@ -78,24 +78,44 @@ pub fn router(state: Shared, port: u16) -> Router {
         .route("/v1/notifications", get(notifications))
         .route("/v1/sharing", get(get_sharing).put(put_sharing))
         .route("/v1/resources", get(resources))
+        .route("/v1/storage", get(storage))
         .route("/v1/emergency-stop", post(emergency_stop))
         .route("/v1/audit", get(audit))
         .route("/v1/account/sign-in", post(sign_in))
         .route("/v1/account/sign-out", post(sign_out))
+        .route("/v1/account/auth", post(account_auth))
+        .route("/v1/account/claim", post(account_claim))
+        .route("/v1/account/password", post(account_password))
         .route("/v1/devices", get(list_devices))
         .route("/v1/rooms", get(list_rooms).post(create_room))
         .route("/v1/rooms/join", post(join_room))
         .route("/v1/rooms/{room_id}/invites", post(create_invite))
         .route("/v1/rooms/{room_id}/share-this-device", post(share_device))
+        .route("/v1/rooms/{room_id}/join-code", post(room_join_code))
+        .route("/v1/onboard/join", post(onboard_join))
+        .route("/v1/engine", get(engine_status))
+        .route("/v1/engine/enable-wsl", post(engine_enable_wsl))
+        .route("/v1/engine/restart", post(engine_restart))
+        .route("/v1/engine/remove", post(engine_remove))
+        .route("/v1/images", get(images_list))
+        .route("/v1/update/manifest", get(crate::updates::manifest))
+        .route("/v1/update/files/{name}", get(crate::updates::file))
+        .route("/v1/agent/shutdown", post(agent_shutdown))
         .route(
             "/v1/test/telemetry-override",
             post(set_override).delete(clear_override),
+        )
+        .route(
+            "/v1/rooms/{room_id}/members/{account_id}",
+            axum::routing::delete(remove_room_member),
         )
         .route(
             "/v1/rooms/{room_id}/devices/{device_id}",
             axum::routing::delete(remove_room_device),
         )
         .route("/v1/peers", get(peers))
+        .route("/v1/peers/trust", get(peer_trust))
+        .route("/v1/peers/{device_id}/verify", post(verify_peer))
         .route("/v1/peers/{device_id}/ping", post(ping_peer))
         .route("/v1/workloads/local", get(local_workloads))
         .route("/v1/rooms/{room_id}/jobs", get(room_jobs).post(submit_job))
@@ -145,6 +165,11 @@ async fn guard(
 
 async fn status(State(s): State<Shared>) -> ApiResult<StatusResponse> {
     let c = s.control.read().clone();
+    let device_account = c.account_email.as_deref().is_some_and(|e| {
+        e.to_lowercase()
+            .ends_with(nc_api::control::DEVICE_ACCOUNT_DOMAIN)
+    });
+    let last_email = control::last_email(&s).await;
     Ok(Json(StatusResponse {
         agent_version: env!("CARGO_PKG_VERSION").into(),
         protocol_version: nc_core::PROTOCOL_VERSION.into(),
@@ -160,15 +185,22 @@ async fn status(State(s): State<Shared>) -> ApiResult<StatusResponse> {
             connected: c.connected,
             last_heartbeat_at: c.last_heartbeat_at,
             last_error: c.last_error,
+            device_account,
+            display_name: c.display_name,
+            session_expired: c.session_expired,
+            last_email,
         },
-        sandbox: SandboxStatus {
-            available: s.executor.available(),
-            engine_version: s.executor.engine.as_ref().and_then(|e| e.version.clone()),
-            gpu_runtime: s.executor.engine.as_ref().is_some_and(|e| e.gpu_capable),
-            detail: Some(match &s.executor.unavailable_reason {
-                Some(r) => format!("unavailable: {r}"),
-                None => format!("{} workload(s) running", s.executor.running_count()),
-            }),
+        sandbox: {
+            let info = s.executor.engine_info();
+            SandboxStatus {
+                available: s.executor.available(),
+                engine_version: info.as_ref().and_then(|e| e.version.clone()),
+                gpu_runtime: info.as_ref().is_some_and(|e| e.gpu_capable),
+                detail: Some(match s.executor.unavailable_reason() {
+                    Some(r) => format!("unavailable: {r}"),
+                    None => format!("{} workload(s) running", s.executor.running_count()),
+                }),
+            }
         },
         fault_injection_enabled: s.fault_injection_enabled,
     }))
@@ -224,14 +256,20 @@ async fn get_sharing(State(s): State<Shared>) -> ApiResult<SharingPolicy> {
 /// Owner changes sharing limits. Applies locally and immediately (the owner's copy wins).
 async fn put_sharing(
     State(s): State<Shared>,
-    Json(mut p): Json<SharingPolicy>,
+    Json(p): Json<SharingPolicy>,
 ) -> ApiResult<SharingPolicy> {
+    Ok(Json(apply_policy(&s, p).await?))
+}
+
+/// Validate, persist and enforce a new sharing policy (evicting what no longer fits).
+async fn apply_policy(s: &Shared, mut p: SharingPolicy) -> Result<SharingPolicy, AppError> {
     let current = s.policy.read().clone();
     p.validate(&s.inventory.read())
         .map_err(|e| AppError::invalid(e.to_string()))?;
     p.version = current.version + 1;
     s.db.save_policy(&p).await?;
     *s.policy.write() = p.clone();
+    s.upload.set_mbps(p.network.max_upload_mbps);
     s.db
         .audit("sharing.update", serde_json::json!({ "from_version": current.version, "to_version": p.version, "enabled": p.enabled }))
         .await?;
@@ -277,14 +315,258 @@ async fn put_sharing(
                 .collect()
         };
         crate::executor::drain(
-            &s,
+            s,
             jobs,
             "owner reduced sharing limits",
             crate::executor::REVOCATION_DRAIN,
             false,
         );
     }
-    Ok(Json(p))
+    s.images.wake.notify_one();
+    Ok(p)
+}
+
+/// Sharing limits for a computer that just joined a room with a join code: modest, and
+/// easy to change in the app. Half the cores (at most 8), a quarter of the memory (at most
+/// 8 GiB), 10 GiB of storage, never on battery, standard job images only, and the GPU only
+/// if the owner ticked it.
+fn join_policy(s: &Shared, share_gpu: bool) -> SharingPolicy {
+    let inv = s.inventory.read();
+    let mut p = s.policy.read().clone();
+    p.enabled = true;
+    p.cpu.max_cores = (inv.cpu.logical_cores / 2).clamp(1, 8);
+    p.cpu.max_utilization_pct = 80;
+    p.memory.max_bytes = (inv.memory.total_bytes / 4).clamp(1 << 30, 8 << 30);
+    p.storage.max_bytes = 10 << 30;
+    p.power.allow_on_battery = false;
+    p.workloads.allowed_images = vec![
+        "ncompute/worker-python:*".into(),
+        "ncompute/worker-pytorch:*".into(),
+    ];
+    if share_gpu && let Some(g) = inv.gpus.first() {
+        p.workloads.allow_gpu = true;
+        p.thermal.max_gpu_temp_c = Some(80.0);
+        p.gpus = vec![nc_core::policy::GpuShare {
+            uuid: g.uuid.clone(),
+            shared: true,
+            max_vram_bytes: g.vram_total_bytes * 3 / 4,
+            max_power_w: None,
+        }];
+    }
+    p
+}
+
+#[derive(Deserialize)]
+struct OnboardJoin {
+    join_code: String,
+    #[serde(default)]
+    share_gpu: bool,
+}
+
+fn decode_code(text: &str) -> Result<crate::joincode::JoinCode, AppError> {
+    crate::joincode::JoinCode::decode(text).map_err(|e| AppError::invalid(e.to_string()))
+}
+
+/// Join the room of a join code with the signed-in account, turn sharing on with modest
+/// limits (unless the owner already shares), and share this computer into the room.
+async fn join_and_share(
+    s: &Shared,
+    code: &crate::joincode::JoinCode,
+    share_gpu: bool,
+) -> Result<serde_json::Value, AppError> {
+    let room = control::join_with_code(s, code).await?;
+    let room_id = room["id"]
+        .as_str()
+        .and_then(|i| i.parse::<uuid::Uuid>().ok())
+        .ok_or_else(|| AppError::invalid("the control plane returned no room"))?;
+    let current = s.policy.read().clone();
+    if !current.enabled || (share_gpu && !current.workloads.allow_gpu) {
+        apply_policy(s, join_policy(s, share_gpu)).await?;
+    }
+    let device_id = s
+        .control
+        .read()
+        .device_id
+        .ok_or(control::ControlError::NotSignedIn)?;
+    control::user_post(
+        s,
+        &format!("/v1/rooms/{room_id}/devices"),
+        &nc_api::control::AttachDeviceRequest { device_id },
+    )
+    .await?;
+    s.db.audit(
+        "room.join_with_code",
+        serde_json::json!({ "room_id": room_id, "control_plane": code.url() }),
+    )
+    .await?;
+    s.images.wake.notify_one();
+    s.heartbeat_now.notify_one();
+    Ok(room)
+}
+
+/// Join another group with a join code (signed in to that group's host already).
+async fn onboard_join(
+    State(s): State<Shared>,
+    Json(r): Json<OnboardJoin>,
+) -> ApiResult<serde_json::Value> {
+    let code = decode_code(&r.join_code)?;
+    Ok(Json(join_and_share(&s, &code, r.share_gpu).await?))
+}
+
+/// Sign in or create an account (ADR-0019); with a join code, also join its group and
+/// share this computer there.
+async fn account_auth(
+    State(s): State<Shared>,
+    Json(r): Json<AccountAuthRequest>,
+) -> ApiResult<AccountAuthResponse> {
+    let code = match r.join_code.as_deref().map(str::trim) {
+        Some(t) if !t.is_empty() => Some(decode_code(t)?),
+        _ => None,
+    };
+    if r.email.trim().is_empty() || r.password.is_empty() {
+        return Err(AppError::invalid("Enter your email address and password."));
+    }
+    if r.mode == AuthMode::Register
+        && r.display_name
+            .as_deref()
+            .is_none_or(|n| n.trim().is_empty())
+    {
+        return Err(AppError::invalid("Enter your name."));
+    }
+    let signed = control::authenticate(&s, code.as_ref(), &r).await?;
+    let room = match &code {
+        Some(c) => Some(join_and_share(&s, c, r.share_gpu).await?),
+        None => None,
+    };
+    let display_name = s.control.read().display_name.clone().unwrap_or_default();
+    Ok(Json(AccountAuthResponse {
+        account_email: signed.account_email,
+        display_name,
+        room,
+    }))
+}
+
+async fn account_claim(
+    State(s): State<Shared>,
+    Json(r): Json<nc_api::control::ClaimAccountRequest>,
+) -> ApiResult<serde_json::Value> {
+    Ok(Json(control::claim_account(&s, &r).await?))
+}
+
+async fn account_password(
+    State(s): State<Shared>,
+    Json(r): Json<nc_api::control::ChangePasswordRequest>,
+) -> Result<StatusCode, AppError> {
+    control::change_password(&s, &r).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn room_join_code(
+    State(s): State<Shared>,
+    axum::extract::Path(room_id): axum::extract::Path<uuid::Uuid>,
+) -> ApiResult<serde_json::Value> {
+    Ok(Json(control::room_join_code(&s, room_id).await?))
+}
+
+async fn engine_status(State(s): State<Shared>) -> ApiResult<serde_json::Value> {
+    let info = s.executor.engine_info();
+    Ok(Json(serde_json::json!({
+        "kind": if s.engine.is_some() { "ncompute" } else { "docker" },
+        "status": s.engine.as_ref().map(|e| e.status()),
+        "available": s.executor.available(),
+        "detail": s.executor.unavailable_reason(),
+        "version": info.as_ref().and_then(|i| i.version.clone()),
+        "gpu": info.as_ref().is_some_and(|i| i.gpu_capable),
+        "cpus": info.as_ref().and_then(|i| i.cpus),
+        "memory_bytes": info.as_ref().and_then(|i| i.memory_bytes),
+        "paused": s.engine_paused.load(std::sync::atomic::Ordering::Relaxed),
+        "images": s.images.views(),
+        "image_lock": s.images.lock.is_some(),
+    })))
+}
+
+fn managed(s: &Shared) -> Result<std::sync::Arc<nc_engine::ManagedEngine>, AppError> {
+    s.engine.clone().ok_or_else(|| {
+        AppError::invalid("this agent uses the local Docker engine, not the Ncompute engine")
+    })
+}
+
+/// Turn on WSL behind a Windows administrator prompt (runs in the background).
+async fn engine_enable_wsl(State(s): State<Shared>) -> Result<StatusCode, AppError> {
+    let e = managed(&s)?;
+    let wake = s.clone();
+    tokio::spawn(async move {
+        if let Err(err) = e.enable_wsl().await {
+            tracing::warn!(error = %err, "turning on WSL failed");
+        }
+        wake.engine_wake.notify_one();
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn engine_restart(State(s): State<Shared>) -> Result<StatusCode, AppError> {
+    let e = managed(&s)?;
+    s.engine_paused
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    e.stop().await; // the supervisor starts it again
+    s.engine_wake.notify_one();
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Delete the engine and everything in it (job images, containers): stops local work,
+/// stops sharing, and leaves the engine off until it is restarted.
+async fn engine_remove(State(s): State<Shared>) -> ApiResult<serde_json::Value> {
+    let e = managed(&s)?;
+    s.engine_paused
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let stopped = s.executor.stop_all_local("the owner removed the engine");
+    if stopped > 0 {
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    }
+    let mut p = s.policy.read().clone();
+    if p.enabled {
+        p.enabled = false;
+        apply_policy(&s, p).await?;
+    }
+    e.remove()
+        .await
+        .map_err(|err| AppError::invalid(err.to_string()))?;
+    s.executor.detach("the Ncompute engine was removed");
+    s.db.audit("engine.remove", serde_json::json!({ "stopped": stopped }))
+        .await?;
+    Ok(Json(
+        serde_json::json!({ "removed": true, "stopped_workloads": stopped }),
+    ))
+}
+
+async fn images_list(State(s): State<Shared>) -> ApiResult<Vec<crate::images::ImageView>> {
+    Ok(Json(s.images.views()))
+}
+
+/// Graceful stop (the desktop app calls this when it closes): running work is stopped
+/// with a checkpoint where possible, then the engine.
+async fn agent_shutdown(State(s): State<Shared>) -> StatusCode {
+    tracing::info!("shutdown requested through the local API");
+    s.shutdown_requested.notify_one();
+    StatusCode::ACCEPTED
+}
+
+/// Checkpoint store: current usage, the owner's cap, and the last collection pass.
+async fn storage(State(s): State<Shared>) -> ApiResult<serde_json::Value> {
+    let cas = s.cas.clone();
+    let usage = tokio::task::spawn_blocking(move || cas.usage())
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(anyhow::Error::from)?;
+    let quota = Some(s.policy.read().storage.max_bytes).filter(|b| *b > 0);
+    let st = s.store.lock();
+    Ok(Json(serde_json::json!({
+        "usage_bytes": usage,
+        "quota_bytes": quota,
+        "retained": st.retain.as_ref().map(|(_, set)| set.len()),
+        "pending_drops": st.dropped.len(),
+        "last": st.last,
+    })))
 }
 
 async fn resources(State(s): State<Shared>) -> ApiResult<serde_json::Value> {
@@ -329,7 +611,14 @@ async fn sign_in(
     Ok(Json(control::sign_in(&s, req).await?))
 }
 
+/// Sign out: sharing pauses first (running jobs continue on other computers), then the
+/// session ends here and on the control plane. The device stays registered.
 async fn sign_out(State(s): State<Shared>) -> Result<StatusCode, AppError> {
+    let mut p = s.policy.read().clone();
+    if p.enabled {
+        p.enabled = false;
+        apply_policy(&s, p).await?;
+    }
     control::sign_out(&s).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -423,6 +712,14 @@ async fn clear_override(State(s): State<Shared>) -> Result<StatusCode, AppError>
 }
 
 /// Remove a device from a room (device owner or room manager; enforced by the control plane).
+async fn remove_room_member(
+    State(s): State<Shared>,
+    axum::extract::Path((room_id, account_id)): axum::extract::Path<(uuid::Uuid, uuid::Uuid)>,
+) -> Result<StatusCode, AppError> {
+    control::user_delete(&s, &format!("/v1/rooms/{room_id}/members/{account_id}")).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn remove_room_device(
     State(s): State<Shared>,
     axum::extract::Path((room_id, device_id)): axum::extract::Path<(uuid::Uuid, uuid::Uuid)>,
@@ -458,6 +755,70 @@ async fn peers(State(s): State<Shared>) -> ApiResult<serde_json::Value> {
         "candidates": crate::peers::candidates(&s),
         "peers": peers,
     })))
+}
+
+/// Peers the control plane offers, with the trust status of each key and the safety codes
+/// owners compare out of band.
+async fn peer_trust(State(s): State<Shared>) -> ApiResult<serde_json::Value> {
+    let t = s.trust.lock();
+    let mut ids: Vec<nc_core::DeviceId> = t.offered.keys().chain(t.known.keys()).copied().collect();
+    ids.sort();
+    ids.dedup();
+    let peers: Vec<_> = ids
+        .into_iter()
+        .map(|id| {
+            let known = t.known.get(&id);
+            let offered = t.offered.get(&id);
+            serde_json::json!({
+                "device_id": id,
+                "name": offered.map(|o| &o.0).or(known.map(|k| &k.name)),
+                "status": t.status(id),
+                "offered": offered.is_some(),
+                "pinned_fingerprint": known.map(|k| &k.fingerprint),
+                "pinned_code": known.map(|k| crate::trust::safety_code(&k.fingerprint)),
+                "offered_fingerprint": offered.map(|o| &o.1),
+                "offered_code": offered.map(|o| crate::trust::safety_code(&o.1)),
+                "first_seen": known.map(|k| k.first_seen),
+                "verified_at": known.and_then(|k| k.verified_at),
+            })
+        })
+        .collect();
+    let own = s.identity.fingerprint().to_hex();
+    Ok(Json(serde_json::json!({
+        "self_code": crate::trust::safety_code(&own),
+        "strict": s.policy.read().network.require_verified_peers,
+        "peers": peers,
+    })))
+}
+
+#[derive(serde::Deserialize)]
+struct VerifyPeer {
+    /// The fingerprint whose safety code the owner compared.
+    fingerprint: String,
+}
+
+/// The owner compared safety codes with the peer device and confirms its key.
+async fn verify_peer(
+    State(s): State<Shared>,
+    axum::extract::Path(device_id): axum::extract::Path<uuid::Uuid>,
+    Json(req): Json<VerifyPeer>,
+) -> ApiResult<serde_json::Value> {
+    let id = nc_core::DeviceId(device_id);
+    let k = s
+        .trust
+        .lock()
+        .verify(id, &req.fingerprint, Utc::now())
+        .map_err(AppError::invalid)?;
+    s.db.save_known_peer(id, &k).await?;
+    s.db.audit(
+        "peer.verified",
+        serde_json::json!({ "device": id, "name": k.name, "fingerprint": k.fingerprint }),
+    )
+    .await?;
+    s.heartbeat_now.notify_one(); // pin it now instead of at the next heartbeat
+    Ok(Json(
+        serde_json::json!({ "verified": true, "code": crate::trust::safety_code(&k.fingerprint) }),
+    ))
 }
 
 /// Measure a control-channel round trip to a peer now.

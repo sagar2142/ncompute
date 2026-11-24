@@ -1,8 +1,10 @@
 import { useState } from "react";
-import { Button, Card, Dot, Empty, Field, Grid, inputClass, Notice, Page, StatusBadge } from "../components/ui";
+import { Button, Card, Dot, Empty, Field, Grid, inputClass, Modal, Notice, Page, StatusBadge } from "../components/ui";
 import { api, AgentError } from "../lib/api";
 import { useAgent, usePoll } from "../lib/store";
 import type { RoomView } from "../lib/types";
+import { InviteDialog } from "./Home";
+import { Icon } from "../components/icons";
 
 export function Rooms({ go }: { go: (p: string) => void }) {
   const { status } = useAgent();
@@ -12,6 +14,9 @@ export function Rooms({ go }: { go: (p: string) => void }) {
   const [code, setCode] = useState("");
   const [msg, setMsg] = useState<{ tone: "info" | "error"; text: string } | null>(null);
   const [invites, setInvites] = useState<Record<string, string>>({});
+  const [joinCodeFor, setJoinCodeFor] = useState<RoomView | null>(null);
+  const [removing, setRemoving] = useState<{ room: RoomView; device: RoomView["devices"][number] } | null>(null);
+  const [removingMember, setRemovingMember] = useState<{ room: RoomView; member: RoomView["members"][number] } | null>(null);
 
   const run = async (f: () => Promise<unknown>, ok: string) => {
     setMsg(null);
@@ -26,8 +31,8 @@ export function Rooms({ go }: { go: (p: string) => void }) {
 
   if (!signedIn) {
     return (
-      <Page title="Compute rooms">
-        <Empty title="Sign in to use compute rooms" action={<button className="text-[13px] font-medium text-accent hover:underline" onClick={() => go("security")}>Go to sign-in</button>}>
+      <Page title="Groups">
+        <Empty title="Sign in to use groups" action={<button className="text-[13px] font-medium text-accent hover:underline" onClick={() => go("account")}>Account</button>}>
           A compute room is a private cluster: its members can submit work to the computers that owners chose to share into it.
         </Empty>
       </Page>
@@ -35,11 +40,11 @@ export function Rooms({ go }: { go: (p: string) => void }) {
   }
 
   return (
-    <Page title="Compute rooms" subtitle="Private clusters. Members submit work; owners decide which of their computers each room may use.">
+    <Page title="Groups" subtitle="Private groups of computers. Members submit work; owners decide which of their computers each group may use.">
       {msg && <Notice tone={msg.tone === "error" ? "error" : "info"}>{msg.text}</Notice>}
       <Grid cols={2}>
-        <Card title="Create a room">
-          <form className="flex items-end gap-2" onSubmit={(e) => { e.preventDefault(); run(() => api.createRoom(name), `Room “${name}” created`).then(() => setName("")); }}>
+        <Card title="Create a group">
+          <form className="flex items-end gap-2" onSubmit={(e) => { e.preventDefault(); run(() => api.createRoom(name), `Group “${name}” created`).then(() => setName("")); }}>
             <div className="flex-1"><Field label="Name"><input className={inputClass} value={name} onChange={(e) => setName(e.target.value)} required maxLength={80} /></Field></div>
             <Button type="submit" variant="primary">Create</Button>
           </form>
@@ -63,7 +68,12 @@ export function Rooms({ go }: { go: (p: string) => void }) {
             aside={
               <>
                 {(r.my_role === "owner" || r.my_role === "admin") && (
-                  <Button onClick={() => api.invite(r.id).then((i) => setInvites((m) => ({ ...m, [r.id]: i.code })))}>Create invite</Button>
+                  <>
+                    <Button variant="primary" onClick={() => setJoinCodeFor(r)}>
+                      <Icon.Link size={15} /> Invite a computer
+                    </Button>
+                    <Button onClick={() => api.invite(r.id).then((i) => setInvites((m) => ({ ...m, [r.id]: i.code })))}>Invite an account</Button>
+                  </>
                 )}
                 {!mine && r.my_role !== "viewer" && (
                   <Button variant="primary" onClick={() => run(() => api.shareThisDevice(r.id), `This computer is now shared into “${r.name}” (within your sharing limits)`)}>
@@ -84,12 +94,30 @@ export function Rooms({ go }: { go: (p: string) => void }) {
               <div>
                 <div className="mb-2 text-xs font-medium text-ink-2">Members ({r.members.length})</div>
                 <ul className="flex flex-col gap-1">
-                  {r.members.map((m) => (
-                    <li key={m.account_id} className="flex justify-between text-[13px]">
-                      <span className="truncate text-ink">{m.display_name} <span className="text-ink-3">{m.email}</span></span>
-                      <span className="text-xs text-ink-2">{m.role}</span>
-                    </li>
-                  ))}
+                  {r.members.map((m) => {
+                    const manager = r.my_role === "owner" || r.my_role === "admin";
+                    const self = m.email === status?.control_plane.signed_in_as;
+                    return (
+                      <li key={m.account_id} className="group flex items-center justify-between gap-2 text-[13px]">
+                        <span className="min-w-0 truncate text-ink">
+                          {m.display_name} <span className="text-ink-3">{m.email.endsWith(".invalid") ? "joined with a code" : m.email}</span>
+                        </span>
+                        <span className="flex shrink-0 items-center gap-2">
+                          <span className="text-xs text-ink-2">{m.role}</span>
+                          {manager && !self && m.role !== "owner" && (
+                            <button
+                              onClick={() => setRemovingMember({ room: r, member: m })}
+                              className="rounded-[4px] p-1 text-ink-3 opacity-60 hover:bg-critical-soft hover:text-critical hover:opacity-100 group-hover:opacity-100"
+                              title={`Remove ${m.display_name} from ${r.name}`}
+                              aria-label={`Remove ${m.display_name} from ${r.name}`}
+                            >
+                              <Icon.Trash size={14} />
+                            </button>
+                          )}
+                        </span>
+                      </li>
+                    );
+                  })}
                 </ul>
               </div>
               <div>
@@ -98,16 +126,31 @@ export function Rooms({ go }: { go: (p: string) => void }) {
                   <p className="text-xs text-ink-3">No computers shared into this room yet.</p>
                 ) : (
                   <ul className="flex flex-col gap-1.5">
-                    {r.devices.map((d) => (
-                      <li key={d.id} className="flex items-center justify-between gap-2 text-[13px]">
-                        <span className="flex items-center gap-2 truncate">
-                          <Dot tone={d.online ? "ok" : "na"} />
-                          <span className="text-ink">{d.name}</span>
-                          <span className="text-xs text-ink-3">{d.owner_email}</span>
-                        </span>
-                        {d.online ? <StatusBadge state={d.health} /> : <span className="text-xs text-ink-3">offline</span>}
-                      </li>
-                    ))}
+                    {r.devices.map((d) => {
+                      const canRemove = r.my_role === "owner" || r.my_role === "admin" || d.owner_email === status?.control_plane.signed_in_as;
+                      return (
+                        <li key={d.id} className="group flex items-center justify-between gap-2 text-[13px]">
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Dot tone={d.online ? "ok" : "na"} />
+                            <span className="text-ink">{d.name}</span>
+                            <span className="truncate text-xs text-ink-3">{d.owner_email.endsWith(".invalid") ? "joined with a code" : d.owner_email}</span>
+                          </span>
+                          <span className="flex shrink-0 items-center gap-2">
+                            {d.online ? <StatusBadge state={d.health} /> : <span className="text-xs text-ink-3">offline</span>}
+                            {canRemove && d.id !== status?.device_id && (
+                              <button
+                                onClick={() => setRemoving({ room: r, device: d })}
+                                className="rounded-[4px] p-1 text-ink-3 opacity-60 hover:bg-critical-soft hover:text-critical hover:opacity-100 group-hover:opacity-100"
+                                title={`Remove ${d.name} from ${r.name}`}
+                                aria-label={`Remove ${d.name} from ${r.name}`}
+                              >
+                                <Icon.Trash size={14} />
+                              </button>
+                            )}
+                          </span>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </div>
@@ -115,6 +158,59 @@ export function Rooms({ go }: { go: (p: string) => void }) {
           </Card>
         );
       })}
+      {joinCodeFor && <InviteDialog room={joinCodeFor} onClose={() => setJoinCodeFor(null)} />}
+      {removingMember && (
+        <Modal
+          title={`Remove ${removingMember.member.display_name} from ${removingMember.room.name}?`}
+          onClose={() => setRemovingMember(null)}
+          footer={
+            <>
+              <Button onClick={() => setRemovingMember(null)}>Cancel</Button>
+              <Button
+                variant="danger"
+                onClick={() => {
+                  const x = removingMember;
+                  setRemovingMember(null);
+                  run(() => api.removeMember(x.room.id, x.member.account_id), `${x.member.display_name} was removed from ${x.room.name}`);
+                }}
+              >
+                Remove member
+              </Button>
+            </>
+          }
+        >
+          <p className="text-[13px] leading-relaxed text-ink-2">
+            They can no longer see the group or submit work, and their computers leave the group with them. Jobs running on those computers continue
+            elsewhere from their last checkpoint. They can come back only with a new invite.
+          </p>
+        </Modal>
+      )}
+      {removing && (
+        <Modal
+          title={`Remove ${removing.device.name} from ${removing.room.name}?`}
+          onClose={() => setRemoving(null)}
+          footer={
+            <>
+              <Button onClick={() => setRemoving(null)}>Cancel</Button>
+              <Button
+                variant="danger"
+                onClick={() => {
+                  const x = removing;
+                  setRemoving(null);
+                  run(() => api.removeFromRoom(x.room.id, x.device.id), `${x.device.name} was removed from ${x.room.name}`);
+                }}
+              >
+                Remove computer
+              </Button>
+            </>
+          }
+        >
+          <p className="text-[13px] leading-relaxed text-ink-2">
+            The group stops placing work on this computer; jobs running there continue on other computers from their last checkpoint. Its owner can join
+            again only with a new join code.
+          </p>
+        </Modal>
+      )}
     </Page>
   );
 }

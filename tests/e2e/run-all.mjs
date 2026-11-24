@@ -1,0 +1,105 @@
+// Run the system-test scenarios in order against a running environment (scripts/e2e-up.ps1
+// or scripts/e2e-up.sh), pass 05's reference result to the scenarios that compare against
+// it, and print a summary. Exit code 1 if any scenario failed.
+//
+//   node tests/e2e/run-all.mjs                 all scenarios
+//   NC_E2E_ONLY=05,06 node tests/e2e/run-all.mjs
+//   NC_E2E_SKIP=10 node tests/e2e/run-all.mjs   (10 needs both agents HEALTHY: not on battery)
+//
+// Two devices (NC_E2E_B_REMOTE=1): scenarios that need B's local API are skipped.
+// A scenario fails if it exits non-zero or prints a failure marker (MISMATCH, FAILED, ...).
+// 02–04 are observational (they print timings); they fail only by throwing.
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { agent, A_DIR, B_REMOTE, C_DIR, controlPlane } from "./agent.mjs";
+
+const REBALANCER = "--rebalance-interval-s 3 --throttle-sustain-s 15 --migration-budget-min-per-hour 10";
+const BASE_CP_ARGS = process.env.NC_E2E_CP_ARGS ?? "--lease-ttl-s 15 --lease-grace-s 5";
+const SCENARIOS = [
+  { file: "01-remote-run.mjs" },
+  { file: "02-device-failure.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
+  { file: "03-revocation-cancel-pressure.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
+  { file: "04-control-plane-outage.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
+  { file: "05-migration.mjs" },
+  { file: "06-migration-ondemand.mjs", ref: true },
+  { file: "07-failure-recovery-from-checkpoint.mjs", ref: true , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
+  { file: "08-failover-fresh-device.mjs", ref: true, needs: () => existsSync(C_DIR) || "agent C not running" },
+  { file: "09-migration-rollback.mjs", ref: true , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
+  { file: "10-auto-migration.mjs", ref: true, cpArgs: `${BASE_CP_ARGS} ${REBALANCER}` },
+  { file: "11-drain.mjs", ref: true },
+  { file: "12-links.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
+  { file: "13-partition.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
+  { file: "14-cp-restart-migration.mjs", ref: true },
+  { file: "15-distributed-map.mjs" },
+  { file: "16-gpu-migration.mjs", needs: () => process.env.NC_E2E_GPU === "1" || "set NC_E2E_GPU=1 (needs an NVIDIA GPU and the CUDA image)" },
+  { file: "17-objects.mjs" },
+];
+const FAILURE = /MISMATCH|unexpected outcome|did not resume|dead device was re-granted|NOT VERIFIED|NOT EXERCISED|NOT automatic|^FAILED/m;
+
+const pick = (env) => (process.env[env] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+const only = pick("NC_E2E_ONLY");
+const skip = pick("NC_E2E_SKIP");
+const selected = SCENARIOS.filter((s) => {
+  const n = s.file.slice(0, 2);
+  return (only.length === 0 || only.includes(n)) && !skip.includes(n);
+});
+
+async function restartControlPlane(args) {
+  controlPlane.stop();
+  controlPlane.args = args.split(" ").filter(Boolean);
+  controlPlane.start();
+  await controlPlane.waitUp(agent(A_DIR));
+}
+
+function run(file, args, env) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [fileURLToPath(new URL(file, import.meta.url)), ...args], {
+      env: { ...process.env, ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    const tee = (d) => {
+      out += d;
+      process.stdout.write(d);
+    };
+    child.stdout.on("data", tee);
+    child.stderr.on("data", tee);
+    child.on("close", (code) => resolve({ code, out }));
+  });
+}
+
+let ref = process.env.NC_E2E_REF ?? null; // "<digest>,<loss>"
+const results = [];
+for (const s of selected) {
+  const t0 = Date.now();
+  console.log(`\n═══ ${s.file}`);
+  const unmet = s.needs?.();
+  if (typeof unmet === "string") {
+    results.push({ file: s.file, verdict: "skipped", why: unmet });
+    continue;
+  }
+  if (s.ref && !ref) {
+    results.push({ file: s.file, verdict: "skipped", why: "no reference result (run 05 first or set NC_E2E_REF)" });
+    continue;
+  }
+  if (s.cpArgs) await restartControlPlane(s.cpArgs);
+  const { code, out } = await run(s.file, s.ref ? [ref] : [], s.cpArgs ? { NC_E2E_CP_ARGS: s.cpArgs } : {});
+  if (s.cpArgs) await restartControlPlane(BASE_CP_ARGS);
+  if (s.file.startsWith("05")) {
+    const m = out.match(/reference result: (\{.*\})/);
+    if (m) {
+      const r = JSON.parse(m[1]);
+      ref = `${r.model_digest},${r.final_loss}`;
+    }
+  }
+  const failed = code !== 0 || FAILURE.test(out);
+  results.push({ file: s.file, verdict: failed ? "FAILED" : "passed", why: code !== 0 ? `exit ${code}` : "", s: (Date.now() - t0) / 1000 });
+}
+
+console.log("\n═══ summary");
+for (const r of results) {
+  console.log(`  ${r.verdict.padEnd(8)} ${r.file}${r.s ? ` (${r.s.toFixed(0)} s)` : ""}${r.why ? ` — ${r.why}` : ""}`);
+}
+if (ref) console.log(`  reference: ${ref}`);
+process.exit(results.some((r) => r.verdict === "FAILED") ? 1 : 0);

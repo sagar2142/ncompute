@@ -235,6 +235,12 @@ pub async fn heartbeat(
             .await?;
         }
     }
+    if !hb.dropped_checkpoints.is_empty() {
+        let n =
+            crate::routes::migration::drop_replicas(&mut tx, id, &hb.dropped_checkpoints).await?;
+        tracing::info!(device = %id, reported = hb.dropped_checkpoints.len(), released = n, "device dropped checkpoint replicas");
+    }
+    let retain = crate::routes::migration::retained_manifests(&mut tx, id).await?;
     let rooms: Vec<nc_core::RoomId> =
         sqlx::query("SELECT room_id FROM room_devices WHERE device_id = $1")
             .bind(id)
@@ -283,6 +289,7 @@ pub async fn heartbeat(
         rooms,
         peers,
         stun: s.config.relay.iter().map(|r| r.addr.clone()).collect(),
+        retain: Some(retain),
     }))
 }
 

@@ -33,6 +33,9 @@ pub enum WorkloadEvent {
     },
     /// The workload installed its checkpoint handler; checkpoint requests are now safe.
     CheckpointReady {},
+    /// Pre-warmed migration destination: set up and blocked in `restore()` until the agent
+    /// provides the checkpoint.
+    RestoreWaiting {},
     /// Emitted after restoring from a checkpoint, before resuming work.
     Restored {
         seq: u64,

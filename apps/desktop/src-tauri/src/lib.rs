@@ -2,21 +2,31 @@
 //! forwards to the local agent's loopback API with the per-install token (ADR-0003).
 //! The token never crosses into the web layer, and only `/v1/*` paths on 127.0.0.1 are
 //! reachable from the UI.
+//!
+//! The installed app runs its own agent (bundled next to the app executable) for exactly
+//! as long as the app is open: started on launch with the bundled Ncompute engine and
+//! pinned image list (ADR-0017), and asked to stop gracefully when the app closes. An agent
+//! that is already running (development) is used as it is.
+
+mod updates;
 
 use nc_api::local::AgentEndpointFile;
+use parking_lot::Mutex;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use tauri::Manager;
 
 #[derive(Debug, Serialize)]
-struct UiError {
-    code: String,
-    message: String,
-    status: Option<u16>,
+pub(crate) struct UiError {
+    pub(crate) code: String,
+    pub(crate) message: String,
+    pub(crate) status: Option<u16>,
 }
 
 impl UiError {
-    fn new(code: &str, message: impl Into<String>, status: Option<u16>) -> Self {
+    pub(crate) fn new(code: &str, message: impl Into<String>, status: Option<u16>) -> Self {
         Self {
             code: code.into(),
             message: message.into(),
@@ -25,7 +35,7 @@ impl UiError {
     }
 }
 
-fn agent_data_dir() -> PathBuf {
+pub(crate) fn agent_data_dir() -> PathBuf {
     if let Ok(d) = std::env::var("NC_AGENT_DATA_DIR") {
         return PathBuf::from(d);
     }
@@ -34,7 +44,7 @@ fn agent_data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".ncompute/agent"))
 }
 
-fn endpoint() -> Result<AgentEndpointFile, UiError> {
+pub(crate) fn endpoint() -> Result<AgentEndpointFile, UiError> {
     let path = agent_data_dir().join("agent.json");
     let text = std::fs::read_to_string(&path).map_err(|_| {
         UiError::new(
@@ -56,6 +66,152 @@ fn valid_path(p: &str) -> bool {
 }
 
 struct Http(reqwest::Client);
+
+/// The agent process this app started (None when an agent was already running).
+struct OwnAgent(Mutex<Option<Child>>);
+
+fn agent_reachable() -> bool {
+    let Ok(ep) = endpoint() else {
+        return false;
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+    rt.block_on(async {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .no_proxy()
+            .build()
+            .ok()?
+            .get(format!("http://127.0.0.1:{}/v1/status", ep.port))
+            .bearer_auth(&ep.token)
+            .send()
+            .await
+            .ok()
+            .map(|r| r.status().is_success())
+    })
+    .unwrap_or(false)
+}
+
+/// Start the bundled agent unless one is already running.
+fn start_agent(app: &tauri::AppHandle) -> Option<Child> {
+    if agent_reachable() {
+        return None;
+    }
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let agent = exe_dir.join(if cfg!(windows) {
+        "nc-agent.exe"
+    } else {
+        "nc-agent"
+    });
+    if !agent.is_file() {
+        eprintln!("no bundled agent at {}", agent.display());
+        return None;
+    }
+    let res = app.path().resource_dir().ok();
+    let bundle = res
+        .as_ref()
+        .map(|r| r.join("engine").join("engine-rootfs.tar.gz"))
+        .filter(|p| p.is_file());
+    let lock = res
+        .as_ref()
+        .map(|r| r.join("images.lock.json"))
+        .filter(|p| p.is_file());
+    let mut cmd = Command::new(&agent);
+    match &bundle {
+        Some(b) => {
+            cmd.arg("--engine")
+                .arg("ncompute")
+                .arg("--engine-bundle")
+                .arg(b);
+        }
+        None => {
+            cmd.arg("--engine").arg("docker");
+        }
+    }
+    if let Some(l) = &lock {
+        cmd.arg("--image-lock").arg(l);
+    }
+    let logs = agent_data_dir().join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(logs.join("agent.log"))
+        .ok();
+    match log.as_ref().and_then(|f| f.try_clone().ok()) {
+        Some(f) => {
+            cmd.stdout(Stdio::from(f));
+        }
+        None => {
+            cmd.stdout(Stdio::null());
+        }
+    }
+    match log {
+        Some(f) => {
+            cmd.stderr(Stdio::from(f));
+        }
+        None => {
+            cmd.stderr(Stdio::null());
+        }
+    }
+    cmd.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    // A stale endpoint file from an earlier crash must not be mistaken for the new agent.
+    let _ = std::fs::remove_file(agent_data_dir().join("agent.json"));
+    match cmd.spawn() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!("could not start {}: {e}", agent.display());
+            None
+        }
+    }
+}
+
+/// Ask our agent to stop (it checkpoints and stops running work, then its engine); kill it
+/// only if it does not exit in time.
+pub(crate) fn stop_agent(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<OwnAgent>() else {
+        return;
+    };
+    let Some(mut child) = state.0.lock().take() else {
+        return;
+    };
+    if let Ok(ep) = endpoint()
+        && let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    {
+        let _ = rt.block_on(async {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .no_proxy()
+                .build()
+                .ok()?
+                .post(format!("http://127.0.0.1:{}/v1/agent/shutdown", ep.port))
+                .bearer_auth(&ep.token)
+                .send()
+                .await
+                .ok()
+        });
+    }
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = child.kill();
+}
 
 #[tauri::command]
 async fn agent_request(
@@ -126,14 +282,40 @@ pub fn run() {
         .no_proxy()
         .build()
         .unwrap_or_default();
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Http(http))
-        .invoke_handler(tauri::generate_handler![agent_request])
-        .run(tauri::generate_context!())
+        .manage(updates::Pending::default())
+        .manage(OwnAgent(Mutex::new(None)))
+        .setup(|app| {
+            let handle = app.handle().clone();
+            // Off the UI thread: the window shows "starting" until the agent answers.
+            std::thread::spawn(move || {
+                let child = start_agent(&handle);
+                if let Some(state) = handle.try_state::<OwnAgent>() {
+                    *state.0.lock() = child;
+                }
+            });
+            updates::set_app_version(app.package_info().version.to_string());
+            updates::auto_install_for_tests(app.handle());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            agent_request,
+            updates::update_check,
+            updates::update_install,
+            updates::app_version
+        ])
+        .build(tauri::generate_context!())
         .unwrap_or_else(|e| {
             eprintln!("ncompute desktop failed to start: {e}");
             std::process::exit(1);
         });
+    app.run(|handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            stop_agent(handle);
+        }
+    });
 }
 
 #[cfg(test)]

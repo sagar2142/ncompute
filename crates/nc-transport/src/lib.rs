@@ -160,6 +160,9 @@ impl std::fmt::Debug for Fabric {
     }
 }
 
+/// A replaced connection stays open this long for requests already in flight on it.
+pub const SUPERSEDED_GRACE: Duration = Duration::from_secs(20);
+
 fn transport_config() -> Arc<quinn::TransportConfig> {
     let mut tc = quinn::TransportConfig::default();
     tc.keep_alive_interval(Some(Duration::from_secs(5)));
@@ -317,7 +320,7 @@ impl Fabric {
     }
 
     fn register(self: &Arc<Self>, id: DeviceId, conn: quinn::Connection) {
-        {
+        let superseded = {
             let mut map = self.peers.write();
             let Some(p) = map.get_mut(&id) else {
                 conn.close(quinn::VarInt::from_u32(1), b"unknown peer");
@@ -327,8 +330,17 @@ impl Fabric {
                 p.monitor.reconnects += 1;
             }
             p.addr = Some(conn.remote_address());
-            p.conn = Some(conn.clone());
+            let old = p.conn.replace(conn.clone());
             p.monitor.connected_since = Some(Instant::now());
+            old.filter(|o| o.close_reason().is_none() && o.stable_id() != conn.stable_id())
+        };
+        // A live connection replaced by a new one (a relayed path upgraded to direct): new
+        // streams already use the new connection; give requests on the old one time to finish.
+        if let Some(old) = superseded {
+            tokio::spawn(async move {
+                tokio::time::sleep(SUPERSEDED_GRACE).await;
+                old.close(quinn::VarInt::from_u32(0), b"superseded by a new path");
+            });
         }
         tracing::info!(peer = %id, addr = %conn.remote_address(), "peer connected");
         let me = self.clone();

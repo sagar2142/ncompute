@@ -6,7 +6,7 @@ import { useAgent, usePoll } from "../lib/store";
 import type { JobView, MigrationView, RebalanceDecisionView, RebalanceDetail, RoomView } from "../lib/types";
 
 const STEPS = [
-  "REQUESTED", "AUTHORIZED", "DEST_VALIDATED", "DEST_RESERVED", "CHECKPOINTING", "TRANSFERRING",
+  "REQUESTED", "AUTHORIZED", "DEST_VALIDATED", "DEST_RESERVED", "DEST_PREPARING", "CHECKPOINTING", "TRANSFERRING",
   "VERIFYING", "RESTORING", "DEST_READY", "OWNERSHIP_TRANSFERRED", "RESUMED", "SOURCE_STOPPED", "COMPLETED",
 ];
 
@@ -17,6 +17,8 @@ const TRIGGER: Record<RebalanceDecisionView["trigger"], string> = {
   sustained_throttling: "Sustained throttling",
   predicted_critical: "Heading to critical",
   low_battery: "Low battery",
+  memory_pressure: "Memory pressure",
+  imbalance: "Faster device available",
 };
 
 export function Migration({ go }: { go: (p: string) => void }) {
@@ -31,7 +33,7 @@ export function Migration({ go }: { go: (p: string) => void }) {
   if (!signedIn || !room) {
     return (
       <Page title="Migration">
-        <Empty title="Sign in and join a compute room first" action={<button className="text-[13px] font-medium text-accent hover:underline" onClick={() => go("security")}>Go to sign-in</button>} />
+        <Empty title="Join a group first" action={<button className="text-[13px] font-medium text-accent hover:underline" onClick={() => go("account")}>Account</button>} />
       </Page>
     );
   }
@@ -133,7 +135,7 @@ function MigrationCard({ m }: { m: MigrationView }) {
         <ol className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs sm:grid-cols-4 lg:grid-cols-7">
           {STEPS.map((s, i) => (
             <li key={s} className="flex items-center gap-1.5">
-              <span className={`inline-flex size-4 items-center justify-center rounded-full text-[9px] font-semibold ${reached.has(s) ? "bg-accent text-accent-fg" : "bg-surface-3 text-ink-3"}`}>{i + 1}</span>
+              <span className={`inline-flex size-4 items-center justify-center rounded-[4px] text-[9px] font-semibold ${reached.has(s) ? "bg-accent text-accent-fg" : "bg-surface-3 text-ink-3"}`}>{i + 1}</span>
               <span className={reached.has(s) ? "text-ink" : "text-ink-3"}>{s.replace(/_/g, " ").toLowerCase()}</span>
             </li>
           ))}

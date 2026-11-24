@@ -1,7 +1,8 @@
 //! Checkpoint registration, device commands, and the migration coordinator.
 //!
 //! Flow (state names from `nc-migration`):
-//! REQUESTED → AUTHORIZED → DEST_VALIDATED → DEST_RESERVED → CHECKPOINTING (source saves
+//! REQUESTED → AUTHORIZED → DEST_VALIDATED → DEST_RESERVED → DEST_PREPARING (destination
+//! starts its sandbox while the source keeps running) → CHECKPOINTING (source saves
 //! and pauses) → TRANSFERRING → VERIFYING → RESTORING (destination pulls missing chunks
 //! peer-to-peer, verifies, restores into a held sandbox) → DEST_READY → OWNERSHIP_TRANSFERRED
 //! (epoch CAS: source fenced) → RESUMED → SOURCE_STOPPED → COMPLETED.
@@ -26,6 +27,8 @@ use std::sync::Arc;
 
 /// Pre-ownership migrations stuck longer than this are failed and rolled back.
 const MIGRATION_TIMEOUT_S: i64 = 180;
+/// Pre-warming may include pulling the image; the source keeps running meanwhile.
+const PREWARM_TIMEOUT_S: i64 = 600;
 
 pub(crate) async fn enqueue(
     tx: &mut Transaction<'_, Postgres>,
@@ -119,16 +122,19 @@ async fn fail_and_roll_back(
             },
         )
         .await?;
-        enqueue(
-            tx,
-            DeviceId(src),
-            &DeviceCommand::Resume {
-                job_id: JobId(job),
-                epoch: Epoch(from as u64),
-                migration_id: None,
-            },
-        )
-        .await?;
+        // Before CHECKPOINTING (pre-warming) the source was never paused: nothing to resume.
+        if st.source_paused() {
+            enqueue(
+                tx,
+                DeviceId(src),
+                &DeviceCommand::Resume {
+                    job_id: JobId(job),
+                    epoch: Epoch(from as u64),
+                    migration_id: None,
+                },
+            )
+            .await?;
+        }
         sqlx::query("UPDATE jobs SET state = 'RUNNING', updated_at = now() WHERE id = $1 AND state = 'MIGRATING' AND current_epoch = $2")
             .bind(job)
             .bind(from)
@@ -142,6 +148,48 @@ async fn fail_and_roll_back(
         )
         .await?;
         woke.push(DeviceId(src));
+    }
+    Ok(woke)
+}
+
+/// The source execution ended (completed, failed, cancelled, rejected, or lost its lease)
+/// while a migration of the job was in flight: fail it without resuming anything, and
+/// release a destination that never took ownership (a pre-warmed or held sandbox).
+pub(crate) async fn abandon_for_job(
+    tx: &mut Transaction<'_, Postgres>,
+    job: uuid::Uuid,
+    why: &str,
+) -> Result<Vec<DeviceId>, AppError> {
+    let rows = sqlx::query(
+        "SELECT id, dest_device, state FROM migrations
+         WHERE job_id = $1 AND state NOT IN ('COMPLETED','FAILED','ROLLED_BACK') FOR UPDATE",
+    )
+    .bind(job)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut woke = Vec::new();
+    for r in rows {
+        let (id, dst, state): (uuid::Uuid, uuid::Uuid, String) = (r.get(0), r.get(1), r.get(2));
+        let st = M::parse(&state).unwrap_or(M::Failed);
+        if st.ownership_moved() {
+            continue; // the destination already owns the job; this is its own execution
+        }
+        sqlx::query("UPDATE migrations SET error = $2 WHERE id = $1")
+            .bind(id)
+            .bind(why)
+            .execute(&mut **tx)
+            .await?;
+        advance(tx, id, M::Failed, serde_json::json!({ "error": why })).await?;
+        enqueue(
+            tx,
+            DeviceId(dst),
+            &DeviceCommand::AbortPrepare {
+                job_id: JobId(job),
+                migration_id: id,
+            },
+        )
+        .await?;
+        woke.push(DeviceId(dst));
     }
     Ok(woke)
 }
@@ -182,12 +230,15 @@ pub async fn register_checkpoint(
     };
     let room: uuid::Uuid = job.get(0);
     let spec: JobSpec = serde_json::from_value(job.get(1)).map_err(anyhow::Error::from)?;
-    let id = uuid::Uuid::now_v7();
-    sqlx::query(
+    // Idempotent: a device that retries after a lost reply gets the checkpoint it already
+    // registered (same id), not a second one.
+    let id: uuid::Uuid = sqlx::query(
         "INSERT INTO checkpoints(id, job_id, epoch, seq, manifest_hash, size_bytes, new_bytes, step, state_digest, meta)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (job_id, epoch, seq) DO NOTHING",
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+         ON CONFLICT (job_id, epoch, seq) DO UPDATE SET seq = checkpoints.seq
+         RETURNING id",
     )
-    .bind(id)
+    .bind(uuid::Uuid::now_v7())
     .bind(p.job)
     .bind(p.epoch)
     .bind(req.seq as i64)
@@ -197,8 +248,9 @@ pub async fn register_checkpoint(
     .bind(req.step.map(|x| x as i64))
     .bind(&req.state_digest)
     .bind(serde_json::json!({ "create_ms": req.create_ms, "ingest_ms": req.ingest_ms }))
-    .execute(&mut *tx)
-    .await?;
+    .fetch_one(&mut *tx)
+    .await?
+    .get(0);
     sqlx::query("INSERT INTO checkpoint_replicas(checkpoint_id, device_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
         .bind(id)
         .bind(dev.device_id.0)
@@ -361,6 +413,77 @@ pub async fn ack_command(
     let cmd: DeviceCommand = serde_json::from_value(row.get(0)).map_err(anyhow::Error::from)?;
     let mut wake: Vec<DeviceId> = Vec::new();
     match cmd {
+        DeviceCommand::Prewarm {
+            migration_id: m,
+            job_id,
+            ..
+        } => {
+            let r = sqlx::query(
+                "SELECT source_device, from_epoch, state FROM migrations WHERE id = $1 FOR UPDATE",
+            )
+            .bind(m)
+            .fetch_one(&mut *tx)
+            .await?;
+            let (src, from, state): (uuid::Uuid, i64, String) = (r.get(0), r.get(1), r.get(2));
+            if state != M::DestPreparing.as_str() {
+                // Rolled back or timed out meanwhile; the abort reaches the destination.
+            } else if !ack.ok {
+                wake.extend(
+                    fail_and_roll_back(
+                        &mut tx,
+                        m,
+                        ack.error
+                            .as_deref()
+                            .unwrap_or("destination could not start"),
+                    )
+                    .await?,
+                );
+            } else {
+                merge_metrics(&mut tx, m, serde_json::json!({ "prewarm": ack.data })).await?;
+                // The source kept running while the destination warmed up; it may have
+                // finished or lost its lease since.
+                let moved = sqlx::query(
+                    "UPDATE jobs SET state = 'MIGRATING', updated_at = now()
+                     WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3 AND state = 'RUNNING'",
+                )
+                .bind(job_id.0)
+                .bind(from)
+                .bind(src)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if moved != 1 {
+                    wake.extend(
+                        fail_and_roll_back(
+                            &mut tx,
+                            m,
+                            "job finished or changed state before the checkpoint",
+                        )
+                        .await?,
+                    );
+                } else {
+                    enqueue(
+                        &mut tx,
+                        DeviceId(src),
+                        &DeviceCommand::Checkpoint {
+                            job_id,
+                            epoch: Epoch(from as u64),
+                            pause: true,
+                            migration_id: Some(m),
+                        },
+                    )
+                    .await?;
+                    advance(
+                        &mut tx,
+                        m,
+                        M::Checkpointing,
+                        serde_json::json!({ "source": src, "prewarm_ms": ack.data.get("warm_ms") }),
+                    )
+                    .await?;
+                    wake.push(DeviceId(src));
+                }
+            }
+        }
         DeviceCommand::Checkpoint {
             migration_id: Some(m),
             job_id,
@@ -383,11 +506,14 @@ pub async fn ack_command(
                     .and_then(|v| v.as_str())
                     .and_then(|v| v.parse().ok())
                     .ok_or_else(|| AppError::invalid("ack data.checkpoint_id missing"))?;
-                let r = sqlx::query("SELECT dest_device, state FROM migrations WHERE id = $1")
-                    .bind(m)
-                    .fetch_one(&mut *tx)
-                    .await?;
+                let r = sqlx::query(
+                    "SELECT dest_device, state, dest_gpu_index FROM migrations WHERE id = $1",
+                )
+                .bind(m)
+                .fetch_one(&mut *tx)
+                .await?;
                 let (dest, state): (uuid::Uuid, String) = (r.get(0), r.get(1));
+                let dest_gpu: Option<u32> = r.get::<Option<i32>, _>(2).map(|g| g as u32);
                 if state == M::Checkpointing.as_str() {
                     sqlx::query("UPDATE migrations SET checkpoint_id = $2 WHERE id = $1")
                         .bind(m)
@@ -428,6 +554,7 @@ pub async fn ack_command(
                             target_epoch: Epoch(epoch.0 + 1),
                             spec: Box::new(spec),
                             source,
+                            gpu_index: dest_gpu,
                         },
                     )
                     .await?;
@@ -511,10 +638,12 @@ pub async fn ack_command(
                         .bind(from)
                         .execute(&mut *tx)
                         .await?;
-                    sqlx::query("INSERT INTO job_executions(job_id, epoch, device_id, state, started_at, reason) VALUES($1,$2,$3,'RUNNING',now(),'migration destination')")
+                    sqlx::query("INSERT INTO job_executions(job_id, epoch, device_id, state, started_at, reason, gpu_index)
+                                 SELECT $1,$2,$3,'RUNNING',now(),'migration destination', dest_gpu_index FROM migrations WHERE id = $4")
                         .bind(job_id.0)
                         .bind(target_epoch.0 as i64)
                         .bind(dev.device_id.0)
+                        .bind(m)
                         .execute(&mut *tx)
                         .await?;
                     sqlx::query("UPDATE migrations SET to_epoch = $2 WHERE id = $1")
@@ -577,6 +706,13 @@ pub async fn ack_command(
                 )
                 .await?;
             }
+        }
+        DeviceCommand::ReplicateObject {
+            object_id,
+            manifest_hash,
+            ..
+        } if ack.ok => {
+            crate::objects::add_replica(&mut tx, object_id, dev.device_id, &manifest_hash).await?;
         }
         DeviceCommand::Replicate { checkpoint_id, .. } if ack.ok => {
             sqlx::query("INSERT INTO checkpoint_replicas(checkpoint_id, device_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
@@ -685,8 +821,8 @@ pub(crate) async fn start_migration(
     };
     let id = uuid::Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO migrations(id, job_id, source_device, dest_device, from_epoch, state, reason, requested_by, metrics)
-         VALUES($1,$2,$3,$4,$5,'REQUESTED',$6,$7,$8)",
+        "INSERT INTO migrations(id, job_id, source_device, dest_device, from_epoch, state, reason, requested_by, metrics, dest_gpu_index)
+         VALUES($1,$2,$3,$4,$5,'REQUESTED',$6,$7,$8,$9)",
     )
     .bind(id)
     .bind(job)
@@ -696,6 +832,7 @@ pub(crate) async fn start_migration(
     .bind(&reason)
     .bind(by.account.map(|a| a.0))
     .bind(extra_metrics.unwrap_or_else(|| serde_json::json!({})))
+    .bind(decision.gpu_index.map(|g| g as i32))
     .execute(&mut *tx)
     .await
     .map_err(|e| match AppError::from(e) {
@@ -722,36 +859,26 @@ pub(crate) async fn start_migration(
         serde_json::json!({ "resources": spec.resources }),
     )
     .await?;
-    let moved = sqlx::query(
-        "UPDATE jobs SET state = 'MIGRATING', updated_at = now()
-         WHERE id = $1 AND current_epoch = $2 AND state = 'RUNNING'",
-    )
-    .bind(job)
-    .bind(from)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if moved != 1 {
-        return Err(AppError::conflict(
-            "job changed state while starting the migration",
-        ));
-    }
+    // Pre-warm: the destination starts its sandbox while the source keeps running. The
+    // source is asked to checkpoint (and pause) only when the destination is warm (ack of
+    // Prewarm), and the job turns MIGRATING then.
     enqueue(
         &mut tx,
-        src,
-        &DeviceCommand::Checkpoint {
+        chosen,
+        &DeviceCommand::Prewarm {
+            migration_id: id,
             job_id: JobId(job),
-            epoch: Epoch(from as u64),
-            pause: true,
-            migration_id: Some(id),
+            target_epoch: Epoch(from as u64 + 1),
+            spec: Box::new(spec.clone()),
+            gpu_index: decision.gpu_index,
         },
     )
     .await?;
     advance(
         &mut tx,
         id,
-        M::Checkpointing,
-        serde_json::json!({ "source": src }),
+        M::DestPreparing,
+        serde_json::json!({ "dest": chosen }),
     )
     .await?;
     audit::append_tx(
@@ -770,7 +897,7 @@ pub(crate) async fn start_migration(
     )
     .await?;
     tx.commit().await?;
-    s.notifier.wake(src);
+    s.notifier.wake(chosen);
     Ok(Started { id, dest: chosen })
 }
 
@@ -816,12 +943,108 @@ pub async fn migrate(
 }
 
 /// Fail + roll back pre-ownership migrations that stalled.
+/// Release checkpoint replicas that retention no longer needs: all but the newest
+/// `per_job` checkpoints of each job, and every checkpoint of a job that finished more than
+/// `linger` ago. A checkpoint an active migration is using is never released. Devices learn
+/// the result through `retain` in heartbeat responses and collect the data.
+pub(crate) async fn retention_sweep(s: &AppState) -> Result<u64, AppError> {
+    let r = &s.config.retention;
+    let n = sqlx::query(
+        "DELETE FROM checkpoint_replicas cr USING checkpoints c, jobs j
+         WHERE cr.checkpoint_id = c.id AND j.id = c.job_id
+           AND NOT EXISTS (SELECT 1 FROM migrations m WHERE m.checkpoint_id = c.id
+                           AND m.state NOT IN ('COMPLETED','FAILED','ROLLED_BACK'))
+           AND ( (j.state IN ('SUCCEEDED','FAILED','CANCELLED')
+                  AND j.finished_at < now() - make_interval(secs => $2))
+              OR c.id IN (SELECT id FROM (
+                    SELECT id, row_number() OVER (PARTITION BY job_id ORDER BY created_at DESC, epoch DESC, seq DESC) AS rn
+                    FROM checkpoints) ranked WHERE rn > $1) )",
+    )
+    .bind(i64::from(r.per_job.max(1)))
+    .bind(r.linger.as_secs_f64())
+    .execute(&s.pool)
+    .await?
+    .rows_affected();
+    if n > 0 {
+        tracing::info!(released = n, "checkpoint replicas released by retention");
+    }
+    // Objects live as long as their job (or group), plus the linger.
+    let o = sqlx::query(
+        "DELETE FROM objects o USING jobs j WHERE j.id = o.scope_job
+           AND j.state IN ('SUCCEEDED','FAILED','CANCELLED') AND j.finished_at < now() - make_interval(secs => $1)",
+    )
+    .bind(r.linger.as_secs_f64())
+    .execute(&s.pool)
+    .await?
+    .rows_affected();
+    if o > 0 {
+        tracing::info!(released = o, "objects released by retention");
+    }
+    Ok(n + o)
+}
+
+/// Manifests (hex) `device` is a registered holder of.
+pub(crate) async fn retained_manifests(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    device: uuid::Uuid,
+) -> Result<Vec<String>, AppError> {
+    Ok(sqlx::query(
+        "SELECT DISTINCT c.manifest_hash FROM checkpoint_replicas cr
+         JOIN checkpoints c ON c.id = cr.checkpoint_id WHERE cr.device_id = $1
+         UNION
+         SELECT o.manifest_hash FROM object_replicas orp
+         JOIN objects o ON o.id = orp.object_id AND o.manifest_hash = orp.manifest_hash
+         WHERE orp.device_id = $1",
+    )
+    .bind(device)
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .map(|r| hex::encode(r.get::<Vec<u8>, _>(0)))
+    .collect())
+}
+
+/// The device reports it no longer holds these manifests: stop offering it as a source.
+pub(crate) async fn drop_replicas(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    device: uuid::Uuid,
+    manifests: &[String],
+) -> Result<u64, AppError> {
+    let hashes: Vec<Vec<u8>> = manifests
+        .iter()
+        .filter_map(|h| hex::decode(h).ok().filter(|b| b.len() == 32))
+        .collect();
+    if hashes.is_empty() {
+        return Ok(0);
+    }
+    let n = sqlx::query(
+        "DELETE FROM checkpoint_replicas cr USING checkpoints c
+         WHERE cr.checkpoint_id = c.id AND cr.device_id = $1 AND c.manifest_hash = ANY($2)",
+    )
+    .bind(device)
+    .bind(&hashes)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    let o =
+        sqlx::query("DELETE FROM object_replicas WHERE device_id = $1 AND manifest_hash = ANY($2)")
+            .bind(device)
+            .bind(&hashes)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+    Ok(n + o)
+}
+
 pub(crate) async fn sweep(s: &AppState) -> Result<(), AppError> {
     let stuck: Vec<uuid::Uuid> = sqlx::query(
-        "SELECT id FROM migrations WHERE state IN ('CHECKPOINTING','TRANSFERRING','VERIFYING','RESTORING','DEST_READY')
-           AND updated_at < now() - make_interval(secs => $1)",
+        "SELECT id FROM migrations
+         WHERE (state IN ('CHECKPOINTING','TRANSFERRING','VERIFYING','RESTORING','DEST_READY')
+                AND updated_at < now() - make_interval(secs => $1))
+            OR (state = 'DEST_PREPARING' AND updated_at < now() - make_interval(secs => $2))",
     )
     .bind(MIGRATION_TIMEOUT_S as f64)
+    .bind(PREWARM_TIMEOUT_S as f64)
     .fetch_all(&s.pool)
     .await?
     .into_iter()

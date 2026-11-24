@@ -11,12 +11,12 @@
 // Agent A: --enable-fault-injection.
 // Usage: node 10-auto-migration.mjs [<digest,loss> of an uninterrupted reference run]
 import { readFileSync } from "node:fs";
-import { agent, A_DIR, B_DIR, follow, sleep, spec } from "./agent.mjs";
+import { A_DIR, agent, B_DIR, B_NAME, follow, sleep, spec } from "./agent.mjs";
 
 const A = agent(A_DIR);
 const B = agent(B_DIR);
 const room = (await A.get("/v1/rooms"))[0];
-const aId = room.devices.find((d) => d.name !== "agent-b" && d.name !== "agent-c").id;
+const aId = room.devices.find((d) => d.name !== B_NAME && d.name !== "agent-c").id;
 const script = readFileSync(new URL("./train.py", import.meta.url), "utf8");
 
 for (const api of [A, B]) {

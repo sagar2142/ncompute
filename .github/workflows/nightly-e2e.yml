@@ -1,0 +1,57 @@
+name: nightly-e2e
+
+# System tests (tests/e2e): a real control plane, two agents on one runner, real Docker
+# sandboxes and PyTorch workloads. Too slow for every push; runs nightly and on demand.
+on:
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: ncompute
+          POSTGRES_PASSWORD: ncompute
+          POSTGRES_DB: ncompute
+        ports: ["55432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ncompute" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: Swatinem/rust-cache@v2
+      - name: Sandbox images
+        run: |
+          docker build -f deploy/docker/worker-python/Dockerfile  -t ncompute/worker-python:3.12-cpu .
+          docker build -f deploy/docker/worker-pytorch/Dockerfile -t ncompute/worker-pytorch:2.5-cpu .
+          docker build -f deploy/docker/egress-proxy/Dockerfile   -t ncompute/egress-proxy:1 .
+      - name: Environment (control plane + agents A and B)
+        run: scripts/e2e-up.sh
+        env:
+          NC_E2E_ADMIN_URL: postgres://ncompute:ncompute@127.0.0.1:55432/ncompute
+      - name: Scenarios
+        run: node tests/e2e/run-all.mjs
+        env:
+          NC_E2E_ROOT: /tmp/ncompute-e2e
+          NC_DATABASE_URL: postgres://ncompute:ncompute@127.0.0.1:55432/nc_e2e
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: /tmp/ncompute-e2e/logs
