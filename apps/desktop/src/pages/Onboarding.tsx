@@ -5,13 +5,13 @@ import { bytes } from "../lib/format";
 import { api } from "../lib/api";
 import { useAgent, usePoll } from "../lib/store";
 import type { EngineView, ImageView } from "../lib/types";
-import { AccountForm } from "./Auth";
+import { JoinForm } from "./Auth";
 
 export type Step = "welcome" | "prepare" | "account" | "ready";
 const STEPS: { id: Step; label: string; hint: string }[] = [
   { id: "welcome", label: "Welcome", hint: "What Ncompute does" },
   { id: "prepare", label: "Prepare this computer", hint: "The private engine for jobs" },
-  { id: "account", label: "Your account", hint: "Sign up and join your group" },
+  { id: "account", label: "Join a group", hint: "Paste a join code" },
   { id: "ready", label: "Get ready", hint: "Job environments" },
 ];
 
@@ -222,21 +222,19 @@ function Prepare({ back, next }: { back: () => void; next: () => void }) {
 }
 
 function AccountStep({ back, next }: { back: () => void; next: () => void }) {
-  const { status } = useAgent();
   return (
     <>
-      <Heading kicker="Step 3 of 4" title="Your account">
-        Create your Ncompute account with the join code from the person who runs your group, or sign in if you already have one. The code tells this
-        computer exactly which host to trust, so nobody on the network can pretend to be it.
+      <Heading kicker="Step 3 of 4" title="Join a group">
+        Ask the person who runs your group for a join code. It tells this computer exactly which host to trust, so nobody on the network can pretend to
+        be it. No email or password needed.
       </Heading>
       <div className="rounded-[var(--radius)] border border-line bg-surface p-6 shadow-[var(--shadow)]">
-        <AccountForm requireCode={!status?.control_plane.url && !status?.control_plane.account_server} onDone={() => next()} />
+        <JoinForm onDone={() => next()} />
       </div>
       <div className="mt-6 flex items-center justify-between">
         <Button variant="ghost" onClick={back}>
           Back
         </Button>
-        <span className="text-xs text-ink-3">Joining shares this computer with modest limits, never on battery. Change them any time.</span>
       </div>
     </>
   );

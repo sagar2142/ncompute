@@ -48,9 +48,8 @@ script prints the **join code**.
    build is not code-signed): "More info" → "Run anyway".
 2. Open Ncompute. Follow the steps: *Prepare this computer* (turn on WSL if asked; if the
    app says virtualization is off in the firmware, turn on VT-x / SVM in the BIOS first),
-   then *Your account*: **Create account** with name, email, password and the join code
-   (tick "Also share my graphics card" for GPU tests). An owner who already has an account
-   on this host chooses **Sign in** instead.
+   then *Join a group*: paste the join code and enter a name (tick "Also share my graphics
+   card" for GPU tests). No email or password (ADR-0023).
 3. *Get ready* shows the job environments arriving from Device A (Python ≈ 45 MB, PyTorch
    ≈ 280 MB, the CUDA environment ≈ 2.8 GB only when the GPU is shared).
 

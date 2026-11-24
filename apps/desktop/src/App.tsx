@@ -7,7 +7,7 @@ import { SidebarUpdate, UpdateDot, UpdateMemo, WhatsNew } from "./components/Upd
 import { UpdateProvider, useUpdates } from "./lib/updates";
 import { About, UpdateDialog } from "./pages/About";
 import { Account } from "./pages/Account";
-import { ClaimScreen, SignInScreen, useAccountName } from "./pages/Auth";
+import { ReconnectScreen, useAccountName } from "./pages/Auth";
 import { Dashboard } from "./pages/Dashboard";
 import { Devices } from "./pages/Devices";
 import { Engine } from "./pages/Engine";
@@ -151,8 +151,7 @@ function Shell() {
         }}
       />
     );
-  if (!cp.signed_in_as) return <SignInScreen onDone={() => go("home")} />;
-  if (cp.device_account) return <ClaimScreen onDone={() => go("account")} />;
+  if (!cp.signed_in_as) return <ReconnectScreen onDone={() => go("home")} />;
 
   let groupShown: string | null = null;
   return (
@@ -348,7 +347,7 @@ function TopBar({ health, go, page }: { health: Parameters<typeof StatusBadge>[0
                     setSigningOut(true);
                   }}
                 >
-                  Sign out
+                  Disconnect
                 </MenuItem>
               </div>
             </>
@@ -384,7 +383,7 @@ function TopBar({ health, go, page }: { health: Parameters<typeof StatusBadge>[0
       )}
       {signingOut && (
         <Modal
-          title="Sign out of Ncompute?"
+          title="Disconnect this computer?"
           onClose={() => setSigningOut(false)}
           footer={
             <>
@@ -397,12 +396,14 @@ function TopBar({ health, go, page }: { health: Parameters<typeof StatusBadge>[0
                   await refreshStatus();
                 }}
               >
-                Sign out
+                Disconnect
               </Button>
             </>
           }
         >
-          <p className="text-[13px] leading-relaxed text-ink-2">Sharing pauses (jobs here continue on other computers) and your session ends on this computer and on the group host.</p>
+          <p className="text-[13px] leading-relaxed text-ink-2">
+            Sharing pauses (jobs here continue on other computers) and this computer leaves the group view. Paste the join code again to reconnect.
+          </p>
         </Modal>
       )}
       {result && (

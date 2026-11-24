@@ -41,6 +41,18 @@ versioning: SemVer (pre-1.0, minor bumps may break).
   grid on every page; the sidebar collapses to icons below 1120 px; no pill or capsule shapes (square-cornered tags,
   switch, bars); consistent page titles (Computers, Capacity, Jobs, Hardware).
 
+### Changed — join with a code only, no sign-in (ADR-0023)
+- The app no longer has sign-in, sign-up or password screens. A computer joins with the join code and its owner's
+  name; the agent creates its account on the group host (random password, DPAPI-protected) and signs in again by
+  itself when a session ends, repeating the failed request. "Disconnect" replaces "Sign out" and lasts until a join
+  code is pasted again; rejoining keeps the same account.
+- The group host accepts device accounts again.
+
+### Fixed
+- The control plane's audit chain was reported broken for entries written since the MongoDB driver was added: their
+  hash used serde_json's insertion order while PostgreSQL's jsonb reorders keys. Details are hashed with sorted keys.
+  Entries written by the affected builds (2026-11-24) cannot be verified on an existing host database.
+
 ### Added — a built-in account server switch (ADR-0022), off
 - Releases can carry an Ncompute account server address (`release.ps1 -AccountServer https://...`, compiled in as
   `NC_ACCOUNT_SERVER`): a computer that never joined a group then signs up and signs in through that server without a

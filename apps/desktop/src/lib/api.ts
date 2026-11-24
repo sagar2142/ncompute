@@ -81,7 +81,7 @@ export const api = {
   restartEngine: () => call<void>("POST", "/v1/engine/restart"),
   removeEngine: () => call<{ removed: boolean; stopped_workloads: number }>("POST", "/v1/engine/remove"),
   images: () => call<ImageView[]>("GET", "/v1/images"),
-  joinWithCode: (join_code: string, share_gpu: boolean) => call<RoomView>("POST", "/v1/onboard/join", { join_code, share_gpu }),
+  joinWithCode: (join_code: string, display_name: string, share_gpu: boolean) => call<RoomView>("POST", "/v1/onboard/join", { join_code, display_name, share_gpu }),
   joinCode: (roomId: string) => call<JoinCodeResponse>("POST", `/v1/rooms/${roomId}/join-code`),
 };
 

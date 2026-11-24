@@ -109,9 +109,6 @@ pub async fn register(
     s.limits.check_signup(ip).map_err(rate_limited)?;
     let email = req.email.trim();
     validate_email(email)?;
-    if email.to_lowercase().ends_with(DEVICE_ACCOUNT_DOMAIN) {
-        return Err(AppError::invalid("Enter a valid email address."));
-    }
     validate_password(&req.password, email)?;
     let name = validate_name(&req.display_name)?;
     let id = AccountId::new();

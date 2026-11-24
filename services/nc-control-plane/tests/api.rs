@@ -452,14 +452,14 @@ async fn accounts_sign_out_password_claim_and_limits() {
             .status(),
         200
     );
-    // New accounts cannot use the device-account domain.
+    // Join codes create device accounts (ADR-0023): the host accepts them.
     let r = http
         .post(format!("{base}/v1/accounts"))
-        .json(&json!({ "email": "x.00000000@devices.ncompute.invalid", "password": "amber-lantern-58", "display_name": "x" }))
+        .json(&json!({ "email": "x.00000000@devices.ncompute.invalid", "password": "Zq8v-device-random-secret", "display_name": "x" }))
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 400);
+    assert!(r.status().is_success(), "{}", r.status());
 
     db.drop().await;
 }

@@ -360,6 +360,9 @@ fn join_policy(s: &Shared, share_gpu: bool) -> SharingPolicy {
 #[derive(Deserialize)]
 struct OnboardJoin {
     join_code: String,
+    /// The owner's name, for this computer's account (first join with a host).
+    #[serde(default)]
+    display_name: Option<String>,
     #[serde(default)]
     share_gpu: bool,
 }
@@ -374,8 +377,9 @@ async fn join_and_share(
     s: &Shared,
     code: &crate::joincode::JoinCode,
     share_gpu: bool,
+    display_name: Option<&str>,
 ) -> Result<serde_json::Value, AppError> {
-    let room = control::join_with_code(s, code).await?;
+    let room = control::join_with_code(s, code, display_name).await?;
     let room_id = room["id"]
         .as_str()
         .and_then(|i| i.parse::<uuid::Uuid>().ok())
@@ -411,7 +415,16 @@ async fn onboard_join(
     Json(r): Json<OnboardJoin>,
 ) -> ApiResult<serde_json::Value> {
     let code = decode_code(&r.join_code)?;
-    Ok(Json(join_and_share(&s, &code, r.share_gpu).await?))
+    if let Some(n) = &r.display_name
+        && n.trim().chars().count() > 60
+    {
+        return Err(AppError::invalid(
+            "Use at most 60 characters for your name.",
+        ));
+    }
+    Ok(Json(
+        join_and_share(&s, &code, r.share_gpu, r.display_name.as_deref()).await?,
+    ))
 }
 
 /// Sign in or create an account (ADR-0019); with a join code, also join its group and
@@ -436,7 +449,7 @@ async fn account_auth(
     }
     let signed = control::authenticate(&s, code.as_ref(), &r).await?;
     let room = match &code {
-        Some(c) => Some(join_and_share(&s, c, r.share_gpu).await?),
+        Some(c) => Some(join_and_share(&s, c, r.share_gpu, None).await?),
         None => None,
     };
     let display_name = s.control.read().display_name.clone().unwrap_or_default();

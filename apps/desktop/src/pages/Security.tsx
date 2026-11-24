@@ -119,7 +119,7 @@ export function Security() {
                 ]}
               />
               {status!.control_plane.last_error && <Notice tone="warn">{status!.control_plane.last_error}</Notice>}
-              <p className="text-[11px] text-ink-3">Passwords are checked by the group host (Argon2id); this computer keeps only a session key, protected by Windows for your user. Five wrong passwords lock an account for 15 minutes.</p>
+              <p className="text-[11px] text-ink-3">This computer joined with a join code: the group host made an account for it whose random password, like its session key, stays encrypted on this computer (Windows protection for your user).</p>
             </div>
           ) : (
             <Empty title="Not signed in" />

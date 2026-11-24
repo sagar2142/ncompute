@@ -34,6 +34,8 @@ const K_PIN: &str = "control.pin";
 const K_AUTO_PASSWORD: &str = "control.auto_password";
 /// The account last signed in on this device (kept after sign-out, to fill in the form).
 const K_LAST_EMAIL: &str = "control.last_email";
+/// Set when the owner disconnected this computer: no automatic sign-in until it joins again.
+const K_DISCONNECTED: &str = "control.disconnected";
 /// Prefix of a DPAPI-protected setting value (base64 ciphertext follows).
 const PROTECTED: &str = "dpapi:";
 
@@ -393,6 +395,7 @@ pub async fn authenticate(
 pub async fn join_with_code(
     s: &Shared,
     code: &crate::joincode::JoinCode,
+    display_name: Option<&str>,
 ) -> Result<serde_json::Value, ControlError> {
     let (url, pin_hex) = code_target(code);
     let signed_in_here = {
@@ -402,11 +405,9 @@ pub async fn join_with_code(
             && c.pin.as_ref().map(hex::encode) == pin_hex
     };
     if !signed_in_here {
-        return Err(ControlError::Other(
-            "This join code is for another group host. Sign out, then sign in with this code."
-                .into(),
-        ));
+        ensure_device_account(s, &url, pin_hex, display_name).await?;
     }
+    let _ = s.db.delete_setting(K_DISCONNECTED).await;
     user_post(
         s,
         "/v1/rooms/join",
@@ -564,6 +565,7 @@ pub async fn sign_out(s: &Shared) -> anyhow::Result<()> {
         }
     }
     clear_session(s).await?;
+    s.db.set_setting(K_DISCONNECTED, "1").await?;
     s.db.audit("account.sign_out", serde_json::json!({}))
         .await?;
     Ok(())
@@ -571,7 +573,9 @@ pub async fn sign_out(s: &Shared) -> anyhow::Result<()> {
 
 /// Forget the user session here (the device stays registered and keeps its own key).
 async fn clear_session(s: &Shared) -> anyhow::Result<()> {
-    for k in [K_SESSION, K_EMAIL, K_NAME, K_AUTO_PASSWORD] {
+    // The device account's password stays: joining again (or an ended session) signs in
+    // to the same account, which this computer is registered to.
+    for k in [K_SESSION, K_EMAIL, K_NAME] {
         s.db.delete_setting(k).await?;
     }
     let mut c = s.control.write();
@@ -587,11 +591,13 @@ async fn session_rejected(s: &Shared, token: &str) {
     if s.control.read().session_token.as_deref() != Some(token) {
         return; // already replaced by a new sign-in
     }
-    tracing::info!("the control plane ended this session; sign in again");
+    tracing::info!("the control plane ended this session; signing in again");
     if let Err(e) = clear_session(s).await {
         tracing::warn!(error = %e, "clearing the ended session");
     }
-    s.control.write().session_expired = true;
+    if !relogin(s).await {
+        s.control.write().session_expired = true;
+    }
 }
 
 /// User calls: a 401 means the session is over.
@@ -611,6 +617,137 @@ async fn user_call(
     out
 }
 
+/// The account this computer uses in its group (ADR-0023): made by the join code, with a
+/// random password that stays DPAPI-protected on this computer. Nobody types an email or a
+/// password. Joining the same host again signs in to the same account (the computer is
+/// registered to it); a new host gets a new one.
+async fn ensure_device_account(
+    s: &Shared,
+    url: &str,
+    pin_hex: Option<String>,
+    display_name: Option<&str>,
+) -> Result<(), ControlError> {
+    let same_host = {
+        let c = s.control.read();
+        c.url.as_deref() == Some(url) && c.pin.as_ref().map(hex::encode) == pin_hex
+    };
+    if same_host && relogin(s).await {
+        return Ok(());
+    }
+    let name = display_name
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| ControlError::Other("Enter your name.".into()))?;
+    use base64::Engine as _;
+    use rand::RngCore;
+    let mut raw = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let password = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+    let mut tag = [0u8; 4];
+    rand::thread_rng().fill_bytes(&mut tag);
+    let slug: String = name
+        .chars()
+        .filter_map(|c| {
+            if c.is_ascii_alphanumeric() {
+                Some(c.to_ascii_lowercase())
+            } else if matches!(c, ' ' | '-' | '_' | '.') {
+                Some('-')
+            } else {
+                None
+            }
+        })
+        .take(24)
+        .collect();
+    let slug = match slug.trim_matches('-') {
+        "" => "device".to_string(),
+        t => t.to_string(),
+    };
+    let email = format!(
+        "{slug}.{}{}",
+        hex::encode(tag),
+        nc_api::control::DEVICE_ACCOUNT_DOMAIN
+    );
+    sign_in(
+        s,
+        SignInRequest {
+            control_plane_url: url.to_string(),
+            email: email.clone(),
+            password: password.clone(),
+            create_account: true,
+            display_name: Some(name.to_string()),
+            control_plane_pin: pin_hex,
+        },
+    )
+    .await?;
+    let store = |e: anyhow::Error| ControlError::Other(e.to_string());
+    let sealed = seal(&password).map_err(store)?;
+    s.db.set_setting(K_AUTO_PASSWORD, &sealed)
+        .await
+        .map_err(store)?;
+    s.db.set_setting(K_LAST_EMAIL, &email)
+        .await
+        .map_err(store)?;
+    Ok(())
+}
+
+/// Sign in again with this computer's device account (its group host and password are
+/// remembered). False when there is none or the host refuses it.
+pub async fn relogin(s: &Shared) -> bool {
+    let (url, pin) = {
+        let c = s.control.read();
+        (c.url.clone(), c.pin.as_ref().map(hex::encode))
+    };
+    let Some(url) = url else { return false };
+    let email = s.db.get_setting(K_LAST_EMAIL).await.ok().flatten();
+    let stored = s.db.get_setting(K_AUTO_PASSWORD).await.ok().flatten();
+    let (Some(email), Some(stored)) = (email, stored) else {
+        return false;
+    };
+    let Ok((password, _)) = unseal(&stored) else {
+        return false;
+    };
+    match sign_in(
+        s,
+        SignInRequest {
+            control_plane_url: url,
+            email,
+            password,
+            create_account: false,
+            display_name: None,
+            control_plane_pin: pin,
+        },
+    )
+    .await
+    {
+        Ok(_) => {
+            tracing::info!("signed in again with this computer's account");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "automatic sign-in failed");
+            false
+        }
+    }
+}
+
+/// At start: a computer that has a group but no session (it ended while the app was
+/// closed) signs in again by itself, unless its owner disconnected it.
+pub async fn resume_session(s: Shared) {
+    let need = {
+        let c = s.control.read();
+        c.url.is_some() && c.session_token.is_none()
+    };
+    let disconnected =
+        s.db.get_setting(K_DISCONNECTED)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+    if need && !disconnected {
+        relogin(&s).await;
+    }
+}
+
 fn user_ctx(s: &Shared) -> Result<(String, String), ControlError> {
     let c = s.control.read();
     match (&c.url, &c.session_token) {
@@ -619,15 +756,44 @@ fn user_ctx(s: &Shared) -> Result<(String, String), ControlError> {
     }
 }
 
+/// One user call: a GET, POST or DELETE with a JSON body.
+async fn user_request(
+    s: &Shared,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, ControlError> {
+    let mut retried = false;
+    loop {
+        let (base, token) = user_ctx(s)?;
+        let mut req = client(s)
+            .request(method.clone(), format!("{base}{path}"))
+            .bearer_auth(&token);
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let r = req.send().await;
+        let out = user_call(s, &token, r).await;
+        // The session had ended and the agent signed in again (device account): repeat the
+        // call once with the new session, so the app never sees the gap.
+        if let Err(ControlError::Api { status: 401, .. }) = &out
+            && !retried
+            && s.control
+                .read()
+                .session_token
+                .as_deref()
+                .is_some_and(|t| t != token)
+        {
+            retried = true;
+            continue;
+        }
+        return out;
+    }
+}
+
 /// Proxy a GET to the control plane with the signed-in user's session.
 pub async fn user_get(s: &Shared, path: &str) -> Result<serde_json::Value, ControlError> {
-    let (base, token) = user_ctx(s)?;
-    let r = client(s)
-        .get(format!("{base}{path}"))
-        .bearer_auth(&token)
-        .send()
-        .await;
-    user_call(s, &token, r).await
+    user_request(s, reqwest::Method::GET, path, None).await
 }
 
 pub async fn user_post<B: Serialize>(
@@ -635,24 +801,12 @@ pub async fn user_post<B: Serialize>(
     path: &str,
     body: &B,
 ) -> Result<serde_json::Value, ControlError> {
-    let (base, token) = user_ctx(s)?;
-    let r = client(s)
-        .post(format!("{base}{path}"))
-        .bearer_auth(&token)
-        .json(body)
-        .send()
-        .await;
-    user_call(s, &token, r).await
+    let v = serde_json::to_value(body).map_err(|e| ControlError::Other(e.to_string()))?;
+    user_request(s, reqwest::Method::POST, path, Some(&v)).await
 }
 
 pub async fn user_delete(s: &Shared, path: &str) -> Result<serde_json::Value, ControlError> {
-    let (base, token) = user_ctx(s)?;
-    let r = client(s)
-        .delete(format!("{base}{path}"))
-        .bearer_auth(&token)
-        .send()
-        .await;
-    user_call(s, &token, r).await
+    user_request(s, reqwest::Method::DELETE, path, None).await
 }
 
 /// Challenge–response to obtain a short-lived device token.

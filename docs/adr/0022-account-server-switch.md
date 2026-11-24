@@ -1,6 +1,6 @@
 # ADR-0022: A built-in account server, switched on by an update
 
-- Status: accepted (switch off)
+- Status: accepted (switch off); without effect while the app has no sign-in screen (ADR-0023)
 - Date: 2026-11-24
 - Owners: desktop, control plane
 

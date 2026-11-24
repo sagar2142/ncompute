@@ -18,6 +18,26 @@ pub struct Event<'a> {
     pub detail: serde_json::Value,
 }
 
+/// JSON with object keys sorted at every level, whatever serde_json's features.
+fn canonical_json(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(String, serde_json::Value)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            serde_json::Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k, canonical_json(v)))
+                    .collect(),
+            )
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(canonical_json).collect())
+        }
+        other => other,
+    }
+}
+
 fn digest(
     prev: &[u8],
     at: DateTime<Utc>,
@@ -29,14 +49,16 @@ fn digest(
 ) -> Vec<u8> {
     let mut h = blake3::Hasher::new();
     h.update(prev);
-    // serde_json::Value maps are BTreeMaps (sorted keys) → canonical for our purposes.
+    // Keys sorted explicitly at every level: PostgreSQL's jsonb reorders them when stored,
+    // and serde_json keeps insertion order when a dependency enables `preserve_order` (the
+    // MongoDB driver does), so the order at write time and at verification would differ.
     let canonical = serde_json::json!([
         at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
         acc,
         dev,
         action,
         target,
-        detail
+        canonical_json(detail.clone())
     ]);
     h.update(canonical.to_string().as_bytes());
     h.finalize().as_bytes().to_vec()
@@ -120,4 +142,21 @@ pub async fn verify(pool: &PgPool) -> sqlx::Result<Option<i64>> {
         prev = stored;
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    #[test]
+    fn audit_digest_ignores_key_order() {
+        let at = chrono::Utc::now();
+        let a = serde_json::json!({ "room": "r", "device": { "z": 1, "a": 2 } });
+        let mut m = serde_json::Map::new();
+        m.insert("device".into(), serde_json::json!({ "a": 2, "z": 1 }));
+        m.insert("room".into(), serde_json::json!("r"));
+        let b = serde_json::Value::Object(m);
+        assert_eq!(
+            super::digest(b"p", at, None, None, "x", None, &a),
+            super::digest(b"p", at, None, None, "x", None, &b)
+        );
+    }
 }

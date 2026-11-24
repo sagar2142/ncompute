@@ -1,21 +1,21 @@
-import { useState, type FormEvent } from "react";
+import { useState } from "react";
 import { Icon } from "../components/icons";
-import { Avatar, Button, Card, Columns, Field, KV, Modal, Notice, Page, Stack } from "../components/ui";
+import { Avatar, Button, Card, Columns, KV, Modal, Notice, Page, Stack } from "../components/ui";
 import { api } from "../lib/api";
 import { ago } from "../lib/format";
 import { useAgent } from "../lib/store";
-import { authError, PasswordInput, useAccountName } from "./Auth";
+import { useAccountName } from "./Auth";
 
 /** The signed-in account: profile, password, sign out. */
 export function Account() {
   const { status, refreshStatus } = useAgent();
-  const { name, email } = useAccountName();
+  const { name, email, deviceAccount } = useAccountName();
   const cp = status?.control_plane;
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
 
   return (
-    <Page title="Account" subtitle="Your sign-in for this group, and how this computer is connected to it.">
+    <Page title="Account" subtitle="Who you are in your group, and how this computer is connected to it.">
       <Columns>
         <Stack>
           <Card title="Profile">
@@ -23,11 +23,10 @@ export function Account() {
               <Avatar name={name} size={48} />
               <div className="min-w-0">
                 <div className="truncate text-[15px] font-semibold text-ink">{name}</div>
-                <div className="truncate text-[13px] text-ink-2">{email}</div>
+                <div className="truncate text-[13px] text-ink-2">{deviceAccount ? "Joined with a join code" : email}</div>
               </div>
             </div>
           </Card>
-          <ChangePassword />
         </Stack>
         <Stack>
           <Card title="Connection">
@@ -45,14 +44,14 @@ export function Account() {
               </div>
             )}
           </Card>
-          <Card title="Sign out">
+          <Card title="Disconnect">
             <p className="text-[13px] leading-relaxed text-ink-2">
-              Signing out pauses sharing on this computer; jobs running here continue on other computers. This computer stays registered, so you can sign in again
-              any time.
+              Disconnecting pauses sharing on this computer; jobs running here continue on other computers. Paste the join code again to reconnect: this
+              computer keeps its place in the group.
             </p>
             <div className="mt-4">
               <Button variant="danger" onClick={() => setConfirm(true)}>
-                <Icon.SignOut size={15} /> Sign out
+                <Icon.SignOut size={15} /> Disconnect
               </Button>
             </div>
           </Card>
@@ -60,7 +59,7 @@ export function Account() {
       </Columns>
       {confirm && (
         <Modal
-          title="Sign out of Ncompute?"
+          title="Disconnect this computer?"
           onClose={() => setConfirm(false)}
           footer={
             <>
@@ -79,63 +78,14 @@ export function Account() {
                   }
                 }}
               >
-                {busy ? "Signing out…" : "Sign out"}
+                {busy ? "Disconnecting…" : "Disconnect"}
               </Button>
             </>
           }
         >
-          <p className="text-[13px] leading-relaxed text-ink-2">Sharing pauses and your session ends on this computer and on the group host.</p>
+          <p className="text-[13px] leading-relaxed text-ink-2">Sharing pauses and this computer leaves the group view until you paste the join code again.</p>
         </Modal>
       )}
     </Page>
-  );
-}
-
-function ChangePassword() {
-  const [current, setCurrent] = useState("");
-  const [next, setNext] = useState("");
-  const [again, setAgain] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
-  const mismatch = again.length > 0 && again !== next;
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (next !== again) return;
-    setBusy(true);
-    setMsg(null);
-    try {
-      await api.changePassword(current, next);
-      setCurrent("");
-      setNext("");
-      setAgain("");
-      setMsg({ tone: "ok", text: "Password changed. Other sessions of your account were signed out." });
-    } catch (err) {
-      setMsg({ tone: "error", text: authError(err) });
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <Card title="Password">
-      <form onSubmit={submit} className="flex flex-col gap-4">
-        <Field label="Current password">
-          <PasswordInput value={current} onChange={setCurrent} autoComplete="current-password" />
-        </Field>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <Field label="New password" hint="At least 10 characters.">
-            <PasswordInput value={next} onChange={setNext} autoComplete="new-password" />
-          </Field>
-          <Field label="Confirm new password" error={mismatch ? "The two passwords are different." : null}>
-            <PasswordInput value={again} onChange={setAgain} autoComplete="new-password" />
-          </Field>
-        </div>
-        {msg && <Notice tone={msg.tone}>{msg.text}</Notice>}
-        <div>
-          <Button type="submit" variant="primary" disabled={busy || mismatch || !current || !next}>
-            <Icon.Key size={15} /> {busy ? "Changing…" : "Change password"}
-          </Button>
-        </div>
-      </form>
-    </Card>
   );
 }

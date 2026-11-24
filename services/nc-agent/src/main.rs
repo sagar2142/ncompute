@@ -202,6 +202,7 @@ async fn main() -> anyhow::Result<()> {
     }
     control::restore(&state).await?;
     tokio::spawn(control::refresh_profile(state.clone()));
+    tokio::spawn(control::resume_session(state.clone()));
 
     write_endpoint_file(&data_dir, port, &api_token)?;
     let telemetry = telemetry_loop::spawn(state.clone(), collector);

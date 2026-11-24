@@ -1,6 +1,7 @@
 # ADR-0019: Accounts and sign-in in the desktop app
 
-- Status: accepted
+- Status: accepted; the sign-in and sign-up screens are superseded by ADR-0023 (join with a
+  code only). The host-side rules (password rules, limits, logout, member removal) remain.
 - Date: 2026-11-23
 - Owners: security, desktop, control plane
 
