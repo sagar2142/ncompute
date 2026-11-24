@@ -39,7 +39,7 @@ $secure = Get-Content $pwFile | ConvertTo-SecureString
 $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
 $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
 [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-if ($env:NC_UPDATE_URL) { Write-Host "  online update address: $env:NC_UPDATE_URL" } else { Write-Host "  updates from the group host only (set NC_UPDATE_URL for an online address)" }
+if ($env:NC_UPDATE_URL) { Write-Host "  online update address: $env:NC_UPDATE_URL" } else { Write-Host "  online updates: GitHub releases of sagar2142/ncompute-releases (default), plus the group host" }
 Push-Location "$repo\apps\desktop"
 npm run tauri -- build --config src-tauri/tauri.bundle.json
 $code = $LASTEXITCODE
