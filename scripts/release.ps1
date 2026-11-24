@@ -15,13 +15,17 @@
 #     installed app checks its latest release; the page is where new users download);
 #   - to the group host's updates folder (scripts\lan-host.ps1 serves it on the home network).
 # -NoGitHub skips the online release (group host only); -NoPublish only builds.
+# -AccountServer https://... builds the release with your Ncompute account server switched on
+# (ADR-0022): new users then sign up and sign in through it without a join code. Leave it out
+# to keep the switch off (the default); every later release must pass it again to keep it on.
 param(
     [Parameter(Mandatory)][string]$Version,
     [string]$Notes = "",
     [string]$GitHubRepo = "sagar2142/ncompute-releases",
     [string]$UpdatesDir = "C:\dev\ncompute-lan\updates",
     [switch]$NoGitHub,
-    [switch]$NoPublish
+    [switch]$NoPublish,
+    [string]$AccountServer
 )
 $ErrorActionPreference = "Continue"   # native stderr is not an error (PowerShell 5.1)
 $repo = Split-Path -Parent $PSScriptRoot
@@ -32,6 +36,7 @@ if ($Version -notmatch '^\d+\.\d+\.\d+$') { Fail "the version must look like 1.2
 $current = (Get-Content $conf -Raw | ConvertFrom-Json).version
 if ([version]$Version -le [version]$current) { Fail "version $Version must be newer than the current $current" }
 $online = -not $NoGitHub -and -not $NoPublish
+if ($AccountServer -and $AccountServer -notmatch '^https://[^/\s]+') { Fail "-AccountServer must be an https:// address with a public certificate, e.g. https://accounts.example.com" }
 
 # GitHub before the 10-minute build, so a missing setup stops at once (docs/runbooks/releasing-updates.md).
 if ($online) {
@@ -45,6 +50,15 @@ if ($online) {
     gh release view "v$Version" -R $GitHubRepo 2>&1 | Out-Null
     if ($LASTEXITCODE -eq 0) { Fail "release v$Version already exists on ${GitHubRepo}: choose a higher version" }
     Write-Host "GitHub: $GitHubRepo is ready"
+}
+
+# Account server switch: compiled into the agent (ADR-0022).
+if ($AccountServer) {
+    $env:NC_ACCOUNT_SERVER = $AccountServer.TrimEnd('/')
+    Write-Host "account server: $env:NC_ACCOUNT_SERVER (switched ON in this release)" -ForegroundColor Yellow
+} else {
+    Remove-Item Env:NC_ACCOUNT_SERVER -ErrorAction SilentlyContinue
+    Write-Host "account server: off (users join with a join code)"
 }
 
 # The app version lives in tauri.conf.json (the updater compares it with latest.json).
@@ -150,3 +164,4 @@ SHA-256 of the installer: ``$sha``
 }
 Write-Host "Installed apps find it at their next check (at start and every 4 hours, or Settings > About & updates > Check now)."
 Restore-Host
+Remove-Item Env:NC_ACCOUNT_SERVER -ErrorAction SilentlyContinue

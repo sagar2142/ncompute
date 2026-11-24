@@ -1,7 +1,7 @@
 //! Receiver side: multi-source, verified, resumable fetch of a manifest tree.
 
 use crate::{MAX_BATCH, MAX_STORED, TARGET_BATCH};
-use nc_cas::{Cas, Compression, Manifest};
+use nc_cas::{Cas, Compression};
 use nc_core::{DeviceId, Hash32};
 use nc_proto::v1::{self, Channel, Envelope, envelope};
 use nc_proto::{read_msg, write_msg};

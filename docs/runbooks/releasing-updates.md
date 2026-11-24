@@ -75,3 +75,15 @@ collections `users` and `events`; never passwords). To set or change the connect
 Publish a fixed, higher version (`0.1.6`). Do not delete a release that apps may already have
 installed; on GitHub you can mark a bad release as a pre-release so apps skip it (they only
 take the **latest** release).
+
+## Later: turn on your Ncompute account server
+
+When you have a server on the internet (a cloud machine with a domain name and an https
+certificate, running the Ncompute control plane), release with:
+
+```powershell
+.\scripts\release.ps1 -Version 0.2.0 -AccountServer https://accounts.your-domain.com -Notes "Sign in with your Ncompute account"
+```
+
+After that update, new users create their account and sign in through your server without a
+join code (ADR-0022). Pass `-AccountServer` in every later release to keep it on.

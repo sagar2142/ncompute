@@ -327,6 +327,20 @@ pub async fn sign_in(s: &Shared, req: SignInRequest) -> Result<SignInResponse, C
     })
 }
 
+/// The Ncompute account server built into this release (ADR-0022), used to sign in or
+/// create an account without a join code. Off (None) unless the release was built with
+/// `NC_ACCOUNT_SERVER` (`scripts\release.ps1 -AccountServer https://...`). It must use
+/// https with a certificate from a public authority (or plain http to localhost for tests).
+pub fn account_server() -> Option<&'static str> {
+    option_env!("NC_ACCOUNT_SERVER")
+        .map(|u| u.trim_end_matches('/'))
+        .filter(|u| {
+            u.starts_with("https://")
+                || u.starts_with("http://127.0.0.1:")
+                || u.starts_with("http://localhost:")
+        })
+}
+
 /// Where a join code points: the control plane's URL and its pinned key (hex).
 pub fn code_target(code: &crate::joincode::JoinCode) -> (String, Option<String>) {
     (code.url(), code.pin.map(hex::encode))
@@ -343,9 +357,12 @@ pub async fn authenticate(
         Some(c) => code_target(c),
         None => {
             let c = s.control.read();
-            match &c.url {
-                Some(u) => (u.clone(), c.pin.as_ref().map(hex::encode)),
-                None => {
+            match (&c.url, account_server()) {
+                (Some(u), _) => (u.clone(), c.pin.as_ref().map(hex::encode)),
+                // No join code and never connected: the release's account server, verified
+                // with ordinary web certificates (no pin).
+                (None, Some(server)) => (server.to_string(), None),
+                (None, None) => {
                     return Err(ControlError::Other(
                         "Paste the join code from your group's host: this computer has not connected to a group yet.".into(),
                     ));

@@ -189,6 +189,7 @@ async fn status(State(s): State<Shared>) -> ApiResult<StatusResponse> {
             display_name: c.display_name,
             session_expired: c.session_expired,
             last_email,
+            account_server: control::account_server().map(str::to_string),
         },
         sandbox: {
             let info = s.executor.engine_info();

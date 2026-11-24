@@ -201,6 +201,8 @@ export interface StatusResponse {
     /** The group host ended the session: sign in again. */
     session_expired?: boolean;
     last_email?: string | null;
+    /** The Ncompute account server built into this release: no join code needed. */
+    account_server?: string | null;
   };
   sandbox: { available: boolean; engine_version: string | null; gpu_runtime: boolean; detail: string | null };
   fault_injection_enabled: boolean;

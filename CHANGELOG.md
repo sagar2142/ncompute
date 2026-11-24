@@ -41,6 +41,18 @@ versioning: SemVer (pre-1.0, minor bumps may break).
   grid on every page; the sidebar collapses to icons below 1120 px; no pill or capsule shapes (square-cornered tags,
   switch, bars); consistent page titles (Computers, Capacity, Jobs, Hardware).
 
+### Added — a built-in account server switch (ADR-0022), off
+- Releases can carry an Ncompute account server address (`release.ps1 -AccountServer https://...`, compiled in as
+  `NC_ACCOUNT_SERVER`): a computer that never joined a group then signs up and signs in through that server without a
+  join code, and the app stops asking for one. Off in 0.1.5; verified against a stand-in server on loopback.
+- Laptops without a graphics card: `NC_IGNORE_GPUS=1`; checked that detection, the engine, job environments, sharing
+  limits, screens and placement all work CPU-only.
+
+### Fixed
+- Manifest hashes depended on serde_json's map order, which the MongoDB driver changes for builds that include the
+  control plane: job environments then failed to load on newly joined computers. Keys are sorted explicitly and
+  received manifests are stored verbatim.
+
 ### Added — account copy to the developer's MongoDB (ADR-0021)
 - With `NC_MONGODB_URI` set (stored DPAPI-encrypted by `scripts\set-mongodb.ps1`, passed by `lan-host.ps1`), the
   control plane copies account activity to MongoDB database `ncompute`: `users` (email, name, created, last sign-in,

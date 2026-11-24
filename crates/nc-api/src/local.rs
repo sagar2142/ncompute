@@ -55,6 +55,10 @@ pub struct ControlPlaneStatus {
     /// The account last signed in on this device (fills in the sign-in form).
     #[serde(default)]
     pub last_email: Option<String>,
+    /// The Ncompute account server built into this release, if any (ADR-0022): signing in
+    /// or creating an account then needs no join code.
+    #[serde(default)]
+    pub account_server: Option<String>,
 }
 
 /// Sign in or create an account (ADR-0019). The group host is the one in `join_code`, or

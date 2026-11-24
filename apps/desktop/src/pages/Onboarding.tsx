@@ -230,7 +230,7 @@ function AccountStep({ back, next }: { back: () => void; next: () => void }) {
         computer exactly which host to trust, so nobody on the network can pretend to be it.
       </Heading>
       <div className="rounded-[var(--radius)] border border-line bg-surface p-6 shadow-[var(--shadow)]">
-        <AccountForm requireCode={!status?.control_plane.url} onDone={() => next()} />
+        <AccountForm requireCode={!status?.control_plane.url && !status?.control_plane.account_server} onDone={() => next()} />
       </div>
       <div className="mt-6 flex items-center justify-between">
         <Button variant="ghost" onClick={back}>

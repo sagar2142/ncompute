@@ -97,7 +97,8 @@ export function AccountForm({ onDone, requireCode, defaultMode = "register" }: {
   const [shareGpu, setShareGpu] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const host = cp?.url?.replace(/^https?:\/\//, "") ?? null;
+  const host = (cp?.url ?? cp?.account_server)?.replace(/^https?:\/\//, "") ?? null;
+  const viaAccountServer = !cp?.url && !!cp?.account_server;
   const register = mode === "register";
   const mismatch = register && confirm.length > 0 && confirm !== password;
 
@@ -170,7 +171,16 @@ export function AccountForm({ onDone, requireCode, defaultMode = "register" }: {
       )}
 
       {showCode ? (
-        <Field label="Join code" hint={host && !requireCode ? "Joins that group too. Leave empty to use your current group host." : "From the person who runs your group. It tells this computer which host to trust."}>
+        <Field
+          label="Join code"
+          hint={
+            viaAccountServer
+              ? "Optional: joins that group too. Leave empty to use your Ncompute account."
+              : host && !requireCode
+                ? "Joins that group too. Leave empty to use your current group host."
+                : "From the person who runs your group. It tells this computer which host to trust."
+          }
+        >
           <textarea
             className={cx(inputClass, "h-auto resize-none py-2 font-mono text-[13px] uppercase leading-relaxed tracking-wider")}
             rows={2}
@@ -186,7 +196,7 @@ export function AccountForm({ onDone, requireCode, defaultMode = "register" }: {
           <span className="flex min-w-0 items-center gap-2 text-ink-2">
             <Icon.Lock size={14} />
             <span className="truncate">
-              Group host <span className="font-medium text-ink">{host}</span> · key verified
+              {viaAccountServer ? "Ncompute account" : "Group host"} <span className="font-medium text-ink">{host}</span> · {viaAccountServer ? "secure connection" : "key verified"}
             </span>
           </span>
           <button type="button" className="shrink-0 font-medium text-accent hover:underline" onClick={() => setShowCode(true)}>
