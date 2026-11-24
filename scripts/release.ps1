@@ -4,6 +4,9 @@
 #   . .\scripts\dev-env.ps1
 #   .\scripts\release.ps1 -Version 0.1.5 -Notes "What changed, in one or two sentences"
 #
+# GitHub access uses the GitHub CLI and its own login (one-time: winget install --id GitHub.cli,
+# then gh auth login); this script never handles your GitHub login itself.
+#
 # Steps: checks GitHub first (logged in, releases repository public and not empty, version not
 # released yet), sets the app version, builds and signs the installer (scripts\build-desktop.ps1
 # with your key from %USERPROFILE%\.ncompute\updater), writes release\<version>\ (installer,
@@ -36,11 +39,12 @@ if ($online) {
     gh auth status 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail "not logged in to GitHub: run  gh auth login" }
     $info = gh repo view $GitHubRepo --json visibility,isEmpty 2>$null | ConvertFrom-Json
-    if (-not $info) { Fail "repository $GitHubRepo not found: create it on github.com/new (Public, with 'Add a README file')" }
+    if (-not $info) { Fail "repository $GitHubRepo not found or not accessible with your GitHub login" }
     if ($info.visibility -ne "PUBLIC") { Fail "$GitHubRepo must be public, or installed apps cannot download updates" }
     if ($info.isEmpty) { Fail "$GitHubRepo is empty: add a README file on github.com (a release needs one commit)" }
     gh release view "v$Version" -R $GitHubRepo 2>&1 | Out-Null
     if ($LASTEXITCODE -eq 0) { Fail "release v$Version already exists on ${GitHubRepo}: choose a higher version" }
+    Write-Host "GitHub: $GitHubRepo is ready"
 }
 
 # The app version lives in tauri.conf.json (the updater compares it with latest.json).
@@ -133,11 +137,13 @@ SHA-256 of the installer: ``$sha``
 "@
     $notesFile = "$out\release-notes.md"
     [IO.File]::WriteAllText($notesFile, $body)
-    Write-Host "uploading to GitHub ($GitHubRepo)..."
-    gh release create "v$Version" "$out\$name" "$out\$name.sig" "$out\latest.json" -R $GitHubRepo --title "Ncompute $Version" --notes-file $notesFile --latest
+    Write-Host "uploading to GitHub ($GitHubRepo, $mb MB)..."
+    # A draft first: installed apps only see the release once all its files are there.
+    gh release create "v$Version" "$out\$name" "$out\$name.sig" "$out\latest.json" -R $GitHubRepo --title "Ncompute $Version" --notes-file $notesFile --draft
+    if ($LASTEXITCODE -eq 0) { gh release edit "v$Version" -R $GitHubRepo --draft=false --latest }
     if ($LASTEXITCODE -ne 0) {
         Restore-Host
-        Fail "the GitHub upload failed (the group host has the release). Retry with:  gh release create v$Version `"$out\$name`" `"$out\$name.sig`" `"$out\latest.json`" -R $GitHubRepo --title `"Ncompute $Version`" --notes-file `"$notesFile`" --latest"
+        Fail "the GitHub upload failed (the group host has the release). A draft may remain on github.com/$GitHubRepo/releases: delete it and run release.ps1 again with a higher version."
     }
     Write-Host "Released $Version online: https://github.com/$GitHubRepo/releases/tag/v$Version" -ForegroundColor Green
     Write-Host "Download page for new users: https://github.com/$GitHubRepo/releases/latest"
