@@ -3,6 +3,8 @@
 
 pub mod audit;
 pub mod auth;
+mod automations;
+mod datasets;
 pub mod error;
 pub(crate) mod groups;
 pub mod limits;
@@ -176,6 +178,7 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Start the placement + lease-reaper loop.
 pub fn spawn_background(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(automations::run(state.clone()));
     tokio::spawn(rebalance::run(state.clone()));
     tokio::spawn(auth::maintain(state.pool.clone()));
     tokio::spawn(placement::background(state))
@@ -217,6 +220,34 @@ pub fn router(state: Arc<AppState>) -> Router {
             axum::routing::delete(rooms::detach_device),
         )
         .route("/v1/rooms/{id}/jobs", get(jobs::list).post(jobs::submit))
+        .route(
+            "/v1/rooms/{id}/automations",
+            get(automations::list).post(automations::create),
+        )
+        .route(
+            "/v1/rooms/{id}/automations/{id}/run",
+            post(automations::run_now),
+        )
+        .route(
+            "/v1/rooms/{id}/automations/{id}",
+            axum::routing::delete(automations::remove),
+        )
+        .route(
+            "/v1/rooms/{id}/datasets",
+            get(datasets::list).post(datasets::create),
+        )
+        .route(
+            "/v1/rooms/{id}/datasets/{id}",
+            axum::routing::delete(datasets::remove),
+        )
+        .route(
+            "/v1/rooms/{id}/datasets/{id}/publish",
+            post(datasets::publish),
+        )
+        .route(
+            "/v1/rooms/{id}/datasets/{id}/chunks/{hash}",
+            post(datasets::upload).layer(axum::extract::DefaultBodyLimit::max(3 * 1024 * 1024)),
+        )
         .route("/v1/rooms/{id}/job-history", get(jobs::history))
         .route(
             "/v1/rooms/{id}/workspace-jobs",

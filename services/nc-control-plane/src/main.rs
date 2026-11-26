@@ -1,5 +1,6 @@
 //! `nc-control-plane` binary.
 
+mod group_backup;
 mod tls;
 
 use anyhow::Context;
@@ -60,6 +61,12 @@ struct Cli {
     /// Seconds after a job finishes before its checkpoint replicas are released (default 3600).
     #[arg(long)]
     checkpoint_linger_s: Option<u64>,
+    /// Print a portable snapshot of this local group's membership data.
+    #[arg(long, hide = true, conflicts_with = "restore_group")]
+    backup_group: bool,
+    /// Read group membership data from stdin and import it into a fresh database.
+    #[arg(long, hide = true)]
+    restore_group: bool,
 }
 
 #[tokio::main]
@@ -70,7 +77,10 @@ async fn main() -> anyhow::Result<()> {
     let b = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false);
-    if cli.json_logs {
+    if cli.backup_group || cli.restore_group {
+        // stdout is reserved for the machine-readable archive.
+        b.with_writer(std::io::stderr).init();
+    } else if cli.json_logs {
         b.json().init();
     } else {
         b.init();
@@ -82,6 +92,12 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("connecting to PostgreSQL")?;
     MIGRATOR.run(&pool).await.context("running migrations")?;
+    if cli.backup_group {
+        return group_backup::export(&pool).await;
+    }
+    if cli.restore_group {
+        return group_backup::restore(&pool).await;
+    }
 
     let mut config = Config::default();
     if let Some(s) = cli.lease_ttl_s {

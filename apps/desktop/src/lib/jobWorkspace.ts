@@ -57,12 +57,16 @@ export async function encodeFiles(list: DraftFile[]): Promise<Record<string, str
   const encoded: Record<string, string> = Object.create(null);
   for (const { path, file } of list) {
     if (Object.hasOwn(encoded, path)) throw new Error(`Duplicate file path ${path}.`);
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    let binary = "";
-    for (let i = 0; i < bytes.length; i += 0x4000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x4000));
-    encoded[path] = btoa(binary);
+    encoded[path] = base64(await file.arrayBuffer());
   }
   return encoded;
+}
+
+export function base64(buffer: ArrayBuffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x4000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x4000));
+  return btoa(binary);
 }
 
 export function csvItems(text: string): BatchItem[] {

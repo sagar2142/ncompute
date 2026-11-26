@@ -16,7 +16,7 @@
 #   - to the group host's updates folder (scripts\lan-host.ps1 serves it on the home network).
 # -NoGitHub skips the online release (group host only); -NoPublish only builds.
 # -AccountServer https://... builds the release with your Ncompute account server switched on
-# (ADR-0022): new users then sign up and sign in through it without a join code. Leave it out
+# (ADR-0022): users can connect an existing account under Settings. Leave it out
 # to keep the switch off (the default); every later release must pass it again to keep it on.
 param(
     [Parameter(Mandatory)][string]$Version,
@@ -36,7 +36,14 @@ if ($Version -notmatch '^\d+\.\d+\.\d+$') { Fail "the version must look like 1.2
 $current = (Get-Content $conf -Raw -Encoding UTF8 | ConvertFrom-Json).version
 if ([version]$Version -le [version]$current) { Fail "version $Version must be newer than the current $current" }
 $online = -not $NoGitHub -and -not $NoPublish
-if ($AccountServer -and $AccountServer -notmatch '^https://[^/\s]+') { Fail "-AccountServer must be an https:// address with a public certificate, e.g. https://accounts.example.com" }
+if ($AccountServer) {
+    $accountUri = $null
+    if (-not [uri]::TryCreate($AccountServer, [UriKind]::Absolute, [ref]$accountUri) -or
+        $accountUri.Scheme -ne 'https' -or -not $accountUri.Host -or
+        $accountUri.UserInfo -or $accountUri.Query -or $accountUri.Fragment) {
+        Fail "-AccountServer must be an HTTPS address with a public certificate, e.g. https://accounts.example.com"
+    }
+}
 
 # GitHub before the 10-minute build, so a missing setup stops at once (docs/runbooks/releasing-updates.md).
 if ($online) {
@@ -54,7 +61,7 @@ if ($online) {
 
 # Account server switch: compiled into the agent (ADR-0022).
 if ($AccountServer) {
-    $env:NC_ACCOUNT_SERVER = $AccountServer.TrimEnd('/')
+    $env:NC_ACCOUNT_SERVER = $accountUri.AbsoluteUri.TrimEnd('/')
     Write-Host "account server: $env:NC_ACCOUNT_SERVER (switched ON in this release)" -ForegroundColor Yellow
 } else {
     Remove-Item Env:NC_ACCOUNT_SERVER -ErrorAction SilentlyContinue

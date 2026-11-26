@@ -242,8 +242,11 @@ async fn agent_request(
         .0
         .request(m, format!("http://127.0.0.1:{}{}", ep.port, path))
         .bearer_auth(&ep.token);
-    if path == "/v1/onboard/host" {
-        req = req.timeout(Duration::from_secs(90));
+    if matches!(
+        path.as_str(),
+        "/v1/onboard/host" | "/v1/onboard/backup" | "/v1/onboard/restore"
+    ) {
+        req = req.timeout(Duration::from_secs(150));
     }
     if let Some(b) = body.filter(|b| !b.is_null()) {
         req = req.json(&b);

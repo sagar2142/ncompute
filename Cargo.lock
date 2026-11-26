@@ -3183,6 +3183,7 @@ name = "nc-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "argon2",
  "async-trait",
  "axum",
  "base64 0.22.1",
@@ -3209,6 +3210,7 @@ dependencies = [
  "quinn",
  "rand 0.8.8",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
  "sqlx",
@@ -3279,6 +3281,7 @@ dependencies = [
  "parking_lot",
  "rand 0.8.8",
  "reqwest 0.12.28",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

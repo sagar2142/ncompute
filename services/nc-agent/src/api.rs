@@ -85,6 +85,12 @@ pub fn router(state: Shared, port: u16) -> Router {
         .route("/v1/account/sign-in", post(sign_in))
         .route("/v1/account/sign-out", post(sign_out))
         .route("/v1/account/auth", post(account_auth))
+        .route(
+            "/v1/account/connection",
+            get(crate::account::profile)
+                .post(crate::account::connect)
+                .delete(crate::account::disconnect),
+        )
         .route("/v1/account/claim", post(account_claim))
         .route("/v1/account/password", post(account_password))
         .route("/v1/devices", get(list_devices))
@@ -94,6 +100,14 @@ pub fn router(state: Shared, port: u16) -> Router {
         .route("/v1/rooms/{room_id}/share-this-device", post(share_device))
         .route("/v1/rooms/{room_id}/join-code", post(room_join_code))
         .route("/v1/onboard/join", post(onboard_join))
+        .route("/v1/onboard/check", post(check_group))
+        .route("/v1/onboard/backup", post(crate::backup::export))
+        .route(
+            "/v1/onboard/restore",
+            post(crate::backup::restore).layer(axum::extract::DefaultBodyLimit::max(
+                crate::backup::REQUEST_LIMIT,
+            )),
+        )
         .route("/v1/onboard/host", post(onboard_host))
         .route("/v1/onboard/resume-host", post(resume_host))
         .route("/v1/engine", get(engine_status))
@@ -122,6 +136,31 @@ pub fn router(state: Shared, port: u16) -> Router {
         .route("/v1/peers/{device_id}/ping", post(ping_peer))
         .route("/v1/workloads/local", get(local_workloads))
         .route("/v1/rooms/{room_id}/jobs", get(room_jobs).post(submit_job))
+        .route(
+            "/v1/rooms/{room_id}/automations",
+            get(room_tools).post(room_tools),
+        )
+        .route(
+            "/v1/rooms/{room_id}/automations/{id}",
+            axum::routing::delete(room_tools),
+        )
+        .route("/v1/rooms/{room_id}/automations/{id}/run", post(room_tools))
+        .route(
+            "/v1/rooms/{room_id}/datasets",
+            get(room_tools).post(room_tools),
+        )
+        .route(
+            "/v1/rooms/{room_id}/datasets/{id}",
+            axum::routing::delete(room_tools),
+        )
+        .route(
+            "/v1/rooms/{room_id}/datasets/{id}/publish",
+            post(room_tools),
+        )
+        .route(
+            "/v1/rooms/{room_id}/datasets/{id}/chunks/{hash}",
+            post(room_tools).layer(axum::extract::DefaultBodyLimit::max(3 * 1024 * 1024)),
+        )
         .route("/v1/rooms/{room_id}/job-history", get(job_history))
         .route(
             "/v1/rooms/{room_id}/workspace-jobs",
@@ -401,6 +440,67 @@ struct OnboardJoin {
 
 fn decode_code(text: &str) -> Result<crate::joincode::JoinCode, AppError> {
     crate::joincode::JoinCode::decode(text).map_err(|e| AppError::invalid(e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct CheckGroup {
+    join_code: String,
+}
+
+async fn check_group(
+    State(s): State<Shared>,
+    Json(req): Json<CheckGroup>,
+) -> ApiResult<serde_json::Value> {
+    let code = decode_code(&req.join_code)?;
+    let pin = code.pin.as_ref().map(|pin| pin.as_slice());
+    let response = control::client_with_pin(&s, pin)
+        .get(format!("{}/healthz", code.url()))
+        .send()
+        .await
+        .map_err(|_| {
+            AppError::unavailable(
+                "Could not verify the group host. Check its network, firewall, and join code.",
+            )
+        })?;
+    if !response.status().is_success() {
+        return Err(AppError::unavailable("The group host isn't ready."));
+    }
+    Ok(Json(
+        serde_json::json!({ "host_reachable": true, "engine_ready": s.executor.available() }),
+    ))
+}
+
+async fn room_tools(
+    State(s): State<Shared>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    method: axum::http::Method,
+    body: axum::body::Bytes,
+) -> ApiResult<serde_json::Value> {
+    let path = uri.path();
+    let response = match method {
+        axum::http::Method::GET | axum::http::Method::HEAD => control::user_get(&s, path).await?,
+        axum::http::Method::DELETE => control::user_delete(&s, path).await?,
+        axum::http::Method::POST => {
+            let mut body = if body.is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_slice(&body)
+                    .map_err(|_| AppError::invalid("Invalid group tools request."))?
+            };
+            if path.ends_with("/automations") {
+                let data = body
+                    .as_object_mut()
+                    .ok_or_else(|| AppError::invalid("Expected a schedule."))?;
+                data.insert(
+                    "device_id".into(),
+                    serde_json::json!(s.control.read().device_id),
+                );
+            }
+            control::user_post(&s, path, &body).await?
+        }
+        _ => return Err(AppError::invalid("Unsupported group tools request.")),
+    };
+    Ok(Json(response))
 }
 
 /// Join the room of a join code with the signed-in account, turn sharing on with modest

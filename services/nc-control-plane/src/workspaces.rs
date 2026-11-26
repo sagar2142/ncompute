@@ -19,6 +19,7 @@ use nc_core::{
 };
 use serde_json::Value;
 use sqlx::{Postgres, Row, Transaction};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -35,7 +36,7 @@ pub async fn prepare(
         (Some(p), false) if p.snapshot.is_none() => {
             files.decode().map_err(AppError::invalid)?;
             p.snapshot = Some(id);
-            Some(files.clone())
+            Some(files.0.keys().cloned().collect::<BTreeSet<_>>())
         }
         (Some(p), true) if p.snapshot.is_some() => {
             let value: Value =
@@ -44,10 +45,20 @@ pub async fn prepare(
                     .bind(room)
                     .fetch_optional(&mut **tx)
                     .await?
+                    .unwrap_or(Value::Null);
+            let source = if value.is_null() {
+                crate::datasets::manifest(&mut **tx, room, p.snapshot.expect("snapshot").0)
+                    .await?
                     .ok_or_else(|| {
                         AppError::not_found("Project snapshot is unavailable in this group.")
-                    })?;
-            Some(decode(value)?)
+                    })?
+                    .into_iter()
+                    .map(|file| file.path)
+                    .collect()
+            } else {
+                decode::<JobFiles>(value)?.0.into_keys().collect()
+            };
+            Some(source)
         }
         _ => {
             return Err(AppError::invalid(
@@ -55,7 +66,7 @@ pub async fn prepare(
             ));
         }
     };
-    let includes = |path: &str| source.as_ref().is_some_and(|s| s.0.contains_key(path));
+    let includes = |path: &str| source.as_ref().is_some_and(|s| s.contains(path));
     if let Some(entry) = spec.project.as_ref().and_then(|p| p.entry.as_deref())
         && !includes(entry)
     {
@@ -140,13 +151,18 @@ async fn project_files(s: &AppState, room: Uuid, spec: &JobSpec) -> Result<JobFi
     let Some(id) = spec.project.as_ref().and_then(|p| p.snapshot) else {
         return Ok(JobFiles::default());
     };
-    let value: Value =
+    let value: Option<Value> =
         sqlx::query_scalar("SELECT files FROM job_projects WHERE id=$1 AND room_id=$2")
             .bind(id.0)
             .bind(room)
-            .fetch_one(&s.pool)
+            .fetch_optional(&s.pool)
             .await?;
-    decode(value)
+    if let Some(value) = value {
+        return decode(value);
+    }
+    crate::datasets::project(&mut *s.pool.acquire().await?, room, id.0)
+        .await?
+        .ok_or_else(|| AppError::not_found("Project snapshot is unavailable in this group."))
 }
 
 async fn outputs(s: &AppState, id: Uuid) -> Result<(JobFiles, Option<String>), AppError> {
@@ -167,8 +183,15 @@ pub async fn files(
 ) -> ApiResult<WorkspaceFiles> {
     let (room, spec) = room_spec(&s, &user, id).await?;
     let (outputs, output_warning) = outputs(&s, id).await?;
+    let dataset = match spec.project.as_ref().and_then(|p| p.snapshot) {
+        Some(id) => crate::datasets::manifest(&mut *s.pool.acquire().await?, room, id.0).await?,
+        None => None,
+    };
     Ok(Json(WorkspaceFiles {
-        project: project_files(&s, room, &spec).await?.summary(),
+        project: match dataset {
+            Some(files) => files,
+            None => project_files(&s, room, &spec).await?.summary(),
+        },
         inline: spec
             .inline_files
             .into_iter()
@@ -188,6 +211,13 @@ pub async fn download(
     Path((id, kind, at)): Path<(Uuid, String, usize)>,
 ) -> ApiResult<JobFileDownload> {
     let (room, spec) = room_spec(&s, &user, id).await?;
+    if kind == "project"
+        && let Some(snapshot) = spec.project.as_ref().and_then(|p| p.snapshot)
+        && let Some(file) =
+            crate::datasets::download(&mut *s.pool.acquire().await?, room, snapshot.0, at).await?
+    {
+        return Ok(Json(file));
+    }
     let file = match kind.as_str() {
         "project" => project_files(&s, room, &spec).await?.0.into_iter().nth(at),
         "inline" => spec

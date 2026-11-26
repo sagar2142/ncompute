@@ -131,6 +131,21 @@ impl std::fmt::Debug for DeviceIdentity {
 }
 
 impl DeviceIdentity {
+    /// Write an authenticated backup's key and certificate using the local key protector.
+    pub fn restore_key(dir: &Path, pem: &str, cert_der: &[u8]) -> Result<Self, IdentityError> {
+        let kp = rcgen::KeyPair::from_pem(pem)?;
+        let identity = Self::from_parts(kp.serialize_der(), cert_der.to_vec())?;
+        fs::create_dir(dir)?;
+        keystore::store_key(dir, pem)?;
+        fs::write(dir.join(CERT_FILE), cert_der)?;
+        Ok(identity)
+    }
+
+    /// Read a key for an encrypted, user-initiated backup.
+    pub fn backup_key(dir: &Path) -> Result<Option<String>, IdentityError> {
+        keystore::load_key(dir)
+    }
+
     /// Load the identity from `dir`, creating a new key and certificate on first run.
     pub fn load_or_create(dir: &Path, common_name: &str) -> Result<Self, IdentityError> {
         let cert_path = dir.join(CERT_FILE);

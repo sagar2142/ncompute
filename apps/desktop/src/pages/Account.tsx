@@ -1,9 +1,9 @@
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import { Icon } from "../components/icons";
-import { Avatar, Button, Card, Columns, KV, Modal, Notice, Page, Stack } from "../components/ui";
-import { api } from "../lib/api";
+import { Avatar, Button, Card, Columns, Field, inputClass, KV, Modal, Notice, Page, Stack } from "../components/ui";
+import { AgentError, api } from "../lib/api";
 import { ago } from "../lib/format";
-import { useAgent } from "../lib/store";
+import { useAgent, usePoll } from "../lib/store";
 import { useAccountName } from "./Auth";
 
 /** The signed-in account: profile, password, sign out. */
@@ -27,6 +27,7 @@ export function Account() {
               </div>
             </div>
           </Card>
+          {cp?.account_server && <NcomputeAccount key={cp.account_server} />}
         </Stack>
         <Stack>
           <Card title="Connection">
@@ -90,5 +91,76 @@ export function Account() {
         </Modal>
       )}
     </Page>
+  );
+}
+
+function NcomputeAccount() {
+  const account = usePoll(api.connectedAccount, 0);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function update(action?: () => Promise<void>) {
+    setError(null);
+    setBusy(true);
+    try {
+      await action?.();
+      setPassword("");
+      await account.refresh();
+    } catch (err) {
+      setError(err instanceof AgentError && err.status === 502
+        ? "Could not reach the Ncompute account server. Try again."
+        : err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function connect(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void update(() => api.connectAccount(email.trim(), password));
+  }
+
+  return (
+    <Card title="Ncompute account">
+      <div className="flex flex-col gap-3">
+        {error && <Notice tone="error">{error}</Notice>}
+        {account.loading ? (
+          <p className="text-[13px] text-ink-2">Checking your account…</p>
+        ) : account.error ? (
+          <>
+            <Notice tone="warn">Could not check your account connection.</Notice>
+            <div className="flex flex-wrap gap-2">
+              <Button disabled={busy} onClick={() => update()}>Try again</Button>
+              <Button disabled={busy} onClick={() => update(api.disconnectAccount)}>Disconnect account</Button>
+            </div>
+          </>
+        ) : account.data ? (
+          <>
+            <KV rows={[["Name", account.data.display_name], ["Email", account.data.email]]} />
+            <div>
+              <Button disabled={busy} onClick={() => update(api.disconnectAccount)}>
+                {busy ? "Disconnecting…" : "Disconnect account"}
+              </Button>
+            </div>
+          </>
+        ) : (
+          <form onSubmit={connect} className="flex flex-col gap-3">
+            <Field label="Email address">
+              <input type="email" autoComplete="username" required maxLength={254} className={inputClass} value={email} onChange={(e) => setEmail(e.target.value)} />
+            </Field>
+            <Field label="Password">
+              <input type="password" autoComplete="current-password" required className={inputClass} value={password} onChange={(e) => setPassword(e.target.value)} />
+            </Field>
+            <div>
+              <Button type="submit" variant="primary" disabled={busy}>
+                {busy ? "Connecting…" : "Connect account"}
+              </Button>
+            </div>
+          </form>
+        )}
+      </div>
+    </Card>
   );
 }

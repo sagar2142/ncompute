@@ -353,6 +353,30 @@ export type JobPlan =
   | { kind: "batch"; items: BatchItem[] }
   | { kind: "sweep"; parameters: Record<string, ParameterValue[]> };
 export type JobFileInfo = { path: string; bytes: number };
+export type DatasetFile = JobFileInfo & { chunks: string[] };
+export type Dataset = {
+  id: string;
+  name: string;
+  files: JobFileInfo[];
+  published: boolean;
+  can_remove: boolean;
+};
+export type AutomationDraft = {
+  id: string;
+  name: string;
+  templates: string[];
+  next_at: string;
+  repeat_minutes: number | null;
+};
+export type Automation = Omit<AutomationDraft, "next_at"> & {
+  owner_id: string;
+  next_at: string | null;
+  last_run_at: string | null;
+  status: "waiting" | "starting" | "running" | "succeeded" | "failed" | "missed";
+  step: number;
+  jobs: string[];
+  message: string | null;
+};
 export type JobFileKind = "project" | "inline" | "output";
 export type WorkspaceFiles = {
   project: JobFileInfo[];
@@ -632,6 +656,11 @@ export interface JoinCodeResponse {
 }
 
 export type AuthMode = "login" | "register";
+
+export interface ConnectedAccount {
+  email: string;
+  display_name: string;
+}
 
 export interface AccountAuthRequest {
   mode: AuthMode;

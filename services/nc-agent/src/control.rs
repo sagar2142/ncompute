@@ -102,7 +102,7 @@ impl LoopClient {
 
 /// With a pin, the control plane must present exactly that key (ADR-0018); otherwise the
 /// usual web PKI applies.
-fn client_with_pin(s: &Shared, pin: Option<&[u8]>) -> reqwest::Client {
+pub(crate) fn client_with_pin(s: &Shared, pin: Option<&[u8]>) -> reqwest::Client {
     let t = Duration::from_secs(u64::from(s.config.control.request_timeout_s));
     client_with(s, pin, t)
 }
@@ -361,18 +361,14 @@ pub async fn sign_in(s: &Shared, req: SignInRequest) -> Result<SignInResponse, C
     })
 }
 
-/// The Ncompute account server built into this release (ADR-0022), used to sign in or
-/// create an account without a join code. Off (None) unless the release was built with
+/// The Ncompute account server built into this release (ADR-0022).
+/// Off (None) unless the release was built with
 /// `NC_ACCOUNT_SERVER` (`scripts\release.ps1 -AccountServer https://...`). It must use
 /// https with a certificate from a public authority (or plain http to localhost for tests).
 pub fn account_server() -> Option<&'static str> {
     option_env!("NC_ACCOUNT_SERVER")
         .map(|u| u.trim_end_matches('/'))
-        .filter(|u| {
-            u.starts_with("https://")
-                || u.starts_with("http://127.0.0.1:")
-                || u.starts_with("http://localhost:")
-        })
+        .filter(|u| control_url_allowed(u, false))
 }
 
 /// Where a join code points: the control plane's URL and its pinned key (hex).

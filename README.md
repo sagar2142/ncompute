@@ -42,6 +42,14 @@ The installer includes the Python environment for CPU jobs and the egress proxy 
 
 Project snapshots and per-run outputs each support up to 512 files and 8 MiB total. Batches and sweeps support up to 256 items or trials. Write downloadable files under `/nc/out`.
 
+### Ready-to-run jobs and workflows
+
+- **Jobs → Ready-to-run jobs** runs a CSV summary or image resize after you review the input files. Open the completed job to download the output.
+- **Jobs → Dataset library** shares up to 512 files and 64 MiB per dataset version. The group host reuses identical 2 MiB chunks across versions. **Use in a job** mounts the selected version read-only under `/nc/in/project`.
+- **Jobs → Schedules & workflows** runs completed job definitions again, once or on an interval. A workflow can run up to six steps. Each following step uses an inline Python job and can read its predecessor's saved files under `/nc/in/project/previous`. Missed starts are shown for manual catch-up.
+- **Groups → Group health** shows host reachability, the local engine, and connected computers. On the Join screen, **Check group connection** verifies the host before using the code.
+- **Groups → Group backup** exports an encrypted copy of group membership, device registrations, and the host's identity. Stop the old host before moving a group. On a fresh installation choose **Restore a group** in setup and share a fresh join code afterward. Keep job outputs, datasets, schedules, and checkpoints separately.
+
 ## Prerequisites
 
 | Tool | Version used | Notes |

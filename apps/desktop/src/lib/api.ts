@@ -1,4 +1,4 @@
-import type { AccountAuthRequest, AccountAuthResponse, AuditEntry, DeviceView, EngineView, ImageView, JoinCodeResponse, HardwareInventory, JobSpec, JobView, LocalTask, MigrationView, Notification, PeersResponse, PeerTrustResponse, RebalanceDecisionView, RoomView, SharingPolicy, StatusResponse, StoreStatus, TelemetryLatest, TelemetrySample } from "./types";
+import type { AccountAuthRequest, AccountAuthResponse, AuditEntry, ConnectedAccount, DeviceView, EngineView, ImageView, JoinCodeResponse, HardwareInventory, JobSpec, JobView, LocalTask, MigrationView, Notification, PeersResponse, PeerTrustResponse, RebalanceDecisionView, RoomView, SharingPolicy, StatusResponse, StoreStatus, TelemetryLatest, TelemetrySample } from "./types";
 import type { JobFileKind, JobHistoryItem, WorkspaceFiles } from "./types";
 
 export class AgentError extends Error {
@@ -56,6 +56,21 @@ async function call<T>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, 
 }
 
 export const api = {
+  checkGroup: (join_code: string) => call<{ host_reachable: boolean; engine_ready: boolean }>("POST", "/v1/onboard/check", { join_code }),
+  backupGroup: (passphrase: string) => call<{ archive: string }>("POST", "/v1/onboard/backup", { passphrase }),
+  restoreGroup: (passphrase: string, archive: string) => call<void>("POST", "/v1/onboard/restore", { passphrase, archive }),
+  datasets: (room: string) => call<import("./types").Dataset[]>("GET", `/v1/rooms/${room}/datasets`),
+  prepareDataset: (room: string, id: string, name: string, files: import("./types").DatasetFile[]) =>
+    call<string[]>("POST", `/v1/rooms/${room}/datasets`, { id, name, files }),
+  uploadDatasetChunk: (room: string, id: string, hash: string, data: string) =>
+    call<void>("POST", `/v1/rooms/${room}/datasets/${id}/chunks/${hash}`, { data }),
+  publishDataset: (room: string, id: string) => call<void>("POST", `/v1/rooms/${room}/datasets/${id}/publish`, {}),
+  removeDataset: (room: string, id: string) => call<void>("DELETE", `/v1/rooms/${room}/datasets/${id}`),
+  automations: (room: string) => call<import("./types").Automation[]>("GET", `/v1/rooms/${room}/automations`),
+  schedule: (room: string, plan: import("./types").AutomationDraft) =>
+    call<import("./types").Automation>("POST", `/v1/rooms/${room}/automations`, plan),
+  runSchedule: (room: string, id: string) => call<void>("POST", `/v1/rooms/${room}/automations/${id}/run`, {}),
+  removeSchedule: (room: string, id: string) => call<void>("DELETE", `/v1/rooms/${room}/automations/${id}`),
   status: () => call<StatusResponse>("GET", "/v1/status"),
   hardware: () => call<{ inventory: HardwareInventory }>("GET", "/v1/hardware").then((r) => r.inventory),
   latest: () => call<TelemetryLatest>("GET", "/v1/telemetry/latest"),
@@ -69,6 +84,10 @@ export const api = {
   signIn: (req: { control_plane_url: string; email: string; password: string; create_account: boolean; display_name?: string }) =>
     call<{ device_id: string; account_email: string }>("POST", "/v1/account/sign-in", req),
   signOut: () => call<void>("POST", "/v1/account/sign-out"),
+  connectedAccount: () => call<ConnectedAccount | null>("GET", "/v1/account/connection"),
+  connectAccount: (email: string, password: string) =>
+    call<void>("POST", "/v1/account/connection", { email, password }),
+  disconnectAccount: () => call<void>("DELETE", "/v1/account/connection"),
   auth: (req: AccountAuthRequest) => call<AccountAuthResponse>("POST", "/v1/account/auth", req),
   claimAccount: (req: { email: string; display_name: string; password: string }) => call<{ email: string; display_name: string }>("POST", "/v1/account/claim", req),
   changePassword: (current_password: string, new_password: string) => call<void>("POST", "/v1/account/password", { current_password, new_password }),

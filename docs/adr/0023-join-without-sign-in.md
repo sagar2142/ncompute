@@ -26,8 +26,8 @@ owner asked to remove the sign-in.
 - The group host accepts accounts in the device-account domain again. Email/password accounts
   still exist on the host (the host's own account, scripts, tests); the app no longer offers
   them. Account copies to MongoDB (ADR-0021) carry the name and the device-account address.
-- The account server switch (ADR-0022) has no visible effect while the app has no sign-in
-  screen; it stays in the code for a future central login.
+- The account server switch (ADR-0022) can enable an optional Ncompute sign-in from Settings.
+  Local groups continue to use join codes and per-device accounts.
 
 ## Consequences
 - One step fewer for every person and no passwords to forget or reuse.

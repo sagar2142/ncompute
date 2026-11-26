@@ -47,6 +47,8 @@ export function JoinForm({ onDone, onBack }: { onDone: () => void; onBack?: () =
   const [shareGpu, setShareGpu] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [checkResult, setCheckResult] = useState<string | null>(null);
   const cores = inventory ? Math.min(8, Math.max(1, Math.floor(inventory.cpu.logical_cores / 2))) : null;
   const memGiB = inventory ? Math.max(1, Math.min(8, Math.floor(inventory.memory.total_bytes / 4 / 2 ** 30))) : null;
 
@@ -73,7 +75,7 @@ export function JoinForm({ onDone, onBack }: { onDone: () => void; onBack?: () =
           rows={2}
           placeholder="XXXXX-XXXXX-XXXXX-…"
           value={code}
-          onChange={(e) => setCode(e.target.value)}
+          onChange={(e) => { setCode(e.target.value); setCheckResult(null); }}
           required
           spellCheck={false}
           autoFocus
@@ -105,7 +107,19 @@ export function JoinForm({ onDone, onBack }: { onDone: () => void; onBack?: () =
         , never on battery. Change them any time under Resource sharing.
       </div>
       {error && <Notice tone="error">{error}</Notice>}
-      <Button type="submit" variant="primary" size="lg" full disabled={busy || !code.trim() || !name.trim()}>
+      {checkResult && <Notice tone="info">{checkResult}</Notice>}
+      <Button disabled={checking || busy || !code.trim()} onClick={async () => {
+        setChecking(true); setError(null); setCheckResult(null);
+        try {
+          const checks = await api.checkGroup(code.trim());
+          setCheckResult(checks.engine_ready
+            ? "Host verified. This computer's job engine is ready."
+            : "Host verified. Finish engine setup before running jobs on this computer.");
+        } catch (err) {
+          setError(err instanceof Error ? err.message : String(err));
+        } finally { setChecking(false); }
+      }}>{checking ? "Checking the host…" : "Check group connection"}</Button>
+      <Button type="submit" variant="primary" size="lg" full disabled={busy || checking || !code.trim() || !name.trim()}>
         {busy ? (
           <>
             <Icon.Spinner size={15} /> Joining

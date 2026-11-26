@@ -5,6 +5,16 @@ use nc_core::workspace::{MAX_FILE_BYTES, MAX_FILES, validate_paths};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub const DATASET_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_DATASET_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetFile {
+    pub path: String,
+    pub bytes: usize,
+    pub chunks: Vec<String>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct JobFiles(pub BTreeMap<String, String>);
@@ -23,22 +33,29 @@ impl JobFiles {
     }
 
     pub fn decode(&self) -> Result<BTreeMap<String, Vec<u8>>, String> {
+        self.decode_bounded(MAX_FILE_BYTES)
+    }
+
+    pub fn decode_bounded(&self, limit: usize) -> Result<BTreeMap<String, Vec<u8>>, String> {
         if self.0.len() > MAX_FILES {
             return Err(format!("A job may contain at most {MAX_FILES} files."));
         }
         validate_paths(self.0.keys().map(String::as_str))?;
-        let mut remaining = MAX_FILE_BYTES;
+        let mut remaining = limit;
         let mut decoded = BTreeMap::new();
         for (path, encoded) in &self.0 {
             if encoded.len() > remaining.div_ceil(3) * 4 {
-                return Err("Job files exceed the 8 MiB limit.".into());
+                return Err(format!(
+                    "Input files exceed the {} MiB limit.",
+                    limit / 1024 / 1024
+                ));
             }
             let bytes = STANDARD
                 .decode(encoded)
                 .map_err(|_| format!("Invalid file data for {path:?}."))?;
-            remaining = remaining
-                .checked_sub(bytes.len())
-                .ok_or("Job files exceed the 8 MiB limit.")?;
+            remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
+                format!("Input files exceed the {} MiB limit.", limit / 1024 / 1024)
+            })?;
             decoded.insert(path.clone(), bytes);
         }
         Ok(decoded)

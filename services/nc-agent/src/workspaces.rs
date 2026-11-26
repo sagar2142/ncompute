@@ -2,7 +2,7 @@
 
 use crate::{control, state::Shared};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use nc_api::workspace::JobFiles;
+use nc_api::workspace::{JobFiles, MAX_DATASET_BYTES};
 use nc_cas::files::{DirExt, create_regular, open_regular, open_root};
 use nc_core::{
     JobId,
@@ -19,16 +19,32 @@ pub async fn materialize(
     let (base, _, token) = control::device_ctx(s, http)
         .await
         .map_err(|e| e.to_string())?;
-    let response = http
+    let mut response = http
         .get(format!("{base}/v1/jobs/{job}/project-files"))
         .bearer_auth(token)
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    let files: JobFiles = control::decode(response).await.map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return control::decode::<JobFiles>(response).await.map_or_else(
+            |e| Err(e.to_string()),
+            |_| Err("Could not load project files.".into()),
+        );
+    }
+    let limit = MAX_DATASET_BYTES.div_ceil(3) * 4 + 1024 * 1024;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if chunk.len() > limit - body.len() {
+            return Err("Project download exceeded its size limit.".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let files: JobFiles = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     let workspace = workspace.to_owned();
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let files = files.decode().map_err(anyhow::Error::msg)?;
+        let files = files
+            .decode_bounded(MAX_DATASET_BYTES)
+            .map_err(anyhow::Error::msg)?;
         let input = open_root(&workspace)?.open_dir_nofollow("in")?;
         input.create_dir("project")?;
         let dest = input.open_dir_nofollow("project")?;

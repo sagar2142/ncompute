@@ -55,13 +55,19 @@ pub struct ControlPlaneStatus {
     /// The account last signed in on this device (fills in the sign-in form).
     #[serde(default)]
     pub last_email: Option<String>,
-    /// The Ncompute account server built into this release, if any (ADR-0022): signing in
-    /// or creating an account then needs no join code.
+    /// The Ncompute account server built into this release, if any (ADR-0022).
     #[serde(default)]
     pub account_server: Option<String>,
     /// This computer owns and runs the control plane it is connected to.
     #[serde(default)]
     pub local_host: bool,
+}
+
+/// Profile returned after the configured Ncompute server validates an account session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectedAccount {
+    pub email: String,
+    pub display_name: String,
 }
 
 /// Sign in or create an account (ADR-0019). The group host is the one in `join_code`, or

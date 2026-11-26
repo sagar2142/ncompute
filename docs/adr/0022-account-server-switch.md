@@ -1,6 +1,6 @@
 # ADR-0022: A built-in account server, switched on by an update
 
-- Status: accepted (switch off); without effect while the app has no sign-in screen (ADR-0023)
+- Status: accepted (switch off by default)
 - Date: 2026-11-24
 - Owners: desktop, control plane
 
@@ -18,8 +18,11 @@ up and sign in with one account, without a join code, and the developer keeps th
   an account without a join code goes to that server (ordinary web certificate validation, no
   pin). With a join code, the code's host is used as before. A computer that already has a
   group host keeps using it.
-- The local status reports the server (`account_server`); the app then does not require a
-  join code ("Ncompute account · <server>").
+- The local status reports the server (`account_server`). When configured, the Account page
+  lets a user connect an existing Ncompute account. The agent sends credentials to the
+  configured server over HTTPS and stores its session separately from the group connection.
+  On Windows the session is encrypted using the current user's DPAPI key. The Account page
+  loads the profile through the server's authenticated `/v1/me` route.
 - Switching on is a release option: `scripts\release.ps1 -Version x.y.z -AccountServer
   https://accounts.example.com`. Signed updates (ADR-0020) carry it to every installed app.
 - The server is the existing control plane run in the cloud: behind a reverse proxy that
@@ -32,5 +35,5 @@ up and sign in with one account, without a join code, and the developer keeps th
   through it.
 - Accounts made on a laptop group host stay there; moving them to the central server is a
   separate step when the server exists.
-- Every later release must pass `-AccountServer` again, or the switch turns off for new users
-  (computers already connected keep their server).
+- Every later release must pass `-AccountServer` again to show the account connection. The
+  agent uses a stored account session only for the server that issued it.

@@ -69,6 +69,8 @@ pub struct AppState {
     pub utilization: RwLock<Utilization>,
     pub notifications: RwLock<VecDeque<Notification>>,
     pub control: RwLock<ControlState>,
+    /// Serialize changes to the Ncompute account session independently of local group setup.
+    pub account_connection: tokio::sync::Mutex<()>,
     pub host: crate::host::Host,
     pub fault_injection_enabled: bool,
     pub telemetry_override: Mutex<Option<SampleOverride>>,

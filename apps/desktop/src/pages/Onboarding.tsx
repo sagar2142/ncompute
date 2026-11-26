@@ -7,6 +7,7 @@ import { useAgent, usePoll } from "../lib/store";
 import type { EngineView, ImageView } from "../lib/types";
 import { JoinForm } from "./Auth";
 import { GroupInvite, GroupOption, HostGroup, type HostedGroup } from "./GroupSetup";
+import { RestoreGroup } from "./GroupRecovery";
 
 export type Step = "welcome" | "prepare" | "account" | "ready";
 const STEPS: { id: Step; label: string; hint: string }[] = [
@@ -238,11 +239,11 @@ function Prepare({ back, next }: { back: () => void; next: () => void }) {
 }
 
 function AccountStep({ back, joined, hosted }: { back: () => void; joined: () => void; hosted: (group: HostedGroup) => void }) {
-  const [action, setAction] = useState<"host" | "join" | null>(null);
+  const [action, setAction] = useState<"host" | "join" | "restore" | null>(null);
   const chooseAgain = () => setAction(null);
   return (
     <>
-      <Heading kicker="Step 3 of 4" title={action === "host" ? "Host a group" : action === "join" ? "Join a group" : "Host or join a group"} />
+      <Heading kicker="Step 3 of 4" title={action === "host" ? "Host a group" : action === "join" ? "Join a group" : action === "restore" ? "Restore a group" : "Host or join a group"} />
       {action === null ? (
         <>
           <div className="flex flex-col gap-3">
@@ -252,12 +253,17 @@ function AccountStep({ back, joined, hosted }: { back: () => void; joined: () =>
             <GroupOption icon={<Icon.Arrow size={18} />} title="Join a group" onClick={() => setAction("join")}>
               Connect to an existing group with a join code from its host.
             </GroupOption>
+            <GroupOption icon={<Icon.Lock size={18} />} title="Restore a group" onClick={() => setAction("restore")}>
+              Move an existing group here using an encrypted backup.
+            </GroupOption>
           </div>
           <div className="mt-6"><Button variant="ghost" onClick={back}>Back</Button></div>
         </>
       ) : (
         <div className="rounded-[var(--radius)] border border-line bg-surface p-6 shadow-[var(--shadow)]">
-          {action === "host" ? <HostGroup onBack={chooseAgain} onDone={hosted} /> : <JoinForm onBack={chooseAgain} onDone={joined} />}
+          {action === "host" ? <HostGroup onBack={chooseAgain} onDone={hosted} />
+            : action === "restore" ? <RestoreGroup onBack={chooseAgain} onDone={joined} />
+            : <JoinForm onBack={chooseAgain} onDone={joined} />}
         </div>
       )}
     </>

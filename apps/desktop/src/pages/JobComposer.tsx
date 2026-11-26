@@ -5,7 +5,7 @@ import { bytes } from "../lib/format";
 import { csvItems, droppedFiles, encodeFiles, folderFiles, MAX_FILES, MAX_FILE_BYTES, MAX_ITEMS, sweepPlan } from "../lib/jobWorkspace";
 import type { DraftFile, ParameterDraft } from "../lib/jobWorkspace";
 import { usePoll } from "../lib/store";
-import type { BatchItem, ExecutionMode, JobPlan, JobSpec, JobView, RoomView } from "../lib/types";
+import type { BatchItem, Dataset, ExecutionMode, JobPlan, JobSpec, JobView, RoomView } from "../lib/types";
 
 type RunMode = "script" | "project" | "batch" | "sweep";
 const modes: { id: RunMode; label: string }[] = [
@@ -49,7 +49,14 @@ ncompute.result({"sum": sum(range(n))})
 `,
 };
 
-const defaults: JobSpec = {
+const datasetExample = `from pathlib import Path
+import ncompute
+
+files = [path for path in Path("/nc/in/project").rglob("*") if path.is_file()]
+ncompute.result({"files": len(files), "bytes": sum(path.stat().st_size for path in files)})
+`;
+
+export const defaultJob: JobSpec = {
   name: "sha256-batch", image: "ncompute/worker-python:3.12-cpu", command: [], env: {},
   resources: { cpu_millicores: 250, memory_bytes: 256 * 2 ** 20, storage_bytes: 0, gpu: null },
   checkpoint: { adapter: "none", interval_seconds: null, replicas: 2 },
@@ -60,15 +67,15 @@ const defaults: JobSpec = {
 
 type PickedFolder = { reviewed: DraftFile[]; skipped: number };
 
-export function JobComposer({ room, replay, onCancel, onSubmitted }: {
-  room: RoomView; replay: JobView | null; onCancel: () => void; onSubmitted: (id: string) => void;
+export function JobComposer({ room, replay, dataset, onCancel, onSubmitted }: {
+  room: RoomView; replay: JobView | null; dataset?: Dataset | null; onCancel: () => void; onSubmitted: (id: string) => void;
 }) {
   const original = replay?.spec;
-  const base = original ?? defaults;
+  const base = original ?? defaultJob;
   const initialMode: RunMode = original?.plan?.kind ?? (original?.project?.entry ? "project" : "script");
   const [mode, setMode] = useState<RunMode>(initialMode);
-  const [name, setName] = useState(base.name);
-  const [script, setScript] = useState(original?.inline_files["main.py"] ?? templates[initialMode]);
+  const [name, setName] = useState(dataset ? "Inspect dataset" : base.name);
+  const [script, setScript] = useState(original?.inline_files["main.py"] ?? (dataset ? datasetExample : templates[initialMode]));
   const [cores, setCores] = useState(base.resources.cpu_millicores / 1000);
   const [memMiB, setMemMiB] = useState(base.resources.memory_bytes / 2 ** 20);
   const [placement, setPlacement] = useState<ExecutionMode>(base.mode);
@@ -163,7 +170,8 @@ export function JobComposer({ room, replay, onCancel, onSubmitted }: {
       if (overLimit) throw new Error("Reduce the selected inputs to the displayed limits.");
       let plan: JobPlan | null = null;
       let count = parts;
-      let project: JobSpec["project"] = mode === initialMode && !folder ? original?.project ?? null : null;
+      let project: JobSpec["project"] = mode === initialMode && !folder
+        ? original?.project ?? (dataset ? { snapshot: dataset.id, entry: null } : null) : null;
       if (needsFolder) {
         const snapshot = folder ? null : original?.project?.snapshot ?? null;
         if (!snapshot && !selected.length) throw new Error("Choose the project or images folder first.");
@@ -217,6 +225,9 @@ export function JobComposer({ room, replay, onCancel, onSubmitted }: {
             {modes.map(item => <Button key={item.id} aria-pressed={mode === item.id} variant={mode === item.id ? "primary" : "ghost"} onClick={() => { if (mode !== item.id) changeMode(item.id); }}>{item.label}</Button>)}
           </div>
           <Field label="Job name"><input className={inputClass} value={name} onChange={e => setName(e.target.value)} maxLength={120} required /></Field>
+          {dataset && mode === "script" && <Notice tone="info">
+            {dataset.name} · {dataset.files.length} files available under <code>/nc/in/project</code>
+          </Notice>}
           {mode === "batch" && <Field label="Batch input">
             <select className={inputClass} value={source} onChange={e => {
               setSource(e.target.value === "csv" ? "csv" : "images");

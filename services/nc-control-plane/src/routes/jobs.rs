@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use nc_api::codes;
 use nc_api::control::*;
 use nc_core::job::JobState;
-use nc_core::{DeviceId, Epoch, JobId, RoomId};
+use nc_core::{AccountId, DeviceId, Epoch, JobId, RoomId};
 use serde::Deserialize;
 use sqlx::Row;
 use std::sync::Arc;
@@ -33,9 +33,17 @@ pub(crate) async fn room_role(
     room: uuid::Uuid,
     user: &UserAuth,
 ) -> Result<RoomRole, AppError> {
+    room_role_for(s, room, user.account_id).await
+}
+
+pub(crate) async fn room_role_for(
+    s: &AppState,
+    room: uuid::Uuid,
+    account: AccountId,
+) -> Result<RoomRole, AppError> {
     sqlx::query("SELECT role FROM room_members WHERE room_id = $1 AND account_id = $2")
         .bind(room)
-        .bind(user.account_id.0)
+        .bind(account.0)
         .fetch_optional(&s.pool)
         .await?
         .and_then(|r| RoomRole::parse(&r.get::<String, _>(0)))
@@ -80,16 +88,25 @@ pub async fn submit(
     State(s): State<Arc<AppState>>,
     user: UserAuth,
     Path(room): Path<uuid::Uuid>,
-    Json(mut req): Json<SubmitJobRequest>,
+    Json(req): Json<SubmitJobRequest>,
 ) -> ApiResult<JobView> {
-    if !room_role(&s, room, &user).await?.can_submit() {
+    submit_for(&s, user.account_id, room, req).await.map(Json)
+}
+
+pub(crate) async fn submit_for(
+    s: &AppState,
+    owner: AccountId,
+    room: uuid::Uuid,
+    mut req: SubmitJobRequest,
+) -> Result<JobView, AppError> {
+    if !room_role_for(s, room, owner).await?.can_submit() {
         return Err(AppError::forbidden("viewers cannot submit jobs"));
     }
     req.spec.validate().map_err(AppError::invalid)?;
     if let Some(d) = req.submitter_device {
         let owned = sqlx::query("SELECT 1 FROM devices WHERE id = $1 AND owner_id = $2")
             .bind(d.0)
-            .bind(user.account_id.0)
+            .bind(owner.0)
             .fetch_optional(&s.pool)
             .await?
             .is_some();
@@ -101,9 +118,9 @@ pub async fn submit(
     }
     let id = req.request_id.unwrap_or_else(JobId::new);
     if req.request_id.is_some()
-        && let Some(existing) = submitted_job(&s, id, room, user.account_id.0).await?
+        && let Some(existing) = submitted_job(s, id, room, owner.0).await?
     {
-        return Ok(Json(existing));
+        return Ok(existing);
     }
     let mut tx = s.pool.begin().await?;
     crate::objects::validate_scopes(&mut tx, room, &req.spec).await?;
@@ -118,7 +135,7 @@ pub async fn submit(
     )
     .bind(id.0)
     .bind(room)
-    .bind(user.account_id.0)
+    .bind(owner.0)
     .bind(req.submitter_device.map(|d| d.0))
     .bind(req.spec.name.trim())
     .bind(serde_json::to_value(&req.spec).map_err(anyhow::Error::from)?)
@@ -130,9 +147,8 @@ pub async fn submit(
     .rows_affected();
     if inserted == 0 {
         tx.rollback().await?;
-        return submitted_job(&s, id, room, user.account_id.0)
+        return submitted_job(s, id, room, owner.0)
             .await?
-            .map(Json)
             .ok_or_else(|| AppError::conflict("The submission ID is already in use."));
     }
     crate::workspaces::save_project(&mut tx, room, id, &req.files).await?;
@@ -143,7 +159,7 @@ pub async fn submit(
                 &mut tx,
                 id.0,
                 room,
-                user.account_id,
+                owner,
                 req.submitter_device,
                 &req.spec,
                 nc_core::job::JobKind::Partition,
@@ -155,7 +171,7 @@ pub async fn submit(
     audit::append_tx(
         &mut tx,
         Event {
-            actor_account: Some(user.account_id),
+            actor_account: Some(owner),
             actor_device: req.submitter_device,
             action: "job.submit",
             target: Some(format!("room:{room}")),
@@ -166,16 +182,16 @@ pub async fn submit(
     tx.commit().await?;
     // Place immediately (the background loop retries if nothing is eligible yet).
     if stages.is_empty() {
-        if let Err(e) = placement::try_place(&s, id).await {
+        if let Err(e) = placement::try_place(s, id).await {
             tracing::warn!(job = %id, error = ?e, "initial job placement deferred");
         }
     }
     for st in stages {
-        if let Err(e) = placement::try_place(&s, JobId(st)).await {
+        if let Err(e) = placement::try_place(s, JobId(st)).await {
             tracing::warn!(job = %st, error = ?e, "initial partition placement deferred");
         }
     }
-    view(&s, id.0).await.map(Json)
+    view(s, id.0).await
 }
 
 async fn submitted_job(

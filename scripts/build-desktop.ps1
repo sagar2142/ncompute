@@ -28,6 +28,8 @@ if ($RebuildEngine -or -not (Test-Path "$tauri\resources\engine\engine-rootfs.ta
 }
 
 Write-Host "3/4 image lock, Python worker and egress proxy"
+docker build --file "$repo\deploy\docker\worker-python\Dockerfile" --tag "ncompute/worker-python:3.12-cpu" $repo
+if ($LASTEXITCODE -ne 0) { Fail "Python worker image build failed" }
 docker build --file "$repo\deploy\docker\egress-proxy\Dockerfile" --tag "ncompute/egress-proxy:1" $repo
 if ($LASTEXITCODE -ne 0) { Fail "egress proxy image build failed" }
 try {

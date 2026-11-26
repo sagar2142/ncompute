@@ -64,6 +64,18 @@ impl Db {
         Ok(())
     }
 
+    pub async fn restore_host(&self, owner: &str, password: &str) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO settings(key,value) VALUES('host.owner',?),('host.database_password',?)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        )
+        .bind(owner)
+        .bind(password)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn load_policy(&self) -> anyhow::Result<Option<SharingPolicy>> {
         let row = sqlx::query("SELECT policy_json FROM sharing_policy WHERE id = 1")
             .fetch_optional(&self.pool)

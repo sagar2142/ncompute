@@ -41,6 +41,7 @@ anyhow.workspace = true
 thiserror.workspace = true
 clap.workspace = true
 argon2.workspace = true
+ring.workspace = true
 blake3.workspace = true
 base64.workspace = true
 rand.workspace = true

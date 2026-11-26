@@ -1,6 +1,8 @@
 //! `nc-agent`: the Ncompute node agent.
 
+mod account;
 mod api;
+mod backup;
 mod config;
 mod control;
 mod db;
@@ -185,6 +187,7 @@ async fn main() -> anyhow::Result<()> {
         utilization: parking_lot::RwLock::new(Default::default()),
         notifications: parking_lot::RwLock::new(Default::default()),
         control: parking_lot::RwLock::new(Default::default()),
+        account_connection: tokio::sync::Mutex::new(()),
         host,
         fault_injection_enabled: cli.enable_fault_injection,
         telemetry_override: parking_lot::Mutex::new(None),

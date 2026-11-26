@@ -14,7 +14,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # The SDK is pure Python with no dependencies: copied in directly, so rebuilding after an SDK
 # change needs no network (no build backend to download).
 COPY python/ncompute-sdk/src/ncompute /usr/local/lib/python3.12/site-packages/ncompute
-RUN python -c "import ncompute, ncompute.checkpoint, ncompute.objects, ncompute.supervise" \
+RUN pip install --only-binary=:all: --no-deps Pillow==13.0.0 \
+    && python -c "import ncompute, ncompute.checkpoint, ncompute.objects, ncompute.supervise, PIL" \
     && mkdir -p /nc/in /nc/out /nc/ckpt /nc/control \
     && chmod 0777 /nc/out /nc/ckpt /nc/control
 

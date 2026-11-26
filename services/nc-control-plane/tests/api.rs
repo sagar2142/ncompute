@@ -35,6 +35,54 @@ async fn account(http: &reqwest::Client, base: &str, email: &str) -> SessionResp
 }
 
 #[tokio::test]
+async fn account_profile_requires_a_valid_server_session() {
+    let Some(db) = TestDb::new("account").await else {
+        return;
+    };
+    let base = serve(db.pool.clone()).await;
+    let http = reqwest::Client::new();
+    let profile = format!("{base}/v1/me");
+    let no_token = http.get(&profile).send().await.unwrap();
+    assert_eq!(no_token.status(), 401);
+    let forged = http
+        .get(&profile)
+        .bearer_auth("unissued-session")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), 401);
+
+    let user = account(&http, &base, "ncompute-user@example.com").await;
+    let verified: nc_api::local::ConnectedAccount = http
+        .get(&profile)
+        .bearer_auth(&user.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(verified.email, user.email);
+    let revoked = http
+        .post(format!("{base}/v1/auth/logout"))
+        .bearer_auth(&user.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), 204);
+    let expired = http
+        .get(&profile)
+        .bearer_auth(&user.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired.status(), 401);
+    db.drop().await;
+}
+
+#[tokio::test]
 async fn device_lifecycle_rooms_and_audit() {
     let Some(db) = TestDb::new("t").await else {
         return;

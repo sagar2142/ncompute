@@ -3,9 +3,19 @@ import { Button, Card, cx, Empty, Grid, inputClass, KV, Notice, Page } from "../
 import { AgentError, api } from "../lib/api";
 import { ago, bytes, duration, shortId } from "../lib/format";
 import { useAgent, usePoll } from "../lib/store";
-import type { JobHistoryItem, JobState, JobView, RoomView } from "../lib/types";
+import type { Dataset, JobHistoryItem, JobState, JobView, RoomView } from "../lib/types";
+import { DatasetLibrary } from "./DatasetLibrary";
 import { JobComposer } from "./JobComposer";
+import { JobRecipes } from "./JobRecipes";
 import { JobFilesPanel, PlanResults, ResultDownload } from "./JobWorkspaceDetail";
+import { Schedules } from "./Schedules";
+
+const tools = [
+  { id: "recipes", label: "Ready-to-run jobs" },
+  { id: "custom", label: "Custom job" },
+  { id: "datasets", label: "Dataset library" },
+  { id: "schedules", label: "Schedules & workflows" },
+] as const;
 
 const TERMINAL: JobState[] = ["SUCCEEDED", "FAILED", "CANCELLED"];
 
@@ -67,11 +77,17 @@ export function Workloads({ go }: { go: (p: string) => void }) {
   const detail = usePoll(() => selected ? api.job(selected) : Promise.resolve(null), 2000, [selected]);
   const sel = detail.data && detail.data.id === selected && detail.data.room_id === room?.id ? detail.data : null;
   const [replay, setReplay] = useState<JobView | null>(null);
+  const [dataset, setDataset] = useState<Dataset | null>(null);
+  const [tool, setTool] = useState<(typeof tools)[number]["id"]>("recipes");
   const [composerKey, setComposerKey] = useState(0);
   const [parent, setParent] = useState<string | null>(null);
   const currentHistory = jobs.data?.roomId === room?.id && jobs.data?.before === before ? jobs.data : null;
   const entries = currentHistory?.entries ?? [];
   const canSubmit = room && room.my_role !== "viewer";
+  const activeTool = !canSubmit && (tool === "recipes" || tool === "custom") ? "datasets" : tool;
+  const openJob = (id: string) => {
+    setSelected(id); setParent(null); setCursors([undefined]); void jobs.refresh();
+  };
 
   if (!signedIn) {
     return (
@@ -99,6 +115,7 @@ export function Workloads({ go }: { go: (p: string) => void }) {
             setSelected(null);
             setParent(null);
             setReplay(null);
+            setDataset(null);
             setCursors([undefined]);
           }}>
             {rooms.data.map((r) => (
@@ -108,10 +125,17 @@ export function Workloads({ go }: { go: (p: string) => void }) {
         ) : undefined
       }
     >
+      {room && <div className="flex flex-wrap gap-1" aria-label="Job tools">
+        {tools.filter(item => canSubmit || item.id === "datasets" || item.id === "schedules").map(item =>
+          <Button key={item.id} aria-pressed={activeTool === item.id} variant={activeTool === item.id ? "primary" : "ghost"} onClick={() => setTool(item.id)}>{item.label}</Button>)}
+      </div>}
       <Grid cols={2}>
-        {canSubmit && <div id="job-composer"><JobComposer key={`${room.id}/${composerKey}`} room={room} replay={replay}
-          onCancel={() => { setReplay(null); setComposerKey(k => k + 1); }}
-          onSubmitted={id => { setSelected(id); setParent(null); setCursors([undefined]); jobs.refresh(); }} /></div>}
+        {canSubmit && activeTool === "recipes" && <JobRecipes key={room.id} room={room} onSubmitted={openJob} />}
+        {canSubmit && activeTool === "custom" && <div id="job-composer"><JobComposer key={`${room.id}/${composerKey}`} room={room} replay={replay} dataset={dataset}
+          onCancel={() => { setReplay(null); setDataset(null); setComposerKey(k => k + 1); }}
+          onSubmitted={openJob} /></div>}
+        {room && activeTool === "datasets" && <DatasetLibrary key={room.id} room={room} onUse={value => { setDataset(value); setReplay(null); setComposerKey(k => k + 1); setTool("custom"); }} />}
+        {room && activeTool === "schedules" && <Schedules key={room.id} room={room} history={entries} onJob={openJob} />}
         <Card title="Running on this computer" aside={<span>{local.data?.length ?? 0} active</span>}>
           {!local.data?.length ? (
             <p className="text-xs text-ink-2">Nothing from other members is running here right now. Your sharing limits decide what may run.</p>
@@ -179,7 +203,7 @@ export function Workloads({ go }: { go: (p: string) => void }) {
       {parent && <div><Button variant="ghost" onClick={() => { setSelected(parent); setParent(null); }}>Back to group result</Button></div>}
       {sel && <JobDetail key={sel.id} job={sel}
         onChanged={() => { jobs.refresh(); detail.refresh(); }}
-        onRerun={canSubmit ? () => { setReplay(sel); setComposerKey(k => k + 1); requestAnimationFrame(() => document.getElementById("job-composer")?.scrollIntoView({ block: "start" })); } : undefined}
+        onRerun={canSubmit ? () => { setReplay(sel); setDataset(null); setTool("custom"); setComposerKey(k => k + 1); requestAnimationFrame(() => document.getElementById("job-composer")?.scrollIntoView({ block: "start" })); } : undefined}
         onStage={id => { setSelected(id); setParent(sel.id); }} />}
     </Page>
   );

@@ -1,7 +1,7 @@
 //! Local control plane for a desktop-hosted group. The PostgreSQL cluster and TLS
 //! identity live in the agent's data directory, independently of the job engine.
 
-use crate::{control, db::Db};
+use crate::{backup::GroupArchive, control, db::Db};
 use anyhow::{Context, bail, ensure};
 use rand::RngCore;
 use std::io::Write;
@@ -17,6 +17,7 @@ const PORT: u16 = 47700;
 pub const URL: &str = "https://127.0.0.1:47700";
 pub const OWNER: &str = "host.owner";
 const DATABASE_PASSWORD: &str = "host.database_password";
+const RESTORE_SETTINGS: &str = "restore-settings";
 
 pub struct Host {
     dir: PathBuf,
@@ -31,12 +32,16 @@ struct Running {
     postgres: Child,
     server: Child,
     pin: String,
+    database_port: u16,
     #[cfg(windows)]
     _job: ProcessJob,
 }
 
 impl Host {
     pub async fn new(dir: PathBuf, postgres_bin: Option<PathBuf>, db: &Db) -> anyhow::Result<Self> {
+        if dir.join(RESTORE_SETTINGS).is_file() {
+            keep_restore_settings(db, &dir).await?;
+        }
         // Tauri resolves bundled resources to verbatim Windows paths. PostgreSQL rewrites
         // their separators when locating and launching its companion programs.
         Ok(Self {
@@ -127,6 +132,7 @@ impl Host {
             postgres,
             server,
             pin: String::new(),
+            database_port: db_port,
             #[cfg(windows)]
             _job: job,
         };
@@ -147,6 +153,120 @@ impl Host {
     pub async fn stop(&self) {
         let mut running = self.running.lock().await;
         self.stop_processes(running.take()).await;
+    }
+
+    pub async fn export_group(&self, db: &Db) -> anyhow::Result<GroupArchive> {
+        self.start(db).await?;
+        let running = self.running.lock().await;
+        let port = running
+            .as_ref()
+            .context("The group host is offline.")?
+            .database_port;
+        let password = database_password(db).await?;
+        let server = std::env::current_exe()?.with_file_name(executable("nc-control-plane"));
+        let output = tokio::time::timeout(
+            Duration::from_secs(35),
+            command(&server)
+                .arg("--backup-group")
+                .env("NC_DATABASE_URL", database_url(&password, port))
+                .stderr(log(&self.dir, "backup.log")?)
+                .stdout(Stdio::piped())
+                .output(),
+        )
+        .await??;
+        ensure!(
+            output.status.success(),
+            "Could not export group membership. See host/backup.log."
+        );
+        let tls = self.dir.join("tls");
+        let raw = db
+            .get_setting(OWNER)
+            .await?
+            .context("The host owner is unavailable.")?;
+        let (email, protected): (String, String) = serde_json::from_str(&raw)?;
+        Ok(GroupArchive {
+            email,
+            password: control::unseal(&protected)?.0,
+            tls_key: nc_identity::DeviceIdentity::backup_key(&tls)?
+                .context("The host key is unavailable.")?,
+            tls_cert: std::fs::read(tls.join(nc_identity::CERT_FILE))?,
+            database: serde_json::from_slice(&output.stdout)?,
+        })
+    }
+
+    pub async fn import_group(&self, db: &Db, archive: GroupArchive) -> anyhow::Result<()> {
+        let running = self.running.lock().await;
+        ensure!(
+            running.is_none() && !self.dir.try_exists()?,
+            "Restore needs a new installation with no existing group."
+        );
+        let bin = self
+            .postgres_bin
+            .as_deref()
+            .context("This installation has no group host runtime.")?;
+        let stage = tempfile::tempdir_in(self.dir.parent().context("Missing agent data folder")?)?;
+        let tls = stage.path().join("tls");
+        nc_identity::DeviceIdentity::restore_key(&tls, &archive.tls_key, &archive.tls_cert)?;
+        let owner = serde_json::to_string(&(archive.email, control::seal(&archive.password)?))?;
+        let password = new_password();
+        let pgdata = stage.path().join("postgres");
+        init_database(bin, stage.path(), &pgdata, &password).await?;
+        let mut input = tempfile::tempfile_in(stage.path())?;
+        serde_json::to_writer(&mut input, &archive.database)?;
+        std::io::Seek::rewind(&mut input)?;
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+            .local_addr()?
+            .port();
+        #[cfg(windows)]
+        let job = ProcessJob::new()?;
+        let mut pg = command(&bin.join(executable("postgres")))
+            .arg("-D")
+            .arg(&pgdata)
+            .args(["-h", "127.0.0.1", "-p", &port.to_string()])
+            .stderr(log(stage.path(), "postgres.log")?)
+            .spawn()?;
+        #[cfg(windows)]
+        job.assign(&pg)?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .context("The restore database did not start.")?;
+        let server = std::env::current_exe()?.with_file_name(executable("nc-control-plane"));
+        let status = tokio::time::timeout(
+            Duration::from_secs(35),
+            command(&server)
+                .arg("--restore-group")
+                .env("NC_DATABASE_URL", database_url(&password, port))
+                .stdin(Stdio::from(input))
+                .stderr(log(stage.path(), "restore.log")?)
+                .status(),
+        )
+        .await??;
+        ensure!(status.success(), "Could not restore this group's records.");
+        let stop = command(&bin.join(executable("pg_ctl")))
+            .arg("stop")
+            .arg("-D")
+            .arg(&pgdata)
+            .args(["-m", "fast", "-w", "-t", "6"])
+            .status()
+            .await?;
+        ensure!(
+            stop.success(),
+            "Could not safely stop the restore database."
+        );
+        pg.wait().await?;
+        let settings = serde_json::to_vec(&(owner, control::seal(&password)?))?;
+        std::fs::write(stage.path().join(RESTORE_SETTINGS), settings)?;
+        std::fs::rename(stage.path(), &self.dir).context("installing the restored group")?;
+        keep_restore_settings(db, &self.dir).await?;
+        self.mark_configured();
+        Ok(())
     }
 
     async fn stop_processes(&self, processes: Option<Running>) {
@@ -180,13 +300,29 @@ impl Host {
     }
 }
 
+async fn keep_restore_settings(db: &Db, dir: &Path) -> anyhow::Result<()> {
+    let path = dir.join(RESTORE_SETTINGS);
+    let (owner, password): (String, String) = serde_json::from_slice(&std::fs::read(&path)?)?;
+    db.restore_host(&owner, &password).await?;
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+fn database_url(password: &str, port: u16) -> String {
+    format!("postgres://ncompute:{password}@127.0.0.1:{port}/postgres")
+}
+
+fn new_password() -> String {
+    let mut bytes = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
 async fn database_password(db: &Db) -> anyhow::Result<String> {
     if let Some(saved) = db.get_setting(DATABASE_PASSWORD).await? {
         return Ok(control::unseal(&saved)?.0);
     }
-    let mut bytes = [0u8; 24];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    let password = hex::encode(bytes);
+    let password = new_password();
     db.set_setting(DATABASE_PASSWORD, &control::seal(&password)?)
         .await?;
     Ok(password)

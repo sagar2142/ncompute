@@ -82,8 +82,13 @@ When you have a server on the internet (a cloud machine with a domain name and a
 certificate, running the Ncompute control plane), release with:
 
 ```powershell
-.\scripts\release.ps1 -Version 0.2.0 -AccountServer https://accounts.your-domain.com -Notes "Sign in with your Ncompute account"
+.\scripts\release.ps1 -Version 0.3.0 -AccountServer https://accounts.your-domain.com -Notes "Sign in with your Ncompute account"
 ```
 
-After that update, new users create their account and sign in through your server without a
-join code (ADR-0022). Pass `-AccountServer` in every later release to keep it on.
+After that update, users can connect an existing Ncompute account from **Settings → Account**
+after group setup. This uses the hosted server's account database and a separate session from
+the user's group. Pass `-AccountServer` in later releases to keep the option enabled.
+
+Deploy the account service and provision accounts before enabling the option for users. When
+adding a paid hosted operation, have the server validate the account session and look up the
+subscription before granting access. The desktop account card only displays account status.
