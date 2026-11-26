@@ -47,7 +47,7 @@ pub async fn prepare(
                     .await?
                     .unwrap_or(Value::Null);
             let source = if value.is_null() {
-                crate::datasets::manifest(&mut **tx, room, p.snapshot.expect("snapshot").0)
+                crate::datasets::manifest(tx, room, p.snapshot.expect("snapshot").0)
                     .await?
                     .ok_or_else(|| {
                         AppError::not_found("Project snapshot is unavailable in this group.")

@@ -70,10 +70,10 @@ pub struct Reach {
 /// address from STUN.
 pub fn candidates(s: &Shared) -> Vec<String> {
     let mut c = host_candidates(s);
-    if let Some(x) = s.reach.lock().srflx.map(|a| a.to_string()) {
-        if !c.contains(&x) {
-            c.push(x);
-        }
+    if let Some(x) = s.reach.lock().srflx.map(|a| a.to_string())
+        && !c.contains(&x)
+    {
+        c.push(x);
     }
     c
 }

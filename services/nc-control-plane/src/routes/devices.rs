@@ -358,7 +358,7 @@ pub async fn list(State(s): State<Arc<AppState>>, user: UserAuth) -> ApiResult<V
 
 pub(crate) async fn devices_where(
     s: &AppState,
-    predicate: &str,
+    predicate: &'static str,
     bind: uuid::Uuid,
 ) -> Result<Vec<DeviceView>, AppError> {
     let sql = format!(
@@ -368,7 +368,10 @@ pub(crate) async fn devices_where(
          LEFT JOIN device_snapshots sn ON sn.device_id = d.id
          WHERE {predicate} ORDER BY d.registered_at"
     );
-    let rows = sqlx::query(&sql).bind(bind).fetch_all(&s.pool).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(bind)
+        .fetch_all(&s.pool)
+        .await?;
     let now = Utc::now();
     Ok(rows
         .into_iter()

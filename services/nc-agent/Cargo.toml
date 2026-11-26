@@ -3,7 +3,7 @@ name = "nc-agent"
 description = "Ncompute node agent: telemetry, health, resources, sandboxed execution, local API."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.94"
 license.workspace = true
 publish.workspace = true
 

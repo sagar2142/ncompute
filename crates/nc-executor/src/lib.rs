@@ -113,12 +113,39 @@ impl SandboxSpec {
     }
 }
 
-/// Create the standard workspace layout.
+/// Create the standard layout in a dedicated job directory.
 pub fn prepare_workspace(root: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(root)?;
+        set_workspace_mode(root, 0o700)?;
+    }
     for d in ["in", "out", "ckpt", "control"] {
         std::fs::create_dir_all(root.join(d))?;
     }
+    // Linux bind mounts keep the host permissions. The sandbox UID must be able to
+    // write these two mounts, while only the host owner can traverse the job directory.
+    #[cfg(unix)]
+    for d in ["out", "ckpt"] {
+        set_workspace_mode(&root.join(d), 0o1777)?;
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+fn set_workspace_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if !std::fs::symlink_metadata(path)?.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "workspace path must be a directory",
+        ));
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
 #[derive(Debug, Clone, Serialize)]

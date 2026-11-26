@@ -58,7 +58,10 @@ pub async fn list(
     room_role(&s, room, &user).await?;
     let sql = format!("{SELECT} WHERE room_id=$1 ORDER BY name,id");
     Ok(Json(
-        sqlx::query_as(&sql).bind(room).fetch_all(&s.pool).await?,
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(room)
+            .fetch_all(&s.pool)
+            .await?,
     ))
 }
 
@@ -135,7 +138,7 @@ pub async fn create(
         .bind(name).bind(req.templates).bind(req.repeat_minutes).bind(req.next_at)
         .execute(&mut *tx).await?;
     let sql = format!("{SELECT} WHERE id=$1 AND room_id=$2 AND owner_id=$3");
-    let view = sqlx::query_as(&sql)
+    let view = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(req.id)
         .bind(room)
         .bind(user.account_id.0)

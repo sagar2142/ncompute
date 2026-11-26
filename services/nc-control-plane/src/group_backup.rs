@@ -22,7 +22,9 @@ pub async fn export(pool: &PgPool) -> anyhow::Result<()> {
     let mut backup = Map::new();
     for table in TABLES {
         let query = format!("SELECT COALESCE(jsonb_agg(x),'[]'::jsonb) FROM {table} x");
-        let data: Value = sqlx::query_scalar(&query).fetch_one(&mut *tx).await?;
+        let data: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+            .fetch_one(&mut *tx)
+            .await?;
         backup.insert(table.into(), data);
     }
     tx.commit().await?;
@@ -58,7 +60,7 @@ pub async fn restore(pool: &PgPool) -> anyhow::Result<()> {
             .context("Invalid group backup rows")?;
         let query =
             format!("INSERT INTO {table} SELECT * FROM jsonb_populate_recordset(NULL::{table},$1)");
-        sqlx::query(&query)
+        sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(serde_json::json!(rows))
             .execute(&mut *tx)
             .await?;

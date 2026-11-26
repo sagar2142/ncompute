@@ -116,7 +116,7 @@ pub(crate) async fn submit_for(
             ));
         }
     }
-    let id = req.request_id.unwrap_or_else(JobId::new);
+    let id = req.request_id.unwrap_or_default();
     if req.request_id.is_some()
         && let Some(existing) = submitted_job(s, id, room, owner.0).await?
     {
@@ -181,10 +181,10 @@ pub(crate) async fn submit_for(
     .await?;
     tx.commit().await?;
     // Place immediately (the background loop retries if nothing is eligible yet).
-    if stages.is_empty() {
-        if let Err(e) = placement::try_place(s, id).await {
-            tracing::warn!(job = %id, error = ?e, "initial job placement deferred");
-        }
+    if stages.is_empty()
+        && let Err(e) = placement::try_place(s, id).await
+    {
+        tracing::warn!(job = %id, error = ?e, "initial job placement deferred");
     }
     for st in stages {
         if let Err(e) = placement::try_place(s, JobId(st)).await {

@@ -1201,11 +1201,12 @@ async fn execute(
     // Objects the workload left in /nc/out/objects/<name>/ are published before completion
     // is reported, so consumers never see a finished producer without its objects.
     let mut exit = exit;
-    if exit.exit_code == 0 && !exit.oom_killed {
-        if let Err(e) = publish_objects(s, http, job, epoch, ws).await {
-            exit.exit_code = 1;
-            exit.error = Some(format!("could not publish objects: {e}"));
-        }
+    if exit.exit_code == 0
+        && !exit.oom_killed
+        && let Err(e) = publish_objects(s, http, job, epoch, ws).await
+    {
+        exit.exit_code = 1;
+        exit.error = Some(format!("could not publish objects: {e}"));
     }
     let result = crate::workspaces::read_result(ws);
     let _ = sandbox.remove(&cid).await;

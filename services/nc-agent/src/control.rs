@@ -948,10 +948,10 @@ async fn device_token(
         if c.url.as_deref() != Some(base) || c.device_id != Some(device_id) {
             return Err(ControlError::NotSignedIn);
         }
-        if let (Some(t), Some(exp)) = (&c.device_token, c.device_token_expires) {
-            if exp > Utc::now() + chrono::Duration::seconds(60) {
-                return Ok(t.clone());
-            }
+        if let (Some(t), Some(exp)) = (&c.device_token, c.device_token_expires)
+            && exp > Utc::now() + chrono::Duration::seconds(60)
+        {
+            return Ok(t.clone());
         }
     }
     let r = http

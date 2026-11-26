@@ -18,7 +18,7 @@ pub struct TestDb {
 
 impl TestDb {
     /// `None` (test skipped, with a notice) when `NC_TEST_DATABASE_URL` is not set.
-    pub async fn new(prefix: &str) -> Option<Self> {
+    pub async fn new(prefix: &'static str) -> Option<Self> {
         let Ok(admin_url) = std::env::var("NC_TEST_DATABASE_URL") else {
             eprintln!("NC_TEST_DATABASE_URL not set; skipping database tests");
             return None;
@@ -29,7 +29,7 @@ impl TestDb {
             .await
             .unwrap();
         let name = format!("nc_{prefix}_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE DATABASE {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -55,10 +55,13 @@ impl TestDb {
             .connect(&self.admin_url)
             .await
             .unwrap();
-        sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
-            .execute(&admin)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE {} WITH (FORCE)",
+            self.name
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
     }
 }
 

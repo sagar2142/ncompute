@@ -23,6 +23,28 @@ struct Ctx {
     _dir: tempfile::TempDir,
 }
 
+async fn register_account(
+    http: &reqwest::Client,
+    base: &str,
+    email: &str,
+    display_name: &str,
+) -> SessionResponse {
+    // Tests share the server's process-wide password hashing limit. Serialize
+    // fixture signup while leaving the lease tests themselves concurrent.
+    static SIGNUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _signup = SIGNUP.lock().await;
+    http.post(format!("{base}/v1/accounts"))
+        .json(&json!({ "email": email, "password": "correct-horse-battery", "display_name": display_name }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
 async fn setup(pool: sqlx::PgPool) -> Ctx {
     setup_with_scheduler(pool, true).await
 }
@@ -49,10 +71,7 @@ async fn setup_with_scheduler(pool: sqlx::PgPool, start_scheduler: bool) -> Ctx 
     tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
     let http = reqwest::Client::new();
 
-    let s: SessionResponse = http
-        .post(format!("{base}/v1/accounts"))
-        .json(&json!({ "email": "owner@example.com", "password": "correct-horse-battery", "display_name": "o" }))
-        .send().await.unwrap().json().await.unwrap();
+    let s = register_account(&http, &base, "owner@example.com", "o").await;
     let dir = tempfile::tempdir().unwrap();
     let ident = nc_identity::DeviceIdentity::load_or_create(dir.path(), "worker").unwrap();
     let inventory = {
@@ -638,9 +657,7 @@ async fn workspace_batch_preserves_files_results_and_retry_fences() {
             .status(),
         404
     );
-    let outsider: SessionResponse = c.http.post(format!("{}/v1/accounts", c.base))
-        .json(&json!({ "email": "outsider@example.com", "password": "correct-horse-battery", "display_name": "Outside" }))
-        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let outsider = register_account(&c.http, &c.base, "outsider@example.com", "Outside").await;
     let outside_device =
         common::register_device(&c.http, &c.base, &outsider.token, "outside").await;
     assert_eq!(
