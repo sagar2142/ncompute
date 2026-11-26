@@ -98,5 +98,5 @@ export default defineConfig({
   plugins: [react(), tailwindcss(), agentDevBridge()],
   clearScreen: false,
   server: { port: 5173, strictPort: true, host: "127.0.0.1", cors: false },
-  build: { target: "es2022", sourcemap: true },
+  build: { target: "es2022" },
 });
