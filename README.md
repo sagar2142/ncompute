@@ -23,6 +23,8 @@ in [docs/capabilities.md](docs/capabilities.md). Phase status is in [docs/roadma
 
 ## Host or join from the desktop app
 
+[Download the Windows x64 installer](https://github.com/sagar2142/ncompute-releases/releases/latest).
+
 In first-run setup, choose **Host a group**, enter a group name and your name, and copy the join code. Use **Join a group** on other computers on the same local network. Paste the code and enter your name to join. If Windows prompts for network access, allow it on private networks. The host can create another code from **Groups** or the Ncompute system tray menu.
 
 On the host, open **About & updates → System tray** and turn on **Keep Ncompute running when I close the window**. Closing the window then leaves the group online. The tray menu can reopen the window, generate a join code, pause local sharing, or quit Ncompute. Quitting also stops the local host.
