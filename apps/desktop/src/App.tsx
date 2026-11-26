@@ -1,13 +1,14 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Icon } from "./components/icons";
 import { Avatar, Button, cx, Dot, Menu, MenuItem, Modal, StatusBadge, Toggle } from "./components/ui";
 import { api } from "./lib/api";
 import { AgentProvider, useAgent, usePoll } from "./lib/store";
 import { SidebarUpdate, UpdateDot, UpdateMemo, WhatsNew } from "./components/UpdateNotice";
+import { useTrayFeedback } from "./components/Tray";
 import { UpdateProvider, useUpdates } from "./lib/updates";
 import { About, UpdateDialog } from "./pages/About";
 import { Account } from "./pages/Account";
-import { ReconnectScreen, useAccountName } from "./pages/Auth";
+import { HostGroupScreen, ReconnectScreen, useAccountName } from "./pages/Auth";
 import { Dashboard } from "./pages/Dashboard";
 import { Devices } from "./pages/Devices";
 import { Engine } from "./pages/Engine";
@@ -112,6 +113,7 @@ function Shell() {
   const { status, latest, offline } = useAgent();
   // First run (never connected to a group): the guided setup, kept until its last step.
   const [firstRun, setFirstRun] = useState<boolean | null>(null);
+  const [hosting, setHosting] = useState(false);
   const narrow = useMedia("(max-width: 1120px)");
   const [pinnedOpen, setPinnedOpen] = useState(false);
   const collapsed = narrow && !pinnedOpen;
@@ -125,7 +127,7 @@ function Shell() {
   }, [status, firstRun]);
 
   /** `page` or `page/detail` (e.g. `devices/<id>` opens that computer). */
-  const go = (p: string) => {
+  const go = useCallback((p: string) => {
     const [head, detail] = p.split("/");
     const id = (LEGACY[head!] ?? head) as PageId;
     window.history.replaceState(null, "", detail ? `#${id}/${detail}` : `#${id}`);
@@ -137,21 +139,32 @@ function Shell() {
     } catch {
       /* ignore */
     }
-  };
+  }, [narrow]);
+  const openGroups = useCallback(() => go("rooms"), [go]);
+  const trayFeedback = useTrayFeedback(openGroups);
 
-  if (!status) return <Starting reason={offline} />;
+  if (!status) return <><Starting reason={offline} />{trayFeedback}</>;
   const cp = status.control_plane;
   if (preview || firstRun)
     return (
-      <Onboarding
+      <><Onboarding
         initial={preview ?? "welcome"}
         onDone={() => {
           setFirstRun(false);
           go("home");
         }}
-      />
+      />{trayFeedback}</>
     );
-  if (!cp.signed_in_as) return <ReconnectScreen onDone={() => go("home")} />;
+  if (hosting) return (
+    <><HostGroupScreen
+      onBack={() => setHosting(false)}
+      onDone={() => {
+        setHosting(false);
+        go("home");
+      }}
+    />{trayFeedback}</>
+  );
+  if (!cp.signed_in_as) return <><ReconnectScreen onDone={() => go("home")} onHost={() => setHosting(true)} />{trayFeedback}</>;
 
   let groupShown: string | null = null;
   return (
@@ -266,6 +279,7 @@ function Shell() {
       </div>
       <UpdateMemo onOpen={() => setUpdating(true)} />
       <WhatsNew />
+      {trayFeedback}
       {updating && updates.available && <UpdateDialog info={updates.available} onClose={() => setUpdating(false)} />}
     </div>
   );
@@ -402,7 +416,9 @@ function TopBar({ health, go, page }: { health: Parameters<typeof StatusBadge>[0
           }
         >
           <p className="text-[13px] leading-relaxed text-ink-2">
-            Sharing pauses (jobs here continue on other computers) and this computer leaves the group view. Paste the join code again to reconnect.
+            {status?.control_plane.local_host
+              ? "Sharing pauses. You can reconnect from the next screen to manage your group."
+              : "Sharing pauses and this computer leaves the group view. Paste the join code again to reconnect."}
           </p>
         </Modal>
       )}

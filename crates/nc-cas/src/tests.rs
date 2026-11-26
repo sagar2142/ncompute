@@ -108,7 +108,15 @@ fn stored_transfer_is_verified() {
 
 #[test]
 fn hostile_manifests_cannot_escape() {
-    for bad in ["../evil", "/etc/passwd", "a/../../b", "a\\b", ""] {
+    for bad in [
+        "../evil",
+        "/absolute",
+        "a/../../b",
+        "a\\b",
+        "",
+        "folder/name:stream",
+        "folder/CON.txt",
+    ] {
         let m = Manifest {
             format: "nc-manifest/1".into(),
             files: vec![FileEntry {
@@ -131,6 +139,22 @@ fn hostile_manifests_cannot_escape() {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn materialize_does_not_overwrite_existing_files() {
+    let store = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let cas = Cas::open(store.path()).unwrap();
+    fs::write(src.path().join("data.json"), b"new").unwrap();
+    let (manifest, _) = cas.ingest_dir(src.path(), serde_json::Value::Null).unwrap();
+    fs::write(dest.path().join("data.json"), b"existing").unwrap();
+    assert!(cas.materialize(&manifest, dest.path()).is_err());
+    assert_eq!(
+        fs::read(dest.path().join("data.json")).unwrap(),
+        b"existing"
+    );
 }
 
 /// Make every file under `root` look `age` old (GC decides by mtime).

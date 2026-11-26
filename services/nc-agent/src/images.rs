@@ -1,8 +1,9 @@
-//! Job environments (worker images) from peers (ADR-0017).
+//! Job environments (worker images) from the installer and peers (ADR-0017).
 //!
 //! A device needs the standard job images in its engine before it can run work, and a new
-//! device has neither a registry account nor, necessarily, fast Internet. So images come
-//! from devices it already shares a room with, over the pinned peer fabric:
+//! device has neither a registry account nor, necessarily, fast Internet. The installer
+//! supplies CPU Python and its egress proxy so a new group has a runnable environment. Additional images come
+//! from devices it already shares a room with, over the pinned peer fabric.
 //!
 //! - The desktop app ships `images.lock.json`: every standard image's reference and image
 //!   id (a content digest) from the release build. Only exactly those images are accepted.
@@ -30,6 +31,10 @@ const EXPORT_KEEP: Duration = Duration::from_secs(24 * 3600);
 const SYNC_EVERY: Duration = Duration::from_secs(20);
 /// After a failed transfer or a verification failure, wait this long before retrying.
 const RETRY_AFTER: Duration = Duration::from_secs(120);
+const BUNDLED_IMAGES: &[(&str, &str)] = &[
+    ("ncompute/worker-python:3.12-cpu", "python-worker.tar"),
+    (nc_executor::EGRESS_IMAGE, "egress-proxy.tar"),
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LockedImage {
@@ -116,6 +121,8 @@ enum Export {
 
 pub struct Images {
     pub lock: Option<ImageLock>,
+    bundled: HashMap<&'static str, PathBuf>,
+    bundle_failures: Mutex<HashMap<String, (Instant, String)>>,
     tmp: PathBuf,
     /// Serving side: image id → archive in the CAS.
     exports: Mutex<HashMap<String, Export>>,
@@ -126,9 +133,17 @@ pub struct Images {
 }
 
 impl Images {
-    pub fn new(lock: Option<ImageLock>, tmp: PathBuf) -> Self {
+    pub fn new(lock: Option<ImageLock>, lock_path: Option<&Path>, tmp: PathBuf) -> Self {
         Self {
             lock,
+            bundled: BUNDLED_IMAGES
+                .iter()
+                .filter_map(|&(reference, archive)| {
+                    let path = lock_path?.with_file_name(archive);
+                    path.is_file().then_some((reference, path))
+                })
+                .collect(),
+            bundle_failures: Mutex::new(HashMap::new()),
             tmp,
             exports: Mutex::new(HashMap::new()),
             states: Mutex::new(HashMap::new()),
@@ -362,17 +377,61 @@ async fn sync_once(s: &Shared) -> anyhow::Result<()> {
             missing.push(i.clone());
         }
     }
+    let mut needs_peer = Vec::new();
+    let mut bundle_errors = HashMap::new();
+    for img in missing {
+        let Some(archive) = s.images.bundled.get(img.reference.as_str()) else {
+            needs_peer.push(img);
+            continue;
+        };
+        let recent_failure = s
+            .images
+            .bundle_failures
+            .lock()
+            .get(&img.reference)
+            .filter(|(at, _)| at.elapsed() < RETRY_AFTER)
+            .cloned();
+        let detail = if let Some((_, error)) = recent_failure {
+            error
+        } else {
+            s.images.set(&img.reference, ImageState::Loading);
+            match load_verified_image(&sb, archive, &img).await {
+                Ok(()) => {
+                    s.images.bundle_failures.lock().remove(&img.reference);
+                    image_loaded(s, &img);
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(image = %img.reference, error = %e, "could not install bundled job image");
+                    let detail = format!("Could not install the bundled image: {e}");
+                    s.images
+                        .bundle_failures
+                        .lock()
+                        .insert(img.reference.clone(), (Instant::now(), detail.clone()));
+                    detail
+                }
+            }
+        };
+        bundle_errors.insert(img.reference.clone(), detail);
+        needs_peer.push(img);
+    }
+    let missing = needs_peer;
     if missing.is_empty() {
         return Ok(());
     }
+    let waiting = |img: &LockedImage, detail: &str| {
+        if let Some(detail) = bundle_errors.get(&img.reference) {
+            return ImageState::Failed {
+                detail: detail.clone(),
+            };
+        }
+        ImageState::Waiting {
+            detail: detail.into(),
+        }
+    };
     let wait = |detail: &str| {
         for i in &missing {
-            s.images.set(
-                &i.reference,
-                ImageState::Waiting {
-                    detail: detail.into(),
-                },
-            );
+            s.images.set(&i.reference, waiting(i, detail));
         }
     };
     let Some(fabric) = s.fabric.read().clone() else {
@@ -436,9 +495,7 @@ async fn sync_once(s: &Shared) -> anyhow::Result<()> {
                     .set(&img.reference, ImageState::Preparing { from: n.clone() }),
                 None => s.images.set(
                     &img.reference,
-                    ImageState::Waiting {
-                        detail: "no device in your group has this environment yet".into(),
-                    },
+                    waiting(img, "no device in your group has this environment yet"),
                 ),
             }
             continue;
@@ -448,12 +505,7 @@ async fn sync_once(s: &Shared) -> anyhow::Result<()> {
             .find(|(_, _, o)| o.manifest_hash == manifest)
             .map_or(img.size, |(_, _, o)| o.size);
         match fetch_and_load(s, &sb, img, &manifest, &holders, size).await {
-            Ok(()) => {
-                s.images.set(&img.reference, ImageState::Ready);
-                s.images.failed_at.lock().remove(&img.reference);
-                s.executor.mark_image(&img.reference);
-                s.heartbeat_now.notify_one();
-            }
+            Ok(()) => image_loaded(s, img),
             Err(e) => {
                 tracing::warn!(image = %img.reference, error = %e, "could not get job image");
                 s.images
@@ -470,6 +522,13 @@ async fn sync_once(s: &Shared) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn image_loaded(s: &Shared, img: &LockedImage) {
+    s.images.set(&img.reference, ImageState::Ready);
+    s.images.failed_at.lock().remove(&img.reference);
+    s.executor.mark_image(&img.reference);
+    s.heartbeat_now.notify_one();
 }
 
 async fn fetch_and_load(
@@ -547,24 +606,32 @@ async fn fetch_and_load(
             Ok(d.join("image.tar"))
         })
         .await??;
-        verify_archive(&tar, img)?;
-        sb.load_image(&tar).await?;
-        let got = sb.image_id(&img.reference).await;
-        if got.as_deref() != Some(img.id.as_str()) {
-            let _ = sb.remove_image(&img.reference).await;
-            anyhow::bail!(
-                "loaded image id {got:?} does not match the pinned {}",
-                img.id
-            );
-        }
-        Ok(())
+        load_verified_image(sb, &tar, img).await
     }
     .await;
     let _ = std::fs::remove_dir_all(&dir);
-    if r.is_ok() {
-        tracing::info!(image = %img.reference, id = %img.id, "job image verified and loaded");
-    }
     r
+}
+
+async fn load_verified_image(
+    sb: &nc_executor::Sandbox,
+    tar: &Path,
+    img: &LockedImage,
+) -> anyhow::Result<()> {
+    let path = tar.to_owned();
+    let pinned = img.clone();
+    tokio::task::spawn_blocking(move || verify_archive(&path, &pinned)).await??;
+    sb.load_image(tar).await?;
+    let got = sb.image_id(&img.reference).await;
+    if got.as_deref() != Some(img.id.as_str()) {
+        let _ = sb.remove_image(&img.reference).await;
+        anyhow::bail!(
+            "loaded image id {got:?} does not match the pinned {}",
+            img.id
+        );
+    }
+    tracing::info!(image = %img.reference, id = %img.id, "job image verified and loaded");
+    Ok(())
 }
 
 /// What an image archive (`docker save`, OCI layout) declares at its top level.

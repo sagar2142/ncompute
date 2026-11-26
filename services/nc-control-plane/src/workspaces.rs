@@ -1,0 +1,210 @@
+//! Room-scoped snapshots and execution outputs for desktop job workspaces.
+
+use crate::{
+    AppState,
+    auth::{DeviceAuth, UserAuth},
+    error::{ApiResult, AppError},
+    routes::jobs::{execution_inputs, room_role},
+};
+use axum::{
+    Json,
+    extract::{Path, State},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use nc_api::workspace::{FileInfo, JobFileDownload, JobFiles, WorkspaceFiles};
+use nc_core::{
+    JobId,
+    job::JobSpec,
+    workspace::{BatchItem, JobPlan},
+};
+use serde_json::Value;
+use sqlx::{Postgres, Row, Transaction};
+use std::sync::Arc;
+use uuid::Uuid;
+
+/// Resolve an existing snapshot or associate new uploaded files with the new job.
+pub async fn prepare(
+    tx: &mut Transaction<'_, Postgres>,
+    room: Uuid,
+    id: JobId,
+    spec: &mut JobSpec,
+    files: &JobFiles,
+) -> Result<(), AppError> {
+    let source = match (&mut spec.project, files.is_empty()) {
+        (None, true) => None,
+        (Some(p), false) if p.snapshot.is_none() => {
+            files.decode().map_err(AppError::invalid)?;
+            p.snapshot = Some(id);
+            Some(files.clone())
+        }
+        (Some(p), true) if p.snapshot.is_some() => {
+            let value: Value =
+                sqlx::query_scalar("SELECT files FROM job_projects WHERE id = $1 AND room_id = $2")
+                    .bind(p.snapshot.map(|id| id.0))
+                    .bind(room)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::not_found("Project snapshot is unavailable in this group.")
+                    })?;
+            Some(decode(value)?)
+        }
+        _ => {
+            return Err(AppError::invalid(
+                "Provide reviewed files or an existing project snapshot.",
+            ));
+        }
+    };
+    let includes = |path: &str| source.as_ref().is_some_and(|s| s.0.contains_key(path));
+    if let Some(entry) = spec.project.as_ref().and_then(|p| p.entry.as_deref())
+        && !includes(entry)
+    {
+        return Err(AppError::invalid(
+            "The entry script must be in the project snapshot.",
+        ));
+    }
+    if let Some(JobPlan::Batch { items }) = &spec.plan {
+        for item in items {
+            if let BatchItem::File { path } = item
+                && !includes(path)
+            {
+                return Err(AppError::invalid(format!(
+                    "The batch file {path:?} must be in the project snapshot."
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn save_project(
+    tx: &mut Transaction<'_, Postgres>,
+    room: Uuid,
+    id: JobId,
+    files: &JobFiles,
+) -> Result<(), AppError> {
+    if !files.is_empty() {
+        sqlx::query("INSERT INTO job_projects(id,room_id,files) VALUES ($1,$2,$3)")
+            .bind(id.0)
+            .bind(room)
+            .bind(serde_json::to_value(files).map_err(anyhow::Error::from)?)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn save_outputs(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    files: &JobFiles,
+    warning: Option<&str>,
+) -> Result<(), AppError> {
+    if !files.is_empty() || warning.is_some() {
+        files.decode().map_err(AppError::invalid)?;
+        sqlx::query("INSERT INTO job_output_files(job_id,files,warning) VALUES ($1,$2,$3)")
+            .bind(id)
+            .bind(serde_json::to_value(files).map_err(anyhow::Error::from)?)
+            .bind(warning.map(|s| s.chars().take(1000).collect::<String>()))
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Serve reviewed inputs to the device executing or preparing this job.
+pub async fn project(
+    State(s): State<Arc<AppState>>,
+    dev: DeviceAuth,
+    Path(id): Path<Uuid>,
+) -> ApiResult<JobFiles> {
+    let (room, spec) = execution_inputs(&s, id, dev.device_id).await?;
+    if spec.project.as_ref().and_then(|p| p.snapshot).is_none() {
+        return Err(AppError::not_found("Project snapshot is unavailable."));
+    }
+    Ok(Json(project_files(&s, room, &spec).await?))
+}
+
+async fn room_spec(s: &AppState, user: &UserAuth, id: Uuid) -> Result<(Uuid, JobSpec), AppError> {
+    let row = sqlx::query("SELECT room_id,spec FROM jobs WHERE id=$1")
+        .bind(id)
+        .fetch_optional(&s.pool)
+        .await?
+        .ok_or_else(|| AppError::not_found("job not found"))?;
+    let room: Uuid = row.get(0);
+    room_role(s, room, user).await?;
+    Ok((room, decode(row.get(1))?))
+}
+
+async fn project_files(s: &AppState, room: Uuid, spec: &JobSpec) -> Result<JobFiles, AppError> {
+    let Some(id) = spec.project.as_ref().and_then(|p| p.snapshot) else {
+        return Ok(JobFiles::default());
+    };
+    let value: Value =
+        sqlx::query_scalar("SELECT files FROM job_projects WHERE id=$1 AND room_id=$2")
+            .bind(id.0)
+            .bind(room)
+            .fetch_one(&s.pool)
+            .await?;
+    decode(value)
+}
+
+async fn outputs(s: &AppState, id: Uuid) -> Result<(JobFiles, Option<String>), AppError> {
+    let Some(row) = sqlx::query("SELECT files,warning FROM job_output_files WHERE job_id=$1")
+        .bind(id)
+        .fetch_optional(&s.pool)
+        .await?
+    else {
+        return Ok(Default::default());
+    };
+    Ok((decode(row.get(0))?, row.get(1)))
+}
+
+pub async fn files(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+    Path(id): Path<Uuid>,
+) -> ApiResult<WorkspaceFiles> {
+    let (room, spec) = room_spec(&s, &user, id).await?;
+    let (outputs, output_warning) = outputs(&s, id).await?;
+    Ok(Json(WorkspaceFiles {
+        project: project_files(&s, room, &spec).await?.summary(),
+        inline: spec
+            .inline_files
+            .into_iter()
+            .map(|(path, text)| FileInfo {
+                path,
+                bytes: text.len(),
+            })
+            .collect(),
+        outputs: outputs.summary(),
+        output_warning,
+    }))
+}
+
+pub async fn download(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+    Path((id, kind, at)): Path<(Uuid, String, usize)>,
+) -> ApiResult<JobFileDownload> {
+    let (room, spec) = room_spec(&s, &user, id).await?;
+    let file = match kind.as_str() {
+        "project" => project_files(&s, room, &spec).await?.0.into_iter().nth(at),
+        "inline" => spec
+            .inline_files
+            .into_iter()
+            .nth(at)
+            .map(|(key, text)| (key, STANDARD.encode(text))),
+        "output" => {
+            let (files, _) = outputs(&s, id).await?;
+            files.0.into_iter().nth(at)
+        }
+        _ => None,
+    };
+    let (path, data) = file.ok_or_else(|| AppError::not_found("File not found."))?;
+    Ok(Json(JobFileDownload { path, data }))
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, AppError> {
+    serde_json::from_value(value).map_err(|e| anyhow::Error::from(e).into())
+}

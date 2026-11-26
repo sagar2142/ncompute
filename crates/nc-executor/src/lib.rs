@@ -30,7 +30,7 @@ use bollard::container::{
     StopContainerOptions,
 };
 use bollard::image::CreateImageOptions;
-use bollard::models::{DeviceRequest, HostConfig, Mount, MountTypeEnum};
+use bollard::models::{DeviceRequest, HostConfig, HostConfigLogConfig, Mount, MountTypeEnum};
 pub use egress::{EGRESS_IMAGE, NetworkAccess};
 use futures::StreamExt;
 pub use protocol::{TaskEvent, WorkloadEvent, parse_line};
@@ -368,6 +368,13 @@ impl Sandbox {
             readonly_rootfs: Some(true),
             init: Some(true),
             tmpfs: Some(tmpfs),
+            log_config: Some(HostConfigLogConfig {
+                typ: Some("json-file".into()),
+                config: Some(HashMap::from([
+                    ("max-size".into(), "10m".into()),
+                    ("max-file".into(), "2".into()),
+                ])),
+            }),
             network_mode: Some(net.unwrap_or("none").to_string()),
             mounts: Some(vec![
                 self.mount(&ws.join("in"), "/nc/in", true)?,
@@ -431,7 +438,7 @@ impl Sandbox {
                     ..Default::default()
                 }),
             );
-            let mut partial: [String; 2] = [String::new(), String::new()];
+            let mut partial: [protocol::LogLines; 2] = Default::default();
             while let Some(item) = logs.next().await {
                 let (idx, bytes) = match item {
                     Ok(LogOutput::StdOut { message }) | Ok(LogOutput::Console { message }) => {
@@ -441,17 +448,13 @@ impl Sandbox {
                     Ok(LogOutput::StdIn { .. }) => continue,
                     Err(_) => break,
                 };
-                partial[idx].push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(nl) = partial[idx].find('\n') {
-                    let line: String = partial[idx].drain(..=nl).collect();
-                    // Bounded channel: if the agent falls behind, drop output lines rather
-                    // than buffer unboundedly. Protocol events are tiny and rarely dropped.
-                    let _ = tx.try_send(parse_line(&line, idx == 1));
-                }
+                partial[idx].push(&bytes, idx == 1, |event| {
+                    let _ = tx.try_send(event);
+                });
             }
-            for (idx, rest) in partial.iter().enumerate() {
-                if !rest.is_empty() {
-                    let _ = tx.try_send(parse_line(rest, idx == 1));
+            for (idx, stream) in partial.iter_mut().enumerate() {
+                if let Some(event) = stream.remaining(idx == 1) {
+                    let _ = tx.try_send(event);
                 }
             }
         });

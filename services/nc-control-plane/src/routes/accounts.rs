@@ -101,6 +101,26 @@ fn rate_limited(wait: Duration) -> AppError {
     )
 }
 
+async fn password_work<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, AppError> {
+    static SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(4)));
+    let permit = SLOTS.clone().try_acquire_owned().map_err(|_| {
+        AppError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            codes::RATE_LIMITED,
+            "The host is checking other passwords. Try again shortly.",
+        )
+    })?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|e| anyhow::Error::from(e).into())
+}
+
 pub async fn register(
     State(s): State<Arc<AppState>>,
     ClientIp(ip): ClientIp,
@@ -112,7 +132,7 @@ pub async fn register(
     validate_password(&req.password, email)?;
     let name = validate_name(&req.display_name)?;
     let id = AccountId::new();
-    let hash = hash_password(&req.password)?;
+    let hash = password_work(move || hash_password(&req.password)).await??;
     let mut tx = s.pool.begin().await?;
     sqlx::query("INSERT INTO accounts(id, email, display_name, password_hash) VALUES($1,$2,$3,$4)")
         .bind(id.0)
@@ -159,6 +179,9 @@ pub async fn login(
     ClientIp(ip): ClientIp,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<SessionResponse> {
+    if req.email.len() > 254 || req.password.chars().take(129).count() > 128 {
+        return Err(AppError::unauthorized("Wrong email or password."));
+    }
     let key = req.email.trim().to_lowercase();
     // A locked account or address is refused before any password check.
     s.limits.check_login(&key, ip).map_err(rate_limited)?;
@@ -170,26 +193,32 @@ pub async fn login(
     // password (no account-enumeration timing signal).
     static DUMMY: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| hash_password("ncompute-timing-equalizer").unwrap_or_default());
-    let phc: String = row
-        .as_ref()
-        .map(|r| r.get(3))
-        .unwrap_or_else(|| DUMMY.clone());
-    let ok = verify_password(&req.password, &phc);
+    let saved_phc: Option<String> = row.as_ref().map(|r| r.get(3));
+    let candidate_phc = saved_phc.clone();
+    let ok = password_work(move || {
+        verify_password(&req.password, candidate_phc.as_deref().unwrap_or(&DUMMY))
+    })
+    .await?;
     let Some(row) = row.filter(|_| ok) else {
         s.limits.login_failed(&key, ip);
         return Err(AppError::unauthorized("Wrong email or password."));
     };
-    s.limits.login_ok(&key);
     let id = AccountId(row.get(0));
-    if let Some(m) = s.mirror.get() {
-        let email: String = row.get(1);
-        let name: String = row.get(2);
-        m.record(AccountEvent::new("login", id.0, &email, Some(&name)));
+    let mut tx = s.pool.begin().await?;
+    let current =
+        sqlx::query("SELECT 1 FROM accounts WHERE id = $1 AND password_hash = $2 FOR UPDATE")
+            .bind(id.0)
+            .bind(saved_phc)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+    if !current {
+        return Err(AppError::unauthorized("Wrong email or password."));
     }
     let (token, expires_at) =
-        issue_token(&s.pool, "session", id, None, s.config.session_ttl).await?;
-    audit::append(
-        &s.pool,
+        issue_token(&mut *tx, "session", id, None, s.config.session_ttl).await?;
+    audit::append_tx(
+        &mut tx,
         Event {
             actor_account: Some(id),
             actor_device: None,
@@ -199,6 +228,13 @@ pub async fn login(
         },
     )
     .await?;
+    tx.commit().await?;
+    s.limits.login_ok(&key);
+    if let Some(m) = s.mirror.get() {
+        let email: String = row.get(1);
+        let name: String = row.get(2);
+        m.record(AccountEvent::new("login", id.0, &email, Some(&name)));
+    }
     Ok(Json(SessionResponse {
         account_id: id,
         email: row.get(1),
@@ -254,7 +290,9 @@ pub async fn change_password(
         .fetch_one(&s.pool)
         .await?
         .get(0);
-    if !verify_password(&req.current_password, &phc) {
+    let current = req.current_password.clone();
+    let expected = phc.clone();
+    if !password_work(move || verify_password(&current, &expected)).await? {
         s.limits.login_failed(&key, ip);
         // 403, not 401: the session is valid (401 means "sign in again" to clients).
         return Err(AppError::forbidden("The current password is wrong."));
@@ -265,13 +303,19 @@ pub async fn change_password(
             "Choose a password different from the current one.",
         ));
     }
-    let hash = hash_password(&req.new_password)?;
+    let hash = password_work(move || hash_password(&req.new_password)).await??;
     let mut tx = s.pool.begin().await?;
-    sqlx::query("UPDATE accounts SET password_hash = $2 WHERE id = $1")
-        .bind(user.account_id.0)
-        .bind(hash)
-        .execute(&mut *tx)
-        .await?;
+    let updated =
+        sqlx::query("UPDATE accounts SET password_hash = $2 WHERE id = $1 AND password_hash = $3")
+            .bind(user.account_id.0)
+            .bind(hash)
+            .bind(phc)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    if updated == 0 {
+        return Err(AppError::conflict("The account changed. Try again."));
+    }
     sqlx::query(
         "DELETE FROM tokens WHERE account_id = $1 AND kind = 'session' AND token_hash <> $2",
     )
@@ -322,7 +366,7 @@ pub async fn claim(
     }
     validate_password(&req.password, email)?;
     let name = validate_name(&req.display_name)?;
-    let hash = hash_password(&req.password)?;
+    let hash = password_work(move || hash_password(&req.password)).await??;
     let mut tx = s.pool.begin().await?;
     sqlx::query(
         "UPDATE accounts SET email = $2, display_name = $3, password_hash = $4 WHERE id = $1",

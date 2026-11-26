@@ -189,18 +189,28 @@ pub(crate) fn client_config(
 /// fingerprint starts with `pin` (16 bytes from a join code, or all 32). Names and CAs are
 /// not consulted; the TLS 1.3 handshake signature is still verified against the key.
 pub fn pinned_https_client(pin: &[u8]) -> Result<rustls::ClientConfig, Error> {
-    if pin.len() < 16 || pin.len() > 32 {
+    if !(16..=32).contains(&pin.len()) {
         return Err(Error::General("a pin is 16 to 32 bytes".into()));
     }
+    Ok(https_client_with_verifier(pin))
+}
+
+/// Keep a client with a malformed saved pin offline until the owner reconnects.
+pub fn denying_https_client() -> rustls::ClientConfig {
+    https_client_with_verifier(&[])
+}
+
+fn https_client_with_verifier(pin: &[u8]) -> rustls::ClientConfig {
     let p = provider();
-    Ok(rustls::ClientConfig::builder_with_provider(p.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])?
+    rustls::ClientConfig::builder_with_provider(p.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("the ring provider supports TLS 1.3")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedPrefix {
             pin: pin.to_vec(),
             provider: p,
         }))
-        .with_no_client_auth())
+        .with_no_client_auth()
 }
 
 /// HTTPS server side for such a control plane: its own key and self-signed certificate.
@@ -230,7 +240,7 @@ impl ServerCertVerifier for PinnedPrefix {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
         let fp = fingerprint(end_entity)?;
-        if fp.0.starts_with(&self.pin) {
+        if (16..=32).contains(&self.pin.len()) && fp.0.starts_with(&self.pin) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(Error::General(

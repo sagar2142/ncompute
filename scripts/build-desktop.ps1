@@ -1,7 +1,7 @@
 # Build the Ncompute desktop installer (NSIS, per user, no administrator rights) with:
-#   - the agent (release build) as the app's sidecar,
+#   - the agent, control plane and PostgreSQL runtime for desktop LAN hosting,
 #   - the Ncompute engine root filesystem (scripts\build-engine.ps1, ADR-0017),
-#   - images.lock.json: the standard job images on this machine, pinned by image id.
+#   - images.lock.json and its pinned Python worker and egress proxy archives.
 #
 #   . .\scripts\dev-env.ps1; .\scripts\build-desktop.ps1 [-RebuildEngine]
 #
@@ -12,11 +12,14 @@ $repo = Split-Path -Parent $PSScriptRoot
 $tauri = "$repo\apps\desktop\src-tauri"
 function Fail($m) { Write-Host "STOP: $m" -ForegroundColor Red; exit 1 }
 
-Write-Host "1/4 agent (release)"
-cargo build --release -p nc-agent
-if ($LASTEXITCODE -ne 0) { Fail "agent build failed" }
+Write-Host "1/4 agent and LAN host (release)"
+cargo build --release -p nc-agent -p nc-control-plane
+if ($LASTEXITCODE -ne 0) { Fail "agent or control plane build failed" }
 New-Item -ItemType Directory -Force "$tauri\binaries" | Out-Null
-Copy-Item "$repo\target\release\nc-agent.exe" "$tauri\binaries\nc-agent-x86_64-pc-windows-msvc.exe" -Force
+foreach ($binary in @("nc-agent", "nc-control-plane")) {
+    Copy-Item "$repo\target\release\$binary.exe" "$tauri\binaries\$binary-x86_64-pc-windows-msvc.exe" -Force
+}
+try { & "$repo\scripts\bundle-postgres.ps1" } catch { Fail $_ }
 
 Write-Host "2/4 engine"
 if ($RebuildEngine -or -not (Test-Path "$tauri\resources\engine\engine-rootfs.tar.gz")) {
@@ -24,9 +27,14 @@ if ($RebuildEngine -or -not (Test-Path "$tauri\resources\engine\engine-rootfs.ta
     if ($LASTEXITCODE -ne 0) { Fail "engine build failed" }
 }
 
-Write-Host "3/4 image lock"
-& "$repo\scripts\image-lock.ps1"
-if ($LASTEXITCODE -ne 0) { Fail "no image lock" }
+Write-Host "3/4 image lock, Python worker and egress proxy"
+docker build --file "$repo\deploy\docker\egress-proxy\Dockerfile" --tag "ncompute/egress-proxy:1" $repo
+if ($LASTEXITCODE -ne 0) { Fail "egress proxy image build failed" }
+try {
+    & "$repo\scripts\image-lock.ps1" -StarterArchive "$tauri\resources\python-worker.tar" `
+        -EgressArchive "$tauri\resources\egress-proxy.tar"
+} catch { Fail $_ }
+if ($LASTEXITCODE -ne 0) { Fail "could not prepare job environments" }
 
 Write-Host "4/4 installer (signed for updates, ADR-0020)"
 # The update signing key stays in the developer's user folder; its password is stored

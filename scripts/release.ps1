@@ -33,7 +33,7 @@ $conf = "$repo\apps\desktop\src-tauri\tauri.conf.json"
 function Fail($m) { Write-Host "STOP: $m" -ForegroundColor Red; exit 1 }
 
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { Fail "the version must look like 1.2.3" }
-$current = (Get-Content $conf -Raw | ConvertFrom-Json).version
+$current = (Get-Content $conf -Raw -Encoding UTF8 | ConvertFrom-Json).version
 if ([version]$Version -le [version]$current) { Fail "version $Version must be newer than the current $current" }
 $online = -not $NoGitHub -and -not $NoPublish
 if ($AccountServer -and $AccountServer -notmatch '^https://[^/\s]+') { Fail "-AccountServer must be an https:// address with a public certificate, e.g. https://accounts.example.com" }
@@ -62,7 +62,7 @@ if ($AccountServer) {
 }
 
 # The app version lives in tauri.conf.json (the updater compares it with latest.json).
-$text = Get-Content $conf -Raw
+$text = Get-Content $conf -Raw -Encoding UTF8
 $text = [regex]::Replace($text, '"version":\s*"[^"]+"', "`"version`": `"$Version`"", 1)
 [IO.File]::WriteAllText($conf, $text)
 Write-Host "app version $current -> $Version"
@@ -79,16 +79,16 @@ function Restore-Host {
 function Undo-Version {
     [IO.File]::WriteAllText($conf, $text.Replace("`"version`": `"$Version`"", "`"version`": `"$current`""))
 }
-cargo build --release -p nc-agent 2>&1 | Select-Object -Last 2 | Out-Null
+cargo build --release -p nc-agent -p nc-control-plane 2>&1 | Select-Object -Last 2 | Out-Null
 if ($LASTEXITCODE -ne 0) {
-    $hostAgent = Get-Process nc-agent -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$repo\target\*" }
+    $hostAgent = Get-Process nc-agent, nc-control-plane -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$repo\target\*" }
     if ($hostAgent) {
         Write-Host "the group host is using the agent being rebuilt: stopping it while building (about 10 minutes)"
         & "$repo\scripts\lan-host.ps1" -Down | Out-Null
         $hostStopped = $true
-        cargo build --release -p nc-agent 2>&1 | Select-Object -Last 3 | Out-Host
+        cargo build --release -p nc-agent -p nc-control-plane 2>&1 | Select-Object -Last 3 | Out-Host
     }
-    if ($LASTEXITCODE -ne 0) { Undo-Version; Restore-Host; Fail "agent build failed (version set back to $current)" }
+    if ($LASTEXITCODE -ne 0) { Undo-Version; Restore-Host; Fail "agent or control plane build failed (version set back to $current)" }
 }
 
 & "$repo\scripts\build-desktop.ps1"

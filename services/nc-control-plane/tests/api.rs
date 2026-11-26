@@ -141,6 +141,18 @@ async fn device_lifecycle_rooms_and_audit() {
         .unwrap();
     assert_eq!(r.status(), 401);
 
+    // An uncompleted challenge does not occupy storage indefinitely or grow without bound.
+    for expected in [200, 200, 200, 200, 200, 200, 200, 200, 429] {
+        let response = http
+            .post(format!("{base}/v1/devices/auth/challenge"))
+            .json(&DeviceChallengeRequest {
+                device_id: reg.device_id,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
     // Heartbeat.
     let policy = nc_core::policy::SharingPolicy {
         enabled: true,

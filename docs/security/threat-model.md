@@ -40,7 +40,7 @@ agent ─► (B7) engine API (127.0.0.1, mTLS) ─► Ncompute engine (WSL2 VM) 
 | # | Threat | Boundary | Mitigation | Status |
 |---|---|---|---|---|
 | T1 | Sandbox escape to host | B3 | OCI container inside the WSL2 VM (Windows) or a Linux namespace jail: `--cap-drop=ALL`, `no-new-privileges`, read-only rootfs, non-root UID, seccomp default profile, PID/CPU/memory limits, no Docker socket, no host mounts except the job workspace. Image allow-list. Linux: gVisor (`runsc`) or Kata runtime configurable for a VM-strength boundary | implemented + verified from inside the container (uid 65534, CapEff 0, NoNewPrivs 1, read-only root); gVisor/Kata runtimes not yet wired |
-| T2 | Host file exposure | B3 | workspace is a fresh per-job directory under the agent data dir. Inputs are materialized from CAS, never bind-mounted from user paths; inline input paths are validated (no `..`, absolute or backslash paths) | implemented (Phase 3) |
+| T2 | Host file exposure | B3 | Inputs are copied into per-job directories. The agent uses rooted directory handles for checkpoint, object and output files. Portable path validation rejects aliases and conflicting names. | implemented |
 | T3 | Network abuse from workload | B3 | `--network none` by default (verified). With the owner's `allow_network`, the job gets its own **internal** Docker network whose only way out is the agent's egress proxy (`ncompute/egress-proxy`, ADR-0015): HTTP(S) on ports 80/443 to public addresses only (private, loopback, link-local/metadata, CGNAT, multicast, ULA refused after resolution, connection to the checked address), optionally only the owner's allow-listed host names; raw TCP/UDP and DNS to the outside are impossible; jobs cannot reach each other | implemented, verified on Docker Desktop |
 | T4 | Resource exhaustion / overheating | B3 | cgroup limits; health engine admission control; emergency stop | implemented |
 | T5 | Device impersonation | B4 | mutual TLS 1.3. Peer SPKI fingerprint pinned to the value from the control plane for that DeviceId; only devices sharing a room are pinned; un-pinning closes live connections | implemented (Phase 2), tested: wrong fingerprint, unpinned client, revocation |
@@ -68,6 +68,8 @@ agent ─► (B7) engine API (127.0.0.1, mTLS) ─► Ncompute engine (WSL2 VM) 
 | T25 | A computer removed from a group (or a removed member's computers) keeps running the group's jobs, receiving their data and reporting results | B5 | every lease check (renew, complete, checkpoint, publish) also requires the device to be in the job's room; leaving a room ends the device's leases there, and the jobs are re-placed from their checkpoints | fixed 2026-11-24, tested |
 | T26 | A password or token reaches a log through debug output | B1/B8 | every API type carrying one prints it as `<hidden>`; logs scanned: no secrets | implemented, tested |
 | T27 | The MongoDB connection string (account copy) leaks and exposes every user's email and name | B8 | only the group host uses it; stored DPAPI-encrypted for the host owner's account, passed in the control plane's environment, never on a command line, in the repository, the installer or a log; documents carry no passwords, hashes, tokens or IP addresses; recommended: a database user limited to `ncompute`, an Atlas IP access list, rotating a password that was ever shared (ADR-0021) | implemented; credential custody residual |
+| T28 | An unassigned device reads job inputs or receives commands for a group it has left | B2 | Input access requires group membership and a live lease or active migration to that device. Object sources are scoped to the same group. Command delivery checks current membership. | implemented |
+| T29 | Workload output or unauthenticated requests exhaust the agent or host | B2/B3/B8 | Bound streamed log lines, rotate Docker logs, limit concurrent password work and device challenges, and remove expired credentials. | implemented |
 | T24 | The developer's update signing key leaks | release | key readable only by the developer's Windows account, password DPAPI-protected and decrypted only during builds, never committed; back it up offline. A leak lets the holder ship code to every installation: rotate by shipping a build with a new key | residual (key custody) |
 
 ## Residual risks (documented, accepted for now)
@@ -77,6 +79,11 @@ agent ─► (B7) engine API (127.0.0.1, mTLS) ─► Ncompute engine (WSL2 VM) 
   is the container. For mutually untrusted tenants on Linux workers, enable gVisor or Kata.
 - GPU isolation: a granted GPU is shared at the driver level. A workload can observe GPU
   memory contention. MIG partitioning is not available on consumer GPUs.
+- Peer CAS access uses a pinned peer identity and a content hash. The holder currently does not
+  check a per-job transfer grant. A peer that learns a hash may be able to fetch the associated bytes
+  from a holder with which it shares a group.
+- Writable job directories are host-backed. The scheduler reserves requested storage, while runtime
+  output limits bound the data saved to history. Per-container disk quotas for these mounts remain open.
 - A compromised control plane can still introduce a **new** device (new ID, its own key) into a
   room, and without strict mode a device trusts such a peer on first use. Strict mode closes this
   at the cost of verifying every peer by hand. It cannot swap the key of a device a peer already

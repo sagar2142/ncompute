@@ -74,7 +74,7 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Engine API over mutual TLS on 127.0.0.1 with per-start certificates | ✅ verified (client without certificate refused) |
 | GPU jobs through CDI in the engine | ✅ verified on Device A (PyTorch on the RTX 3050) |
 | Turning WSL on from the app (administrator prompt, possible restart) | ✅ implemented, checks Windows' answer, falls back to the Windows features on old builds, reports virtualization off in the firmware; ⏳ not yet exercised end to end on a machine without WSL (the friend's laptop needed WSL turned on by hand with the earlier build) |
-| Job images copied from peers, pinned by image id, verified before and after loading | ✅ |
+| Job images pinned by image id and verified before and after loading | ✅ the installer includes CPU Python for new groups and peers supply additional environments |
 | HTTPS control plane with its own key, pinned by join code; one-step join | ✅ (impostor key refused in tests) |
 | First-run onboarding, Home, Engine page, sharing switch and Stop everything in the top bar | ✅ |
 | Accounts: sign in / create account in the app, password change, sign-out (pauses sharing), session expiry handling, claiming device accounts (ADR-0019) | ✅ control plane integration-tested |

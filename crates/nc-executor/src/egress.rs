@@ -68,6 +68,11 @@ impl Sandbox {
     async fn ensure_proxy(&self, owner: &str, allow: &[String]) -> Result<String, ExecError> {
         let name = proxy_name(owner);
         let allow_env = format!("NC_EGRESS_ALLOW={}", allow.join(","));
+        let image = self.image_id(EGRESS_IMAGE).await.ok_or_else(|| {
+            ExecError::Unavailable(format!(
+                "egress proxy image {EGRESS_IMAGE} is not installed"
+            ))
+        })?;
         if let Ok(c) = self
             .docker
             .inspect_container(&name, None::<InspectContainerOptions>)
@@ -79,7 +84,7 @@ impl Sandbox {
                 .as_ref()
                 .and_then(|cfg| cfg.env.as_ref())
                 .is_some_and(|env| env.contains(&allow_env));
-            if running && same {
+            if running && same && c.image.as_deref() == Some(image.as_str()) {
                 return Ok(c.id.unwrap_or(name));
             }
             self.docker
@@ -91,11 +96,6 @@ impl Sandbox {
                     }),
                 )
                 .await?;
-        }
-        if !self.has_image(EGRESS_IMAGE).await {
-            return Err(ExecError::Unavailable(format!(
-                "egress proxy image {EGRESS_IMAGE} is not installed (needed for workloads with network access)"
-            )));
         }
         let labels = HashMap::from([
             (LABEL_MANAGED.to_string(), "true".to_string()),
@@ -122,7 +122,7 @@ impl Sandbox {
                     platform: None,
                 }),
                 Config {
-                    image: Some(EGRESS_IMAGE.to_string()),
+                    image: Some(image),
                     env: Some(vec![allow_env, format!("NC_EGRESS_PORT={EGRESS_PORT}")]),
                     labels: Some(labels),
                     user: Some(crate::SANDBOX_USER.into()),

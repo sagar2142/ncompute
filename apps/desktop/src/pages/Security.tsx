@@ -113,13 +113,13 @@ export function Security() {
               <KV
                 rows={[
                   ["Signed in as", status!.control_plane.signed_in_as],
-                  ["Group host", status!.control_plane.url?.replace(/^https?:\/\//, "")],
-                  ["Host key", status!.control_plane.url?.startsWith("https://") ? "pinned (from your join code)" : "not pinned"],
+                  ["Group host", status!.control_plane.local_host ? "This computer" : status!.control_plane.url?.replace(/^https?:\/\//, "")],
+                  ["Host key", status!.control_plane.local_host ? "pinned to this computer" : status!.control_plane.url?.startsWith("https://") ? "pinned (from your join code)" : "not pinned"],
                   ["Connection", status!.control_plane.connected ? `connected · last heartbeat ${ago(status!.control_plane.last_heartbeat_at)}` : "disconnected"],
                 ]}
               />
               {status!.control_plane.last_error && <Notice tone="warn">{status!.control_plane.last_error}</Notice>}
-              <p className="text-[11px] text-ink-3">This computer joined with a join code: the group host made an account for it whose random password, like its session key, stays encrypted on this computer (Windows protection for your user).</p>
+              {status!.control_plane.device_account && <p className="text-[11px] text-ink-3">This computer’s account uses a random password. Windows encrypts the password and session key for your user.</p>}
             </div>
           ) : (
             <Empty title="Not signed in" />

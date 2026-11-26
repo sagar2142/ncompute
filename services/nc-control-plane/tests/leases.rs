@@ -19,10 +19,15 @@ struct Ctx {
     device: nc_core::DeviceId,
     device_token: String,
     room: nc_core::RoomId,
+    job_workspaces: bool,
     _dir: tempfile::TempDir,
 }
 
 async fn setup(pool: sqlx::PgPool) -> Ctx {
+    setup_with_scheduler(pool, true).await
+}
+
+async fn setup_with_scheduler(pool: sqlx::PgPool, start_scheduler: bool) -> Ctx {
     let config = Config {
         lease_ttl: chrono::Duration::seconds(2),
         lease_grace: chrono::Duration::seconds(0),
@@ -36,7 +41,9 @@ async fn setup(pool: sqlx::PgPool) -> Ctx {
         ..Config::default()
     };
     let state = AppState::new(pool, config);
-    spawn_background(state.clone());
+    if start_scheduler {
+        spawn_background(state.clone());
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
@@ -152,6 +159,7 @@ async fn setup(pool: sqlx::PgPool) -> Ctx {
         device: reg.device_id,
         device_token: tok.token,
         room: room.id,
+        job_workspaces: false,
         _dir: dir,
     };
     heartbeat(&ctx).await;
@@ -182,6 +190,7 @@ async fn heartbeat_with(c: &Ctx, dropped: Vec<String>) -> HeartbeatResponse {
         policy,
         summary: TelemetrySummary {
             sandbox_available: true,
+            job_workspaces: c.job_workspaces,
             ..Default::default()
         },
         candidates: vec![],
@@ -562,6 +571,314 @@ async fn wait_group(c: &Ctx, id: nc_core::JobId, until: impl Fn(&JobView) -> boo
 
 fn done(result: serde_json::Value, exit_code: i64) -> serde_json::Value {
     json!({ "exit_code": exit_code, "oom_killed": false, "error": null, "result": result, "log_lines": [], "duration_ms": 5 })
+}
+
+#[tokio::test]
+async fn workspace_batch_preserves_files_results_and_retry_fences() {
+    use nc_api::workspace::{JobFileDownload, JobFiles, WorkspaceFiles};
+    use nc_core::job::JobState;
+
+    let Some(db) = TestDb::new("workspace").await else {
+        return;
+    };
+    let mut c = setup(db.pool.clone()).await;
+    let url = format!("{}/v1/rooms/{}/workspace-jobs", c.base, c.room);
+    let request_id = nc_core::JobId::new();
+    let mut body = job_spec("Image batch");
+    body["request_id"] = json!(request_id);
+    body["files"] =
+        json!({ "image.bin": B64.encode([0, 255, 42]), "other.bin": B64.encode([255]) });
+    body["spec"]["project"] = json!({ "entry": null });
+    body["spec"]["plan"] = json!({ "kind": "batch", "items": [
+        { "kind": "file", "path": "image.bin" }, { "kind": "file", "path": "other.bin" }
+    ] });
+    body["spec"]["partitions"] = json!(2);
+    body["spec"]["max_retries"] = json!(1);
+    body["spec"]["collect_outputs"] = json!(true);
+    let submit = |url: &str, body: &serde_json::Value| {
+        c.http.post(url).bearer_auth(&c.user).json(body).send()
+    };
+    let parent: JobView = submit(&url, &body)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(parent.id, request_id);
+    assert_eq!(parent.spec.project.unwrap().snapshot, Some(parent.id));
+    let repeat: JobView = submit(&url, &body)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(repeat.id, parent.id);
+    let children = parent.children;
+    assert_eq!(children.len(), 2);
+    assert_eq!(
+        children[0].state,
+        JobState::Pending,
+        "older agents cannot run a workspace job"
+    );
+    let first = children[0].id;
+    let second = children[1].id;
+
+    let device_files = format!("{}/v1/jobs/{first}/project-files", c.base);
+    assert_eq!(
+        c.http
+            .get(&device_files)
+            .bearer_auth(&c.device_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let outsider: SessionResponse = c.http.post(format!("{}/v1/accounts", c.base))
+        .json(&json!({ "email": "outsider@example.com", "password": "correct-horse-battery", "display_name": "Outside" }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let outside_device =
+        common::register_device(&c.http, &c.base, &outsider.token, "outside").await;
+    assert_eq!(
+        c.http
+            .get(&device_files)
+            .bearer_auth(&outside_device.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let user_files = |job| format!("{}/v1/jobs/{job}/files", c.base);
+    assert_eq!(
+        c.http
+            .get(user_files(first))
+            .bearer_auth(&outsider.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    c.job_workspaces = true;
+    heartbeat(&c).await;
+    let first_run = wait_holder(&c, first).await;
+    let snapshot: JobFiles = c
+        .http
+        .get(&device_files)
+        .bearer_auth(&c.device_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snapshot.decode().unwrap()["image.bin"], [0, 255, 42]);
+    assert_eq!(
+        first_run.spec.env["NC_BATCH_ITEM"],
+        r#"{"kind":"file","path":"image.bin"}"#
+    );
+    assert_eq!(
+        exec(&c, first, first_run.epoch.0, "start", json!({})).await,
+        200
+    );
+    assert_eq!(
+        exec(
+            &c,
+            first,
+            first_run.epoch.0,
+            "complete",
+            done(json!(null), 1)
+        )
+        .await,
+        200
+    );
+    let mut retry = job(&c, first).await;
+    for _ in 0..30 {
+        if retry.epoch.0 > first_run.epoch.0 && retry.lease_holder.is_some() {
+            break;
+        }
+        heartbeat(&c).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        retry = job(&c, first).await;
+    }
+    assert_eq!(retry.epoch.0, first_run.epoch.0 + 1);
+    assert_eq!(
+        exec(&c, first, retry.epoch.0, "start", json!({})).await,
+        200
+    );
+    assert_eq!(
+        exec(&c, first, retry.epoch.0, "complete", done(json!(null), 1)).await,
+        200
+    );
+    assert_eq!(job(&c, first).await.state, JobState::Failed);
+    assert_eq!(job(&c, parent.id).await.state, JobState::Running);
+    assert_eq!(
+        c.http
+            .get(&device_files)
+            .bearer_auth(&c.device_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    heartbeat(&c).await;
+    let second_run = wait_holder(&c, second).await;
+    assert_eq!(
+        exec(&c, second, second_run.epoch.0, "start", json!({})).await,
+        200
+    );
+    let mut completion = done(json!({ "bytes": 1 }), 0);
+    completion["outputs"] = json!({ "result.bin": B64.encode([255]) });
+    assert_eq!(
+        exec(
+            &c,
+            second,
+            second_run.epoch.0,
+            "complete",
+            completion.clone()
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        exec(&c, second, second_run.epoch.0, "complete", completion).await,
+        409
+    );
+    let settled = wait_group(&c, parent.id, |j| j.state.is_terminal()).await;
+    assert_eq!(settled.state, JobState::Failed);
+    assert_eq!(settled.result.unwrap()["items"][1]["result"]["bytes"], 1);
+    let output: JobFileDownload = c
+        .http
+        .get(format!("{}/output/0", user_files(second)))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(output.path, "result.bin");
+    assert_eq!(B64.decode(output.data).unwrap(), [255]);
+
+    body.as_object_mut().unwrap().remove("files");
+    body["request_id"] = json!(nc_core::JobId::new());
+    body["spec"]["project"]["snapshot"] = json!(parent.id);
+    body["spec"]["name"] = json!("Image batch rerun");
+    let other_room: RoomView = c
+        .http
+        .post(format!("{}/v1/rooms", c.base))
+        .bearer_auth(&c.user)
+        .json(&json!({ "name": "other" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut unrelated = job_spec("Invalid cross-group object input");
+    unrelated["spec"]["objects"] = json!([{ "scope": parent.id, "name": "test-data" }]);
+    let other_jobs = format!("{}/v1/rooms/{}/jobs", c.base, other_room.id);
+    assert_eq!(submit(&other_jobs, &unrelated).await.unwrap().status(), 400);
+    assert_eq!(
+        submit(
+            &format!("{}/v1/rooms/{}/workspace-jobs", c.base, other_room.id),
+            &body
+        )
+        .await
+        .unwrap()
+        .status(),
+        404
+    );
+    let rerun: JobView = submit(&url, &body)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let files: WorkspaceFiles = c
+        .http
+        .get(user_files(rerun.id))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(files.project.len(), 2);
+    let history = format!("{}/v1/rooms/{}/job-history?limit=1", c.base, c.room);
+    let recent: Vec<JobHistoryItem> = c
+        .http
+        .get(&history)
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recent[0].id, rerun.id);
+    assert_eq!(recent[0].plan_kind.as_deref(), Some("batch"));
+    let older: Vec<JobHistoryItem> = c
+        .http
+        .get(format!("{history}&before={}", rerun.id))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(older[0].id, parent.id);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn elapsed_lease_cannot_commit_before_the_reaper_runs() {
+    use nc_core::job::JobState;
+    let Some(db) = TestDb::new("elapsed_lease").await else {
+        return;
+    };
+    let c = setup_with_scheduler(db.pool.clone(), false).await;
+    let j = submit(&c, "Expired lease").await;
+    assert_eq!(j.lease_holder, Some(c.device));
+    assert_eq!(exec(&c, j.id, j.epoch.0, "start", json!({})).await, 200);
+    sqlx::query(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 minute' WHERE id = $1",
+    )
+    .bind(j.id.0)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(exec(&c, j.id, j.epoch.0, "renew", json!({})).await, 409);
+    assert_eq!(
+        exec(&c, j.id, j.epoch.0, "complete", done(json!({}), 0)).await,
+        409
+    );
+    assert_eq!(job(&c, j.id).await.state, JobState::Running);
+    db.drop().await;
 }
 
 #[tokio::test]

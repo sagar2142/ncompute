@@ -73,3 +73,19 @@ def test_refuses_over_a_real_socket():
     reply, reply2 = asyncio.run(run())
     assert reply.startswith(b"HTTP/1.1 403") and b"non-public" in reply
     assert reply2.startswith(b"HTTP/1.1 403")
+
+
+def test_invalid_http_port_returns_bad_request():
+    async def run():
+        proxy = e.Proxy([], PORTS, 8)
+        server = await asyncio.start_server(proxy.handle, "127.0.0.1", 0)
+        async with server:
+            r, w = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
+            try:
+                w.write(b"GET http://example.com:invalid/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                await w.drain()
+                return await asyncio.wait_for(r.read(), 2)
+            finally:
+                w.close()
+
+    assert asyncio.run(run()).startswith(b"HTTP/1.1 400")

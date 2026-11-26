@@ -4,6 +4,51 @@
 use serde::{Deserialize, Serialize};
 
 pub const PREFIX: &str = "##NC ";
+const MAX_LINE_BYTES: usize = 16 * 1024;
+
+/// Bounds memory before a newline arrives. An oversized line stays ordinary output even
+/// if its retained prefix happens to look like a protocol event.
+#[derive(Default)]
+pub(crate) struct LogLines {
+    pending: Vec<u8>,
+    truncated: bool,
+}
+
+impl LogLines {
+    pub fn push(&mut self, bytes: &[u8], stderr: bool, mut emit: impl FnMut(TaskEvent)) {
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            let (part, ended) = match part.strip_suffix(b"\n") {
+                Some(line) => (line, true),
+                None => (part, false),
+            };
+            let kept = part.len().min(MAX_LINE_BYTES - self.pending.len());
+            self.pending.extend_from_slice(&part[..kept]);
+            self.truncated |= kept < part.len();
+            if ended {
+                emit(self.finish(stderr));
+            }
+        }
+    }
+
+    pub fn remaining(&mut self, stderr: bool) -> Option<TaskEvent> {
+        (!self.pending.is_empty()).then(|| self.finish(stderr))
+    }
+
+    fn finish(&mut self, stderr: bool) -> TaskEvent {
+        let line = String::from_utf8_lossy(&self.pending);
+        let event = if self.truncated {
+            TaskEvent::Output {
+                stderr,
+                line: truncate(line.into_owned(), 4096),
+            }
+        } else {
+            parse_line(&line, stderr)
+        };
+        self.pending.clear();
+        self.truncated = false;
+        event
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -145,5 +190,26 @@ mod tests {
         } else {
             panic!("expected output");
         }
+    }
+
+    #[test]
+    fn framer_bounds_incomplete_lines_and_preserves_the_next_event() {
+        let mut lines = LogLines::default();
+        let mut events = Vec::new();
+        let event = br#"##NC {"event":"checkpoint_ready"}"#;
+        lines.push(event, false, |e| events.push(e));
+        for _ in 0..4 {
+            lines.push(&[b' '; MAX_LINE_BYTES], false, |e| events.push(e));
+        }
+        assert!(events.is_empty());
+        assert_eq!(lines.pending.len(), MAX_LINE_BYTES);
+        lines.push(b"\n", false, |e| events.push(e));
+        lines.push(event, false, |e| events.push(e));
+        lines.push(b"\n", false, |e| events.push(e));
+        assert!(matches!(events[0], TaskEvent::Output { stderr: false, .. }));
+        assert!(matches!(
+            events[1],
+            TaskEvent::Workload(WorkloadEvent::CheckpointReady {})
+        ));
     }
 }

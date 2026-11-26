@@ -21,6 +21,8 @@ pub const MAX_FAILS_PER_ADDRESS: usize = 20;
 /// New accounts from one address per hour.
 pub const SIGNUP_WINDOW: Duration = Duration::from_secs(60 * 60);
 pub const MAX_SIGNUPS_PER_ADDRESS: usize = 10;
+const CHALLENGE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_CHALLENGES_PER_ADDRESS: usize = 120;
 /// Bound on remembered keys (memory stays small under a flood of distinct emails).
 const MAX_KEYS: usize = 50_000;
 
@@ -40,6 +42,7 @@ struct Inner {
     by_account: HashMap<String, Vec<Instant>>,
     by_address: HashMap<IpAddr, Vec<Instant>>,
     signups: HashMap<IpAddr, Vec<Instant>>,
+    challenges: HashMap<IpAddr, Vec<Instant>>,
 }
 
 /// Seconds until the oldest event leaves the window, when `events` reached `max`.
@@ -78,6 +81,24 @@ fn record<K: std::hash::Hash + Eq>(
 }
 
 impl Limits {
+    pub fn take_challenge(&self, address: Option<IpAddr>) -> Result<(), Duration> {
+        let Some(ip) = address else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(wait) = blocked(
+            g.challenges.get(&ip),
+            MAX_CHALLENGES_PER_ADDRESS,
+            CHALLENGE_WINDOW,
+            now,
+        ) {
+            return Err(wait);
+        }
+        record(&mut g.challenges, ip, CHALLENGE_WINDOW, now);
+        Ok(())
+    }
+
     /// `Err(retry_after)` while the account or the address is locked.
     pub fn check_login(&self, account: &str, address: Option<IpAddr>) -> Result<(), Duration> {
         let now = Instant::now();

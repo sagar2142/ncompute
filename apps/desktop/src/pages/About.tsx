@@ -6,6 +6,7 @@ import { bytes } from "../lib/format";
 import { usePoll, useAgent } from "../lib/store";
 import { useUpdates, type UpdateInfo } from "../lib/updates";
 import { UPDATED_KEY } from "../components/UpdateNotice";
+import { TraySettings } from "../components/Tray";
 
 /** Version, where updates come from, and the update itself. */
 export function About() {
@@ -70,6 +71,7 @@ export function About() {
               ]}
             />
           </Card>
+          <TraySettings />
           <Card title="How updates stay safe">
             <ul className="flex flex-col gap-3 text-xs leading-relaxed text-ink-2">
               <li className="flex gap-2.5">

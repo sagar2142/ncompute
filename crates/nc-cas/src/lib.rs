@@ -16,12 +16,17 @@
 //!   before the grace period: every dedup hit refreshes the object's mtime, so a chunk that
 //!   a new checkpoint is reusing is never swept from under it.
 
-use nc_core::Hash32;
+pub mod files;
+
+use nc_core::{
+    Hash32,
+    workspace::{validate_path, validate_paths},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -55,7 +60,7 @@ pub enum Compression {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
-    /// Relative, `/`-separated path. Validated on materialize (no `..`, not absolute).
+    /// Portable relative path using `/` separators.
     pub path: String,
     pub size: u64,
     pub chunks: Vec<Hash32>,
@@ -116,17 +121,24 @@ impl Manifest {
     pub fn from_bytes(b: &[u8]) -> Result<Self, CasError> {
         let m: Manifest =
             serde_json::from_slice(b).map_err(|e| CasError::InvalidManifest(e.to_string()))?;
-        if m.format != "nc-manifest/1" {
+        m.validate()?;
+        Ok(m)
+    }
+
+    fn validate(&self) -> Result<(), CasError> {
+        if self.format != "nc-manifest/1" {
             return Err(CasError::InvalidManifest(format!(
                 "unknown format {}",
-                m.format
+                self.format
             )));
         }
-        for f in &m.files {
-            safe_rel_path(&f.path)
-                .ok_or_else(|| CasError::InvalidManifest(format!("unsafe path {:?}", f.path)))?;
-        }
-        Ok(m)
+        validate_paths(self.files.iter().map(|f| f.path.as_str()))
+            .map_err(CasError::InvalidManifest)?;
+        self.files
+            .iter()
+            .try_fold(0u64, |total, file| total.checked_add(file.size))
+            .ok_or_else(|| CasError::InvalidManifest("total size overflow".into()))?;
+        Ok(())
     }
 }
 
@@ -139,16 +151,6 @@ pub struct IngestStats {
     /// Chunks that were not already present (actually written).
     pub new_chunks: u64,
     pub new_stored_bytes: u64,
-}
-
-fn safe_rel_path(p: &str) -> Option<PathBuf> {
-    if p.is_empty() || p.contains('\\') {
-        return None;
-    }
-    let pb = PathBuf::from(p);
-    pb.components()
-        .all(|c| matches!(c, Component::Normal(_)))
-        .then_some(pb)
 }
 
 /// Result of one [`Cas::gc`] pass.
@@ -349,14 +351,23 @@ impl Cas {
         dir: &Path,
         meta: serde_json::Value,
     ) -> Result<(Manifest, IngestStats), CasError> {
+        self.ingest_open_dir(&files::open_root(dir)?, meta)
+    }
+
+    pub fn ingest_open_dir(
+        &self,
+        dir: &files::Dir,
+        meta: serde_json::Value,
+    ) -> Result<(Manifest, IngestStats), CasError> {
         let _g = self.shared();
         let mut files = Vec::new();
-        collect_files(dir, dir, &mut files)?;
+        collect_files(dir, "", &mut files)?;
+        validate_paths(files.iter().map(String::as_str)).map_err(CasError::InvalidManifest)?;
         files.sort();
         let mut stats = IngestStats::default();
         let mut entries = Vec::with_capacity(files.len());
         for rel in files {
-            let f = fs::File::open(dir.join(&rel))?;
+            let f = files::open_regular(dir, &rel)?;
             let mut chunks = Vec::new();
             let mut size = 0u64;
             for c in fastcdc::v2020::StreamCDC::new(f, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
@@ -561,16 +572,30 @@ impl Cas {
     /// Write the tree into `dest` (which must not escape; paths validated). Verifies chunks.
     pub fn materialize(&self, m: &Manifest, dest: &Path) -> Result<(), CasError> {
         fs::create_dir_all(dest)?;
+        self.materialize_into(m, &files::open_root(dest)?)
+    }
+
+    pub fn materialize_into(&self, m: &Manifest, dest: &files::Dir) -> Result<(), CasError> {
+        m.validate()?;
         for f in &m.files {
-            let rel = safe_rel_path(&f.path)
-                .ok_or_else(|| CasError::InvalidManifest(format!("unsafe path {:?}", f.path)))?;
-            let target = dest.join(rel);
-            if let Some(p) = target.parent() {
-                fs::create_dir_all(p)?;
+            let target = Path::new(&f.path);
+            if let Some(p) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+                dest.create_dir_all(p)?;
             }
-            let mut out = fs::File::create(&target)?;
+            let mut out = files::create_regular(dest, target)?;
+            let mut remaining = f.size;
             for h in &f.chunks {
-                out.write_all(&self.get_chunk(h)?)?;
+                let chunk = self.get_chunk(h)?;
+                remaining = remaining.checked_sub(chunk.len() as u64).ok_or_else(|| {
+                    CasError::InvalidManifest(format!("{}: file exceeds declared size", f.path))
+                })?;
+                out.write_all(&chunk)?;
+            }
+            if remaining != 0 {
+                return Err(CasError::InvalidManifest(format!(
+                    "{}: file is shorter than declared",
+                    f.path
+                )));
             }
             out.sync_all()?;
         }
@@ -582,25 +607,29 @@ impl Cas {
     }
 }
 
-fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), CasError> {
-    for e in fs::read_dir(dir)? {
+fn collect_files(dir: &files::Dir, base: &str, out: &mut Vec<String>) -> Result<(), CasError> {
+    use files::DirExt;
+    for e in dir.entries()? {
         let e = e?;
         let ft = e.file_type()?;
-        let p = e.path();
-        if ft.is_dir() {
-            collect_files(base, &p, out)?;
-        } else if ft.is_file() {
-            let rel = p
-                .strip_prefix(base)
-                .map_err(|e| CasError::Chunking(e.to_string()))?;
-            let s = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            out.push(s);
+        if !ft.is_dir() && !ft.is_file() {
+            continue;
         }
-        // Symlinks and special files are ignored: never follow links out of the tree.
+        let name = e
+            .file_name()
+            .into_string()
+            .map_err(|_| CasError::InvalidManifest("filename is not UTF-8".into()))?;
+        let rel = if base.is_empty() {
+            name.clone()
+        } else {
+            format!("{base}/{name}")
+        };
+        validate_path(&rel).map_err(CasError::InvalidManifest)?;
+        if ft.is_dir() {
+            collect_files(&dir.open_dir_nofollow(&name)?, &rel, out)?;
+        } else {
+            out.push(rel);
+        }
     }
     Ok(())
 }

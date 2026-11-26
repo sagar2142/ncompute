@@ -81,8 +81,10 @@ def decide(host: str, port: int, addrs: list[str], allow: list[str], ports: set[
 
 def split_host_port(target: str, default_port: int) -> tuple[str, int]:
     if target.startswith("["):  # [v6]:port
-        host, _, rest = target[1:].partition("]")
-        port = int(rest[1:]) if rest.startswith(":") else default_port
+        host, bracket, rest = target[1:].partition("]")
+        if not bracket or (rest and not rest.startswith(":")):
+            raise ValueError("invalid IPv6 authority")
+        port = int(rest[1:]) if rest else default_port
         return host, port
     if target.count(":") == 1:
         host, port = target.rsplit(":", 1)
@@ -158,6 +160,8 @@ class Proxy:
             try:
                 await self._handle(r, w)
             except (ConnectionError, OSError, asyncio.TimeoutError):
+                pass
+            finally:
                 w.close()
 
     async def _handle(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
@@ -180,11 +184,17 @@ class Proxy:
                 return
             rest_head = b""
         else:
-            u = urlsplit(target)
-            if u.scheme != "http" or not u.hostname:
+            try:
+                u = urlsplit(target)
+                host = u.hostname
+                explicit_port = u.port
+                port = explicit_port if explicit_port is not None else 80
+            except ValueError:
+                await refuse(w, 400, "invalid destination URL")
+                return
+            if u.scheme != "http" or not host or u.username is not None or u.password is not None:
                 await refuse(w, 400, "only absolute http:// URLs or CONNECT are proxied")
                 return
-            host, port = u.hostname, u.port or 80
             path = (u.path or "/") + (f"?{u.query}" if u.query else "")
             headers = [
                 h for h in lines[1:]
@@ -195,7 +205,7 @@ class Proxy:
                 + "\r\n\r\n"
             ).encode("latin-1")
 
-        addrs = await resolve(host, port)
+        addrs = await asyncio.wait_for(resolve(host, port), CONNECT_TIMEOUT_S)
         ok, reason, addr = decide(host, port, addrs, self.allow, self.ports)
         log(event="egress", method=method.upper(), host=host, port=port, allowed=ok, reason=reason)
         if not ok:
@@ -206,13 +216,16 @@ class Proxy:
         except (OSError, asyncio.TimeoutError) as e:
             await refuse(w, 502, f"cannot reach {host}:{port}: {e}")
             return
-        if rest_head:
-            uw.write(rest_head)
-            await uw.drain()
-        else:
-            w.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            await w.drain()
-        await asyncio.gather(pipe(r, uw), pipe(ur, w))
+        try:
+            if rest_head:
+                uw.write(rest_head)
+                await uw.drain()
+            else:
+                w.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                await w.drain()
+            await asyncio.gather(pipe(r, uw), pipe(ur, w))
+        finally:
+            uw.close()
 
 
 async def main() -> None:

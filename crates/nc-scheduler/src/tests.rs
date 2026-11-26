@@ -33,6 +33,7 @@ fn candidate(name: &str) -> Candidate {
             gpus: vec![],
         },
         sandbox_available: true,
+        job_workspaces: true,
         image_cached: Some(true),
         on_battery: false,
         link: None,
@@ -71,6 +72,9 @@ fn spec() -> JobSpec {
         reduce: false,
         objects: vec![],
         inline_files: BTreeMap::new(),
+        project: None,
+        plan: None,
+        collect_outputs: false,
     }
 }
 

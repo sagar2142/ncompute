@@ -59,6 +59,9 @@ pub struct ControlPlaneStatus {
     /// or creating an account then needs no join code.
     #[serde(default)]
     pub account_server: Option<String>,
+    /// This computer owns and runs the control plane it is connected to.
+    #[serde(default)]
+    pub local_host: bool,
 }
 
 /// Sign in or create an account (ADR-0019). The group host is the one in `join_code`, or

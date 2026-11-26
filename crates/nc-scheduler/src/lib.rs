@@ -56,6 +56,7 @@ pub struct Candidate {
     /// Capacity with `reserved` = resources of work already granted to this device.
     pub capacity: CapacityView,
     pub sandbox_available: bool,
+    pub job_workspaces: bool,
     pub image_cached: Option<bool>,
     pub on_battery: bool,
     /// Measured link from the job's data (its checkpoint holders) to this device, as
@@ -185,6 +186,9 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
     }
     if !c.sandbox_available {
         why.push("sandbox runtime (Docker) unavailable".into());
+    }
+    if (spec.project.is_some() || spec.collect_outputs) && !c.job_workspaces {
+        why.push("update this computer to use job workspaces".into());
     }
     if !c.health.admits_new_work() {
         why.push(format!("health {}", c.health));

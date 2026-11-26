@@ -1,4 +1,5 @@
 import type { AccountAuthRequest, AccountAuthResponse, AuditEntry, DeviceView, EngineView, ImageView, JoinCodeResponse, HardwareInventory, JobSpec, JobView, LocalTask, MigrationView, Notification, PeersResponse, PeerTrustResponse, RebalanceDecisionView, RoomView, SharingPolicy, StatusResponse, StoreStatus, TelemetryLatest, TelemetrySample } from "./types";
+import type { JobFileKind, JobHistoryItem, WorkspaceFiles } from "./types";
 
 export class AgentError extends Error {
   constructor(
@@ -11,6 +12,19 @@ export class AgentError extends Error {
 }
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+const previewToken = (() => {
+  if (!import.meta.env.DEV || inTauri || typeof window === "undefined") return null;
+  const token = new URLSearchParams(window.location.hash.slice(1)).get("agent-token");
+  try {
+    if (token) {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      sessionStorage.setItem("nc-dev-preview-token", token);
+    }
+    return sessionStorage.getItem("nc-dev-preview-token");
+  } catch {
+    return token;
+  }
+})();
 
 /**
  * All calls go to the LOCAL agent. Inside Tauri, the Rust side adds the agent token
@@ -26,9 +40,12 @@ async function call<T>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, 
       throw new AgentError(err.code ?? "ERROR", err.message ?? String(e), err.status);
     }
   }
+  const headers = new Headers();
+  if (previewToken) headers.set("x-ncompute-preview-token", previewToken);
+  if (body !== undefined) headers.set("content-type", "application/json");
   const r = await fetch(`/agent${path}`, {
     method,
-    headers: body !== undefined ? { "content-type": "application/json" } : undefined,
+    headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   if (r.status === 204) return undefined as T;
@@ -67,6 +84,13 @@ export const api = {
   jobs: (roomId: string) => call<JobView[]>("GET", `/v1/rooms/${roomId}/jobs`),
   job: (id: string) => call<JobView>("GET", `/v1/jobs/${id}`),
   submitJob: (roomId: string, spec: JobSpec) => call<JobView>("POST", `/v1/rooms/${roomId}/jobs`, spec),
+  submitWorkspace: (roomId: string, spec: JobSpec, files: Record<string, string>, request_id: string) =>
+    call<JobView>("POST", `/v1/rooms/${roomId}/workspace-jobs`, { spec, files, request_id }),
+  jobHistory: (roomId: string, before?: string) =>
+    call<JobHistoryItem[]>("GET", `/v1/rooms/${roomId}/job-history?limit=31${before ? `&before=${before}` : ""}`),
+  workspaceFiles: (jobId: string) => call<WorkspaceFiles>("GET", `/v1/jobs/${jobId}/files`),
+  workspaceDownload: (jobId: string, kind: JobFileKind, index: number) =>
+    call<{ path: string; data: string }>("GET", `/v1/jobs/${jobId}/files/${kind}/${index}`),
   cancelJob: (id: string) => call<JobView>("POST", `/v1/jobs/${id}/cancel`),
   localTasks: () => call<LocalTask[]>("GET", "/v1/workloads/local"),
   migrate: (jobId: string, dest: string | null) => call<MigrationView>("POST", `/v1/jobs/${jobId}/migrate`, { dest_device: dest, reason: "manual (desktop)" }),
@@ -82,6 +106,8 @@ export const api = {
   removeEngine: () => call<{ removed: boolean; stopped_workloads: number }>("POST", "/v1/engine/remove"),
   images: () => call<ImageView[]>("GET", "/v1/images"),
   joinWithCode: (join_code: string, display_name: string, share_gpu: boolean) => call<RoomView>("POST", "/v1/onboard/join", { join_code, display_name, share_gpu }),
+  hostGroup: (group_name: string, display_name: string) => call<JoinCodeResponse>("POST", "/v1/onboard/host", { group_name, display_name }),
+  resumeHost: () => call<void>("POST", "/v1/onboard/resume-host"),
   joinCode: (roomId: string) => call<JoinCodeResponse>("POST", `/v1/rooms/${roomId}/join-code`),
 };
 

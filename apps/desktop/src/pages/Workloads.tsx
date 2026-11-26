@@ -1,22 +1,11 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { Button, Card, cx, Empty, Field, Grid, inputClass, KV, Notice, Page } from "../components/ui";
+import { useState } from "react";
+import { Button, Card, cx, Empty, Grid, inputClass, KV, Notice, Page } from "../components/ui";
 import { AgentError, api } from "../lib/api";
 import { ago, bytes, duration, shortId } from "../lib/format";
 import { useAgent, usePoll } from "../lib/store";
-import type { ExecutionMode, JobSpec, JobState, JobView, RoomView } from "../lib/types";
-
-const SAMPLE = `import ncompute, hashlib
-
-n = 2_000_000
-h = hashlib.sha256()
-for i in range(n):
-    h.update(i.to_bytes(8, "little"))
-    if i % 200_000 == 0:
-        ncompute.progress(i / n, step=i)
-
-ncompute.progress(1.0)
-ncompute.result({"sha256": h.hexdigest(), "n": n})
-`;
+import type { JobHistoryItem, JobState, JobView, RoomView } from "../lib/types";
+import { JobComposer } from "./JobComposer";
+import { JobFilesPanel, PlanResults, ResultDownload } from "./JobWorkspaceDetail";
 
 const TERMINAL: JobState[] = ["SUCCEEDED", "FAILED", "CANCELLED"];
 
@@ -56,10 +45,33 @@ export function Workloads({ go }: { go: (p: string) => void }) {
   const rooms = usePoll(() => (signedIn ? api.rooms() : Promise.resolve([] as RoomView[])), 15000, [signedIn]);
   const [roomId, setRoomId] = useState<string | null>(null);
   const room = rooms.data?.find((r) => r.id === roomId) ?? rooms.data?.[0];
-  const jobs = usePoll(() => (room ? api.jobs(room.id) : Promise.resolve([] as JobView[])), 2000, [room?.id]);
+  const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
+  const before = cursors.at(-1);
+  const jobs = usePoll(async () => {
+    const context = { roomId: room?.id, before };
+    if (!room) return { ...context, entries: [] as JobHistoryItem[], older: false };
+    try {
+      const entries = await api.jobHistory(room.id, before);
+      return { ...context, entries: entries.slice(0, 30), older: entries.length > 30 };
+    } catch (e) {
+      if (!(e instanceof AgentError && e.status === 404)) throw e;
+      const entries = (await api.jobs(room.id)).filter(job => !job.parent_id).map(job => ({
+        ...job, device_name: job.lease_holder_name ?? job.executions.at(-1)?.device_name ?? null,
+        partitions: job.spec.partitions, plan_kind: job.spec.plan?.kind ?? null,
+      }));
+      return { ...context, entries, older: false };
+    }
+  }, 2000, [room?.id, before]);
   const local = usePoll(() => api.localTasks(), 2000);
   const [selected, setSelected] = useState<string | null>(null);
-  const sel = jobs.data?.find((j) => j.id === selected) ?? null;
+  const detail = usePoll(() => selected ? api.job(selected) : Promise.resolve(null), 2000, [selected]);
+  const sel = detail.data && detail.data.id === selected && detail.data.room_id === room?.id ? detail.data : null;
+  const [replay, setReplay] = useState<JobView | null>(null);
+  const [composerKey, setComposerKey] = useState(0);
+  const [parent, setParent] = useState<string | null>(null);
+  const currentHistory = jobs.data?.roomId === room?.id && jobs.data?.before === before ? jobs.data : null;
+  const entries = currentHistory?.entries ?? [];
+  const canSubmit = room && room.my_role !== "viewer";
 
   if (!signedIn) {
     return (
@@ -82,7 +94,13 @@ export function Workloads({ go }: { go: (p: string) => void }) {
       subtitle="Jobs run in isolated containers on computers shared into the room: no host files, no network unless allowed, owner limits enforced."
       actions={
         rooms.data && rooms.data.length > 1 ? (
-          <select className={inputClass} value={room?.id} onChange={(e) => setRoomId(e.target.value)}>
+          <select className={inputClass} aria-label="Group" value={room?.id} onChange={(e) => {
+            setRoomId(e.target.value);
+            setSelected(null);
+            setParent(null);
+            setReplay(null);
+            setCursors([undefined]);
+          }}>
             {rooms.data.map((r) => (
               <option key={r.id} value={r.id}>{r.name}</option>
             ))}
@@ -91,7 +109,9 @@ export function Workloads({ go }: { go: (p: string) => void }) {
       }
     >
       <Grid cols={2}>
-        {room && <SubmitForm room={room} onSubmitted={(id) => { setSelected(id); jobs.refresh(); }} />}
+        {canSubmit && <div id="job-composer"><JobComposer key={`${room.id}/${composerKey}`} room={room} replay={replay}
+          onCancel={() => { setReplay(null); setComposerKey(k => k + 1); }}
+          onSubmitted={id => { setSelected(id); setParent(null); setCursors([undefined]); jobs.refresh(); }} /></div>}
         <Card title="Running on this computer" aside={<span>{local.data?.length ?? 0} active</span>}>
           {!local.data?.length ? (
             <p className="text-xs text-ink-2">Nothing from other members is running here right now. Your sharing limits decide what may run.</p>
@@ -112,10 +132,15 @@ export function Workloads({ go }: { go: (p: string) => void }) {
         </Card>
       </Grid>
 
-      <Card title={`Jobs in ${room?.name ?? "…"}`} pad={false}>
+      <Card title={`Job history in ${room?.name ?? "…"}`} pad={false} aside={<div className="flex gap-1">
+        <Button variant="ghost" disabled={cursors.length < 2} onClick={() => setCursors(p => p.slice(0, -1))}>Newer</Button>
+        <Button variant="ghost" disabled={!currentHistory?.older} onClick={() => setCursors(p => [...p, entries.at(-1)?.id])}>Older</Button>
+      </div>}>
         {jobs.error && <div className="p-4"><Notice tone="error">{jobs.error.message}</Notice></div>}
-        {!jobs.data?.length ? (
-          <div className="p-4"><Empty title="No jobs yet">Submit one above. The scheduler explains where it runs and why.</Empty></div>
+        {!currentHistory && !jobs.error ? (
+          <div className="p-4 text-xs text-ink-2">Loading jobs…</div>
+        ) : !entries.length ? (
+          <div className="p-4"><Empty title={before ? "No older jobs" : "No jobs yet"} /></div>
         ) : (
           <table className="w-full text-[13px]">
             <thead className="bg-surface-2 text-left text-xs text-ink-2">
@@ -129,16 +154,16 @@ export function Workloads({ go }: { go: (p: string) => void }) {
               </tr>
             </thead>
             <tbody>
-              {jobs.data.filter((j) => !j.parent_id).map((j) => (
-                <tr key={j.id} onClick={() => setSelected(j.id)} className={cx("cursor-pointer border-t border-line hover:bg-surface-2", selected === j.id && "bg-surface-2")}>
+              {entries.map((j) => (
+                <tr key={j.id} className={cx("border-t border-line hover:bg-surface-2", selected === j.id && "bg-surface-2")}>
                   <td className="px-4 py-2">
-                    <div className="text-ink">{j.name}{j.kind === "group" && <span className="ml-1.5 rounded border border-line-strong px-1 text-[10px] text-ink-2">{j.children?.filter((c) => c.kind === "partition").length} partitions</span>}</div>
+                    <button type="button" className="text-left text-ink hover:underline" onClick={() => { setSelected(j.id); setParent(null); }}>{j.name}</button>
+                    {j.partitions && <span className="ml-1.5 text-[11px] text-ink-2">{j.partitions} {j.plan_kind === "sweep" ? "trials" : j.plan_kind === "batch" ? "items" : "partitions"}</span>}
                     <div className="font-mono text-[11px] text-ink-3">{shortId(j.id)}</div>
                   </td>
                   <td className="px-4 py-2"><JobChip state={j.state} /></td>
                   <td className="px-4 py-2 text-ink-2">
-                    {j.lease_holder_name ??
-                      (j.waiting_reason && !TERMINAL.includes(j.state) ? <span className="text-xs">{j.waiting_reason}</span> : (j.executions.at(-1)?.device_name ?? "—"))}
+                    {j.waiting_reason && !TERMINAL.includes(j.state) ? <span className="text-xs">{j.waiting_reason}</span> : j.device_name ?? "—"}
                   </td>
                   <td className="w-[180px] px-4 py-2">{j.progress ? <ProgressBar fraction={j.progress.fraction} /> : <span className="text-xs text-ink-3">—</span>}</td>
                   <td className="num px-4 py-2 text-right text-ink-2">{j.epoch}</td>
@@ -150,114 +175,27 @@ export function Workloads({ go }: { go: (p: string) => void }) {
         )}
       </Card>
 
-      {sel && <JobDetail job={sel} onChanged={jobs.refresh} />}
+      {selected && detail.error && <Notice tone="error">{detail.error.message}</Notice>}
+      {parent && <div><Button variant="ghost" onClick={() => { setSelected(parent); setParent(null); }}>Back to group result</Button></div>}
+      {sel && <JobDetail key={sel.id} job={sel}
+        onChanged={() => { jobs.refresh(); detail.refresh(); }}
+        onRerun={canSubmit ? () => { setReplay(sel); setComposerKey(k => k + 1); requestAnimationFrame(() => document.getElementById("job-composer")?.scrollIntoView({ block: "start" })); } : undefined}
+        onStage={id => { setSelected(id); setParent(sel.id); }} />}
     </Page>
   );
 }
 
-function SubmitForm({ room, onSubmitted }: { room: RoomView; onSubmitted: (id: string) => void }) {
-  const [name, setName] = useState("sha256-batch");
-  const [script, setScript] = useState(SAMPLE);
-  const [cores, setCores] = useState(1);
-  const [memMiB, setMemMiB] = useState(512);
-  const [mode, setMode] = useState<ExecutionMode>("AUTO");
-  const [pin, setPin] = useState("");
-  const [estimate, setEstimate] = useState(60);
-  const [retries, setRetries] = useState(2);
-  const [parts, setParts] = useState(1);
-  const [reduce, setReduce] = useState(false);
+function JobDetail({ job, onChanged, onRerun, onStage }: { job: JobView; onChanged: () => void; onRerun?: () => void; onStage: (id: string) => void }) {
   const [err, setErr] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setErr(null);
-    const spec: JobSpec = {
-      name,
-      image: "ncompute/worker-python:3.12-cpu",
-      command: [],
-      env: {},
-      resources: { cpu_millicores: Math.round(cores * 1000), memory_bytes: memMiB * 2 ** 20, storage_bytes: 0, gpu: null },
-      checkpoint: { adapter: "none", interval_seconds: null, replicas: 2 },
-      inputs: [],
-      mode: parts > 1 ? "DISTRIBUTED" : mode,
-      placement: { prefer_device: null, avoid_devices: [], pin_device: pin || null },
-      estimate: { class: "cpu-batch", reference_runtime_s: estimate, work_units: null, long_running: false },
-      max_retries: retries,
-      network: false,
-      partitions: parts > 1 ? parts : null,
-      reduce: parts > 1 && reduce,
-      inline_files: { "main.py": script },
-    };
-    try {
-      const j = await api.submitJob(room.id, spec);
-      onSubmitted(j.id);
-    } catch (e2) {
-      setErr(e2 instanceof AgentError ? e2.message : String(e2));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Card title="Submit a job">
-      <form onSubmit={submit} className="flex flex-col gap-3">
-        <div className="grid grid-cols-2 gap-3">
-          <Field label="Name"><input className={inputClass} value={name} onChange={(e) => setName(e.target.value)} required maxLength={120} /></Field>
-          <Field label="Image"><input className={`${inputClass} font-mono text-xs`} value="ncompute/worker-python:3.12-cpu" readOnly /></Field>
-        </div>
-        <Field label="main.py" hint="Runs as an unprivileged user in a read-only container with no network. Use ncompute.progress() and ncompute.result().">
-          <textarea className={`${inputClass} h-40 py-1.5 font-mono text-xs leading-relaxed`} value={script} onChange={(e) => setScript(e.target.value)} spellCheck={false} />
-        </Field>
-        <div className="grid grid-cols-4 gap-3">
-          <Field label="CPU cores"><input type="number" min={0.25} step={0.25} className={inputClass} value={cores} onChange={(e) => setCores(+e.target.value)} /></Field>
-          <Field label="Memory (MiB)"><input type="number" min={64} step={64} className={inputClass} value={memMiB} onChange={(e) => setMemMiB(+e.target.value)} /></Field>
-          <Field label="Expected runtime (s)"><input type="number" min={1} className={inputClass} value={estimate} onChange={(e) => setEstimate(+e.target.value)} /></Field>
-          <Field label="Retries"><input type="number" min={0} max={10} className={inputClass} value={retries} onChange={(e) => setRetries(+e.target.value)} /></Field>
-        </div>
-        <div className="grid grid-cols-2 gap-3">
-          <Field label="Placement">
-            <select className={inputClass} value={mode} onChange={(e) => setMode(e.target.value as ExecutionMode)}>
-              <option value="AUTO">Automatic (scheduler decides)</option>
-              <option value="LOCAL">This computer only</option>
-              <option value="REMOTE">Another computer only</option>
-            </select>
-          </Field>
-          <Field label="Pin to computer (optional)">
-            <select className={inputClass} value={pin} onChange={(e) => setPin(e.target.value)}>
-              <option value="">— none —</option>
-              {room.devices.map((d) => (
-                <option key={d.id} value={d.id}>{d.name}</option>
-              ))}
-            </select>
-          </Field>
-        </div>
-        <div className="grid grid-cols-2 gap-3">
-          <Field label="Partitions" hint="More than 1: the job runs as that many partitions, spread over the room's computers. Use ncompute.shard_range(n) to pick this partition's share.">
-            <input type="number" min={1} max={256} className={inputClass} value={parts} onChange={(e) => setParts(Math.max(1, Math.min(256, Math.round(+e.target.value))))} />
-          </Field>
-          <label className={cx("flex items-center gap-2 pt-5 text-[13px]", parts > 1 ? "text-ink" : "text-ink-3")}>
-            <input type="checkbox" disabled={parts < 2} checked={reduce && parts > 1} onChange={(e) => setReduce(e.target.checked)} />
-            Reduce stage (ncompute.is_reduce(), ncompute.partials())
-          </label>
-        </div>
-        {err && <Notice tone="error">{err}</Notice>}
-        <div><Button type="submit" variant="primary" disabled={busy}>{busy ? "Submitting…" : "Submit"}</Button></div>
-      </form>
-    </Card>
-  );
-}
-
-function JobDetail({ job, onChanged }: { job: JobView; onChanged: () => void }) {
-  const [err, setErr] = useState<string | null>(null);
-  useEffect(() => setErr(null), [job.id]);
   const d = job.decision;
   return (
     <Grid cols={2}>
       <Card
         title={<span>{job.name} <span className="ml-1 font-mono text-xs font-normal text-ink-3">{job.id}</span></span>}
-        aside={!TERMINAL.includes(job.state) ? <Button variant="danger" onClick={() => api.cancelJob(job.id).then(onChanged).catch((e) => setErr(String(e)))}>Cancel</Button> : null}
+        aside={<div className="flex gap-2">
+          {onRerun && <Button onClick={onRerun}>Rerun</Button>}
+          {!TERMINAL.includes(job.state) && <Button variant="danger" onClick={() => api.cancelJob(job.id).then(onChanged).catch((e) => setErr(String(e)))}>Cancel</Button>}
+        </div>}
       >
         <div className="flex flex-col gap-3">
           {err && <Notice tone="error">{err}</Notice>}
@@ -266,6 +204,8 @@ function JobDetail({ job, onChanged }: { job: JobView; onChanged: () => void }) 
               ["State", <JobChip state={job.state} />],
               ["Execution epoch", `${job.epoch} (attempt ${job.attempts} of ${job.max_retries + 1})`],
               ["Resources", `${job.spec.resources.cpu_millicores / 1000} cores · ${bytes(job.spec.resources.memory_bytes, 0)}`],
+              ["Environment", job.spec.image],
+              ["Entry script", job.spec.project?.entry ?? (job.spec.command.join(" ") || "main.py")],
               ["Started", job.started_at ? new Date(job.started_at).toLocaleTimeString() : "—"],
               ["Finished", job.finished_at ? new Date(job.finished_at).toLocaleTimeString() : "—"],
             ]}
@@ -280,14 +220,14 @@ function JobDetail({ job, onChanged }: { job: JobView; onChanged: () => void }) 
             </div>
           )}
           {job.error && <Notice tone="error">{job.error}</Notice>}
-          {!!job.children?.length && (
+          {!!job.children?.length && !job.spec.plan && (
             <div>
               <div className="mb-1 text-xs font-medium text-ink">Stages</div>
               <ul className="flex flex-col gap-1.5 text-xs">
                 {job.children.map((c) => (
                   <li key={c.id} className="flex flex-col gap-0.5">
                     <div className="flex justify-between gap-3">
-                      <span className="text-ink">{c.kind === "reduce" ? "reduce" : `partition ${(c.partition ?? 0) + 1}`}</span>
+                      <button type="button" className="text-ink hover:underline" onClick={() => onStage(c.id)}>{c.kind === "reduce" ? "Reduce" : `Partition ${(c.partition ?? 0) + 1}`}</button>
                       <span className="text-ink-2">{c.state.toLowerCase()}{c.lease_holder_name ? ` · ${c.lease_holder_name}` : ""}</span>
                     </div>
                     <ProgressBar fraction={c.state === "SUCCEEDED" ? 1 : (c.fraction ?? 0)} />
@@ -310,9 +250,9 @@ function JobDetail({ job, onChanged }: { job: JobView; onChanged: () => void }) 
               </ul>
             </div>
           )}
-          {job.result != null && (
+          {job.result != null && !job.spec.plan && (
             <div>
-              <div className="mb-1 text-xs font-medium text-ink">Result</div>
+              <div className="mb-1 flex items-center justify-between text-xs font-medium text-ink">Result <ResultDownload job={job} /></div>
               <pre className="max-h-40 overflow-auto rounded-md border border-line bg-surface-2 p-2 font-mono text-[11px] text-ink">{JSON.stringify(job.result, null, 2)}</pre>
             </div>
           )}
@@ -337,6 +277,8 @@ function JobDetail({ job, onChanged }: { job: JobView; onChanged: () => void }) 
           </div>
         </div>
       </Card>
+      {job.spec.plan && <PlanResults job={job} onStage={onStage} />}
+      <JobFilesPanel job={job} />
       <Card title="Scheduler decision">
         {!d ? (
           <p className="text-xs text-ink-2">No decision recorded yet.</p>

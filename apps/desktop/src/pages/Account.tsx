@@ -23,7 +23,7 @@ export function Account() {
               <Avatar name={name} size={48} />
               <div className="min-w-0">
                 <div className="truncate text-[15px] font-semibold text-ink">{name}</div>
-                <div className="truncate text-[13px] text-ink-2">{deviceAccount ? "Joined with a join code" : email}</div>
+                <div className="truncate text-[13px] text-ink-2">{cp?.local_host ? "Group host" : deviceAccount ? "Joined with a join code" : email}</div>
               </div>
             </div>
           </Card>
@@ -32,8 +32,8 @@ export function Account() {
           <Card title="Connection">
             <KV
               rows={[
-                ["Group host", cp?.url?.replace(/^https?:\/\//, "") ?? "—"],
-                ["Host key", cp?.url?.startsWith("https://") ? "pinned by your join code" : "—"],
+                ["Group host", cp?.local_host ? "This computer" : cp?.url?.replace(/^https?:\/\//, "") ?? "—"],
+                ["Host key", cp?.local_host ? "pinned to this computer" : cp?.url?.startsWith("https://") ? "pinned by your join code" : "—"],
                 ["This computer", status?.device_name ?? "—"],
                 ["Status", cp?.connected ? `connected · ${ago(cp.last_heartbeat_at)}` : "reconnecting"],
               ]}
@@ -46,8 +46,9 @@ export function Account() {
           </Card>
           <Card title="Disconnect">
             <p className="text-[13px] leading-relaxed text-ink-2">
-              Disconnecting pauses sharing on this computer; jobs running here continue on other computers. Paste the join code again to reconnect: this
-              computer keeps its place in the group.
+              {cp?.local_host
+                ? "Disconnecting pauses resource sharing on this computer. You can reconnect from the next screen to manage your group."
+                : "Disconnecting pauses sharing on this computer. Paste the join code again to reconnect."}
             </p>
             <div className="mt-4">
               <Button variant="danger" onClick={() => setConfirm(true)}>
@@ -83,7 +84,9 @@ export function Account() {
             </>
           }
         >
-          <p className="text-[13px] leading-relaxed text-ink-2">Sharing pauses and this computer leaves the group view until you paste the join code again.</p>
+          <p className="text-[13px] leading-relaxed text-ink-2">
+            {cp?.local_host ? "Sharing pauses until you reconnect and turn it on again." : "Sharing pauses and this computer leaves the group view until you paste the join code again."}
+          </p>
         </Modal>
       )}
     </Page>

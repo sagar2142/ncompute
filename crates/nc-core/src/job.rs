@@ -261,6 +261,12 @@ pub struct JobSpec {
     /// e.g. the entry script. Large inputs use content-addressed `inputs`.
     #[serde(default)]
     pub inline_files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<crate::workspace::Project>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<crate::workspace::JobPlan>,
+    #[serde(default)]
+    pub collect_outputs: bool,
 }
 
 impl JobSpec {
@@ -285,23 +291,32 @@ impl JobSpec {
                 "inline files total {total} B exceed {MAX_INLINE_BYTES} B"
             ));
         }
-        for path in self.inline_files.keys() {
-            let ok = !path.is_empty()
-                && !path.starts_with('/')
-                && !path.contains('\\')
-                && path
-                    .split('/')
-                    .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
-            if !ok {
-                return Err(format!(
-                    "inline file path {path:?} must be a plain relative path"
-                ));
+        crate::workspace::validate_paths(self.inline_files.keys().map(String::as_str))?;
+        if let Some(project) = &self.project {
+            if let Some(entry) = &project.entry {
+                crate::workspace::validate_path(entry)?;
+                if !entry.ends_with(".py") {
+                    return Err("Select a Python (.py) entry script.".into());
+                }
+            }
+            if self.inline_files.keys().any(|path| {
+                path.split('/')
+                    .next()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("project"))
+            }) {
+                return Err("The project directory is reserved for the project snapshot.".into());
             }
         }
         if self.max_retries > 10 {
             return Err("max_retries must be ≤ 10".into());
         }
+        if let Some(plan) = &self.plan {
+            if self.partitions != Some(plan.count()?) || self.reduce {
+                return Err("A batch or sweep needs one partition per item or trial.".into());
+            }
+        }
         match self.partitions {
+            Some(1) if self.plan.is_some() => {}
             Some(p) if !(2..=MAX_PARTITIONS).contains(&p) => {
                 return Err(format!("partitions must be 2..={MAX_PARTITIONS}"));
             }
@@ -342,18 +357,31 @@ impl JobSpec {
         let mut s = self.clone();
         s.partitions = None;
         s.reduce = false;
+        s.plan = None;
         if s.mode == ExecutionMode::Distributed {
             s.mode = ExecutionMode::Auto;
         }
         s.env.insert("NC_PARTITIONS".into(), k.to_string());
+        let suffix = if kind == JobKind::Reduce {
+            " [reduce]".to_owned()
+        } else {
+            format!(" [{}/{k}]", partition + 1)
+        };
+        let mut end = self.name.len().min(120 - suffix.len());
+        while !self.name.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.name = format!("{}{suffix}", &self.name[..end]);
         match kind {
             JobKind::Reduce => {
-                s.name = format!("{} [reduce]", self.name);
                 s.env.insert("NC_REDUCE".into(), "1".into());
             }
             _ => {
-                s.name = format!("{} [{}/{k}]", self.name, partition + 1);
                 s.env.insert("NC_PARTITION".into(), partition.to_string());
+                if let Some(plan) = &self.plan {
+                    s.env
+                        .insert(plan.environment().into(), plan.item(partition).to_string());
+                }
             }
         }
         s
@@ -397,6 +425,9 @@ mod tests {
             reduce: false,
             objects: vec![],
             inline_files: BTreeMap::from([("main.py".to_string(), "print(1)".to_string())]),
+            project: None,
+            plan: None,
+            collect_outputs: false,
         };
         assert!(spec.validate().is_ok());
         for bad in ["../x", "/etc/passwd", "a/../../b", "a\\b", ""] {

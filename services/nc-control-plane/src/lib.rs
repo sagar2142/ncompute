@@ -12,6 +12,7 @@ mod placement;
 mod rebalance;
 mod routes;
 mod updates;
+mod workspaces;
 
 use axum::Router;
 use axum::routing::{get, post};
@@ -176,6 +177,7 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 /// Start the placement + lease-reaper loop.
 pub fn spawn_background(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(rebalance::run(state.clone()));
+    tokio::spawn(auth::maintain(state.pool.clone()));
     tokio::spawn(placement::background(state))
 }
 
@@ -215,7 +217,20 @@ pub fn router(state: Arc<AppState>) -> Router {
             axum::routing::delete(rooms::detach_device),
         )
         .route("/v1/rooms/{id}/jobs", get(jobs::list).post(jobs::submit))
+        .route("/v1/rooms/{id}/job-history", get(jobs::history))
+        .route(
+            "/v1/rooms/{id}/workspace-jobs",
+            post(jobs::submit).layer(axum::extract::DefaultBodyLimit::max(
+                nc_core::workspace::FILE_REQUEST_LIMIT,
+            )),
+        )
         .route("/v1/jobs/{id}", get(jobs::get))
+        .route("/v1/jobs/{id}/project-files", get(workspaces::project))
+        .route("/v1/jobs/{id}/files", get(workspaces::files))
+        .route(
+            "/v1/jobs/{id}/files/{kind}/{index}",
+            get(workspaces::download),
+        )
         .route("/v1/jobs/{id}/cancel", post(jobs::cancel))
         .route("/v1/jobs/{id}/migrate", post(migration::migrate))
         .route("/v1/rooms/{id}/migrations", get(migration::room_migrations))
@@ -237,7 +252,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/executions/{job}/{epoch}/renew", post(jobs::renew))
         .route(
             "/v1/executions/{job}/{epoch}/complete",
-            post(jobs::complete),
+            post(jobs::complete).layer(axum::extract::DefaultBodyLimit::max(
+                nc_core::workspace::FILE_REQUEST_LIMIT,
+            )),
         )
         .route("/v1/executions/{job}/{epoch}/reject", post(jobs::reject))
         .route("/v1/audit", get(routes::audit_list))

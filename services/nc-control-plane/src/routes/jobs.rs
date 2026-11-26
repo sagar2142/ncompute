@@ -28,7 +28,11 @@ fn stale() -> AppError {
     )
 }
 
-async fn room_role(s: &AppState, room: uuid::Uuid, user: &UserAuth) -> Result<RoomRole, AppError> {
+pub(crate) async fn room_role(
+    s: &AppState,
+    room: uuid::Uuid,
+    user: &UserAuth,
+) -> Result<RoomRole, AppError> {
     sqlx::query("SELECT role FROM room_members WHERE room_id = $1 AND account_id = $2")
         .bind(room)
         .bind(user.account_id.0)
@@ -38,11 +42,45 @@ async fn room_role(s: &AppState, room: uuid::Uuid, user: &UserAuth) -> Result<Ro
         .ok_or_else(|| AppError::not_found("room not found"))
 }
 
+/// Device credentials only grant input access for a live assignment or an active
+/// migration to this device. Membership is required in either case.
+pub(crate) async fn execution_inputs(
+    s: &AppState,
+    job: uuid::Uuid,
+    device: DeviceId,
+) -> Result<(uuid::Uuid, nc_core::job::JobSpec), AppError> {
+    let r = sqlx::query(
+        "SELECT j.room_id, j.spec FROM jobs j
+         JOIN room_devices rd ON rd.room_id = j.room_id AND rd.device_id = $2
+         WHERE j.id = $1 AND j.state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING')
+           AND j.lease_expires_at > clock_timestamp() - $3::interval
+           AND (j.lease_holder = $2 OR EXISTS (
+               SELECT 1 FROM migrations m WHERE m.job_id = j.id AND m.dest_device = $2
+               AND m.from_epoch = j.current_epoch
+               AND m.state IN ('DEST_PREPARING','CHECKPOINTING','TRANSFERRING','VERIFYING','RESTORING','DEST_READY')
+           ))",
+    )
+    .bind(job)
+    .bind(device.0)
+    .bind(lease_grace(s))
+    .fetch_optional(&s.pool)
+    .await?
+    .ok_or_else(|| AppError::not_found("No current assignment for these job inputs."))?;
+    Ok((
+        r.get(0),
+        serde_json::from_value(r.get(1)).map_err(anyhow::Error::from)?,
+    ))
+}
+
+pub(crate) fn lease_grace(s: &AppState) -> String {
+    format!("{} milliseconds", s.config.lease_grace.num_milliseconds())
+}
+
 pub async fn submit(
     State(s): State<Arc<AppState>>,
     user: UserAuth,
     Path(room): Path<uuid::Uuid>,
-    Json(req): Json<SubmitJobRequest>,
+    Json(mut req): Json<SubmitJobRequest>,
 ) -> ApiResult<JobView> {
     if !room_role(&s, room, &user).await?.can_submit() {
         return Err(AppError::forbidden("viewers cannot submit jobs"));
@@ -61,14 +99,22 @@ pub async fn submit(
             ));
         }
     }
-    let id = JobId::new();
+    let id = req.request_id.unwrap_or_else(JobId::new);
+    if req.request_id.is_some()
+        && let Some(existing) = submitted_job(&s, id, room, user.account_id.0).await?
+    {
+        return Ok(Json(existing));
+    }
     let mut tx = s.pool.begin().await?;
+    crate::objects::validate_scopes(&mut tx, room, &req.spec).await?;
+    crate::workspaces::prepare(&mut tx, room, id, &mut req.spec, &req.files).await?;
     // A DISTRIBUTED job becomes a group (never placed) and one ordinary job per partition.
     let partitions = req.spec.partitions.unwrap_or(0);
-    let group = partitions >= 2;
-    sqlx::query(
+    let group = partitions >= 2 || req.spec.plan.is_some();
+    let inserted = sqlx::query(
         "INSERT INTO jobs(id, room_id, submitter_id, submitter_device, name, spec, state, max_retries, kind, started_at)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9, CASE WHEN $9 = 'group' THEN now() END)",
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9, CASE WHEN $9 = 'group' THEN now() END)
+         ON CONFLICT (id) DO NOTHING",
     )
     .bind(id.0)
     .bind(room)
@@ -80,7 +126,16 @@ pub async fn submit(
     .bind(req.spec.max_retries as i32)
     .bind(if group { "group" } else { "single" })
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        tx.rollback().await?;
+        return submitted_job(&s, id, room, user.account_id.0)
+            .await?
+            .map(Json)
+            .ok_or_else(|| AppError::conflict("The submission ID is already in use."));
+    }
+    crate::workspaces::save_project(&mut tx, room, id, &req.files).await?;
     let mut stages = Vec::new();
     for i in 0..if group { partitions } else { 0 } {
         stages.push(
@@ -111,12 +166,73 @@ pub async fn submit(
     tx.commit().await?;
     // Place immediately (the background loop retries if nothing is eligible yet).
     if stages.is_empty() {
-        placement::try_place(&s, id).await?;
+        if let Err(e) = placement::try_place(&s, id).await {
+            tracing::warn!(job = %id, error = ?e, "initial job placement deferred");
+        }
     }
     for st in stages {
-        placement::try_place(&s, JobId(st)).await?;
+        if let Err(e) = placement::try_place(&s, JobId(st)).await {
+            tracing::warn!(job = %st, error = ?e, "initial partition placement deferred");
+        }
     }
     view(&s, id.0).await.map(Json)
+}
+
+async fn submitted_job(
+    s: &AppState,
+    id: JobId,
+    room: uuid::Uuid,
+    owner: uuid::Uuid,
+) -> Result<Option<JobView>, AppError> {
+    let scope: Option<(uuid::Uuid, uuid::Uuid)> =
+        sqlx::query_as("SELECT room_id,submitter_id FROM jobs WHERE id=$1")
+            .bind(id.0)
+            .fetch_optional(&s.pool)
+            .await?;
+    match scope {
+        Some(found) if found == (room, owner) => view(s, id.0).await.map(Some),
+        Some(_) => Err(AppError::conflict("The submission ID is already in use.")),
+        None => Ok(None),
+    }
+}
+
+pub async fn history(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+    Path(room): Path<uuid::Uuid>,
+    Query(q): Query<JobListQuery>,
+) -> ApiResult<Vec<JobHistoryItem>> {
+    room_role(&s, room, &user).await?;
+    let rows = sqlx::query(
+        "SELECT j.id,j.name,j.state,j.current_epoch,j.progress,j.created_at,a.email,j.waiting_reason,
+                (j.spec->>'partitions')::int, j.spec #>> '{plan,kind}',
+                COALESCE(d.name,(SELECT wd.name FROM job_executions e JOIN devices wd ON wd.id=e.device_id
+                                 WHERE e.job_id=j.id ORDER BY e.epoch DESC LIMIT 1))
+         FROM jobs j JOIN accounts a ON a.id=j.submitter_id LEFT JOIN devices d ON d.id=j.lease_holder
+         WHERE j.room_id=$1 AND j.parent_id IS NULL
+           AND ($2::uuid IS NULL OR (j.created_at,j.id) < (SELECT created_at,id FROM jobs WHERE id=$2 AND room_id=$1))
+         ORDER BY j.created_at DESC,j.id DESC LIMIT $3",
+    ).bind(room).bind(q.before.map(|i| i.0)).bind(q.limit.unwrap_or(30).clamp(1,100))
+        .fetch_all(&s.pool).await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| JobHistoryItem {
+                id: JobId(r.get(0)),
+                name: r.get(1),
+                state: JobState::parse(&r.get::<String, _>(2)).unwrap_or(JobState::Failed),
+                epoch: Epoch(r.get::<i64, _>(3) as u64),
+                progress: r
+                    .get::<Option<serde_json::Value>, _>(4)
+                    .and_then(|v| serde_json::from_value(v).ok()),
+                created_at: r.get(5),
+                submitter_email: r.get(6),
+                waiting_reason: r.get(7),
+                partitions: r.get::<Option<i32>, _>(8).map(|n| n as u32),
+                plan_kind: r.get(9),
+                device_name: r.get(10),
+            })
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -320,11 +436,13 @@ async fn renew_inner(
     let mut tx = s.pool.begin().await?;
     let Some(row) = sqlx::query(
         "SELECT log_tail FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
+           AND lease_expires_at > clock_timestamp() - $4::interval
            AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING') AND EXISTS (SELECT 1 FROM room_devices rd WHERE rd.room_id = jobs.room_id AND rd.device_id = $3) FOR UPDATE",
     )
     .bind(p.job)
     .bind(p.epoch)
     .bind(dev.device_id.0)
+    .bind(lease_grace(s))
     .fetch_optional(&mut *tx)
     .await?
     else {
@@ -391,12 +509,15 @@ pub async fn complete(
 ) -> ApiResult<JobView> {
     let mut tx = s.pool.begin().await?;
     let Some(row) = sqlx::query(
-        "SELECT attempts, max_retries, log_tail FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
+        "SELECT attempts, max_retries, log_tail, COALESCE((spec->>'collect_outputs')::boolean, false)
+         FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
+           AND lease_expires_at > clock_timestamp() - $4::interval
            AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING') AND EXISTS (SELECT 1 FROM room_devices rd WHERE rd.room_id = jobs.room_id AND rd.device_id = $3) FOR UPDATE",
     )
     .bind(p.job)
     .bind(p.epoch)
     .bind(dev.device_id.0)
+    .bind(lease_grace(&s))
     .fetch_optional(&mut *tx)
     .await?
     else {
@@ -431,6 +552,15 @@ pub async fn complete(
     } else {
         (JobState::Failed, false)
     };
+    if !retry && row.get::<bool, _>(3) {
+        crate::workspaces::save_outputs(
+            &mut tx,
+            p.job,
+            &req.outputs,
+            req.output_warning.as_deref(),
+        )
+        .await?;
+    }
     sqlx::query(
         "UPDATE jobs SET state = $2, lease_holder = NULL, lease_expires_at = NULL, result = $3, error = $4,
                 log_tail = $5, updated_at = now(),
@@ -487,12 +617,15 @@ pub async fn reject(
         "UPDATE jobs SET state = 'PENDING', lease_holder = NULL, lease_expires_at = NULL,
                 attempts = greatest(attempts - 1, 0), excluded_devices = array_append(excluded_devices, $3),
                 waiting_reason = $4, updated_at = now()
-         WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3 AND state IN ('SCHEDULED','RUNNING')",
+         WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3 AND state IN ('SCHEDULED','RUNNING')
+           AND lease_expires_at > clock_timestamp() - $5::interval
+           AND EXISTS (SELECT 1 FROM room_devices rd WHERE rd.room_id = jobs.room_id AND rd.device_id = $3)",
     )
     .bind(p.job)
     .bind(p.epoch)
     .bind(dev.device_id.0)
     .bind(format!("rejected by device: {}", req.reason))
+    .bind(lease_grace(&s))
     .execute(&mut *tx)
     .await?
     .rows_affected();

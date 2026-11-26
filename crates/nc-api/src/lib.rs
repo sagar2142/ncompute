@@ -21,6 +21,7 @@ macro_rules! redacted_debug {
 
 pub mod control;
 pub mod local;
+pub mod workspace;
 
 use serde::{Deserialize, Serialize};
 

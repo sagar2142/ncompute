@@ -21,6 +21,25 @@ deploy/                  Dev compose files and worker container images
 Start with [docs/architecture/00-overview.md](docs/architecture/00-overview.md). What works today and what does not is
 in [docs/capabilities.md](docs/capabilities.md). Phase status is in [docs/roadmap.md](docs/roadmap.md).
 
+## Host or join from the desktop app
+
+In first-run setup, choose **Host a group**, enter a group name and your name, and copy the join code. Use **Join a group** on other computers on the same local network. Paste the code and enter your name to join. If Windows prompts for network access, allow it on private networks. The host can create another code from **Groups** or the Ncompute system tray menu.
+
+On the host, open **About & updates → System tray** and turn on **Keep Ncompute running when I close the window**. Closing the window then leaves the group online. The tray menu can reopen the window, generate a join code, pause local sharing, or quit Ncompute. Quitting also stops the local host.
+
+The Windows installer includes the control plane and PostgreSQL runtime. The host's group data and TLS identity stay in the agent data directory, so the group comes back when the host reopens Ncompute.
+
+The installer includes the Python environment for CPU jobs and the egress proxy used when an owner enables workload networking. To run a first job on the host, turn on sharing from **Home**, then open **Jobs** and submit the example Python job. Additional environments can arrive from group members.
+
+## Run and revisit jobs
+
+- **Project folder**. Choose or drop a folder, review the files to share with your group, and pick a Python entry script. Read project files from `/nc/in/project` or relative to your script's `__file__`.
+- **Batch job**. Use a folder of images or a CSV with column names on the first row. Each selected image or CSV row runs and retries independently. Python can read the input as JSON with `json.loads(os.environ["NC_BATCH_ITEM"])`.
+- **Experiment sweep**. Enter JSON lists for the parameters. Ncompute runs every combination and shows the results side by side. Python can read the trial parameters with `json.loads(os.environ["NC_PARAMETERS"])` and report metrics with `ncompute.result(...)`.
+- **Job history**. Open a run to download reviewed inputs, saved outputs, or the log tail. Open an individual batch item or trial to see its own files. **Rerun** opens an editable copy and reuses the saved inputs until you select new ones.
+
+Project snapshots and per-run outputs each support up to 512 files and 8 MiB total. Batches and sweeps support up to 256 items or trials. Write downloadable files under `/nc/out`.
+
 ## Prerequisites
 
 | Tool | Version used | Notes |
@@ -46,6 +65,8 @@ cargo run -p nc-agent                                     # local agent on 127.0
 npm install
 npm run -w apps/desktop tauri dev                         # desktop app
 ```
+
+For a browser-only development preview connected to the local agent, set `NC_DEV_AGENT_BRIDGE_TOKEN` to a random token before starting Vite. Open `http://127.0.0.1:5173/#agent-token=YOUR_TOKEN` in the same browser tab. The preview removes the token from the address bar and keeps it in that tab's session. Tauri uses its existing desktop connection.
 
 In the app, open **Security**, then sign in (or create an account) against `http://127.0.0.1:47700`. This computer
 registers itself. Plain `http://` is accepted only for localhost; any other control plane must use `https://`.

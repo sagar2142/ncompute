@@ -136,6 +136,8 @@ pub struct TelemetrySummary {
     /// Docker engine reachable for sandboxed execution.
     #[serde(default)]
     pub sandbox_available: bool,
+    #[serde(default)]
+    pub job_workspaces: bool,
     /// Device-local UTC offset, for evaluating the owner's availability windows.
     #[serde(default)]
     pub utc_offset_minutes: i32,
@@ -336,6 +338,31 @@ pub struct SubmitJobRequest {
     /// The submitting device (must belong to the caller). Gives LOCAL/REMOTE meaning.
     #[serde(default)]
     pub submitter_device: Option<DeviceId>,
+    #[serde(default, skip_serializing_if = "crate::workspace::JobFiles::is_empty")]
+    pub files: crate::workspace::JobFiles,
+    #[serde(default)]
+    pub request_id: Option<JobId>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct JobListQuery {
+    pub limit: Option<i64>,
+    pub before: Option<JobId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobHistoryItem {
+    pub id: JobId,
+    pub name: String,
+    pub state: JobState,
+    pub epoch: Epoch,
+    pub device_name: Option<String>,
+    pub progress: Option<JobProgress>,
+    pub created_at: DateTime<Utc>,
+    pub submitter_email: String,
+    pub waiting_reason: Option<String>,
+    pub partitions: Option<u32>,
+    pub plan_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -495,6 +522,10 @@ pub struct CompleteRequest {
     #[serde(default)]
     pub log_lines: Vec<String>,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "crate::workspace::JobFiles::is_empty")]
+    pub outputs: crate::workspace::JobFiles,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

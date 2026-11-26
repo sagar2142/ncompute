@@ -75,6 +75,8 @@ base64 = "0.22"
 blake3 = "1"
 zstd = "0.13"
 fastcdc = "3"
+cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
 prost = "0.13"
 prost-build = "0.13"
 

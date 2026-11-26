@@ -5,12 +5,16 @@
       "nsis"
     ],
     "externalBin": [
-      "binaries/nc-agent"
+      "binaries/nc-agent",
+      "binaries/nc-control-plane"
     ],
     "resources": {
       "resources/engine/engine-rootfs.tar.gz": "engine/engine-rootfs.tar.gz",
       "resources/engine/VERSION": "engine/VERSION",
-      "resources/images.lock.json": "images.lock.json"
+      "resources/images.lock.json": "images.lock.json",
+      "resources/python-worker.tar": "python-worker.tar",
+      "resources/egress-proxy.tar": "egress-proxy.tar",
+      "resources/postgres/": "postgres/"
     },
     "windows": {
       "nsis": {

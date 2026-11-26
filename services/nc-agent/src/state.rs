@@ -69,6 +69,7 @@ pub struct AppState {
     pub utilization: RwLock<Utilization>,
     pub notifications: RwLock<VecDeque<Notification>>,
     pub control: RwLock<ControlState>,
+    pub host: crate::host::Host,
     pub fault_injection_enabled: bool,
     pub telemetry_override: Mutex<Option<SampleOverride>>,
     pub shutdown: AtomicBool,

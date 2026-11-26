@@ -151,7 +151,7 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
     let prev_reason: Option<String> = row.get(5);
 
     // Object inputs (Phase 12) must exist before the job can run anywhere.
-    let objects = match crate::objects::resolve(s, &spec)
+    let objects = match crate::objects::resolve(s, room, &spec)
         .await
         .map_err(|e| anyhow::anyhow!("{:?}", e.body))?
     {
@@ -458,6 +458,7 @@ pub(crate) async fn load_candidates(
             policy,
             capacity,
             sandbox_available: summary.sandbox_available,
+            job_workspaces: summary.job_workspaces,
             image_cached: Some(summary.cached_images.iter().any(|i| i == &spec.image)),
             on_battery: summary.on_ac == Some(false),
             link: data.and_then(|d| best_link(&summary, &d.holders)),

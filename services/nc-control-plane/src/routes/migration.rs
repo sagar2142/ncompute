@@ -214,11 +214,13 @@ pub async fn register_checkpoint(
     let mut tx = s.pool.begin().await?;
     let Some(job) = sqlx::query(
         "SELECT room_id, spec FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
+           AND lease_expires_at > clock_timestamp() - $4::interval
            AND state IN ('RUNNING','CHECKPOINTING','MIGRATING') AND EXISTS (SELECT 1 FROM room_devices rd WHERE rd.room_id = jobs.room_id AND rd.device_id = $3) FOR UPDATE",
     )
     .bind(p.job)
     .bind(p.epoch)
     .bind(dev.device_id.0)
+    .bind(crate::routes::jobs::lease_grace(&s))
     .fetch_optional(&mut *tx)
     .await?
     else {
@@ -367,10 +369,26 @@ pub(crate) async fn pending_commands(
     s: &AppState,
     device: uuid::Uuid,
 ) -> Result<Vec<CommandEnvelope>, AppError> {
-    let rows = sqlx::query("SELECT id, command FROM device_commands WHERE device_id = $1 AND acked_at IS NULL ORDER BY id LIMIT 50")
-        .bind(device)
-        .fetch_all(&s.pool)
-        .await?;
+    let rows = sqlx::query(
+        "SELECT c.id, c.command FROM device_commands c
+         LEFT JOIN checkpoints p ON p.id = (c.command->>'checkpoint_id')::uuid
+         LEFT JOIN objects o ON o.id = (c.command->>'object_id')::uuid
+         LEFT JOIN jobs j ON j.id = COALESCE((c.command->>'job_id')::uuid, p.job_id, o.scope_job)
+         LEFT JOIN migrations m ON m.id = (c.command->>'migration_id')::uuid
+         WHERE c.device_id = $1 AND c.acked_at IS NULL
+           AND (c.command->>'type' = 'abort_prepare' OR EXISTS (
+               SELECT 1 FROM room_devices rd WHERE rd.device_id = $1 AND rd.room_id = j.room_id
+           ))
+           AND CASE c.command->>'type'
+             WHEN 'prewarm' THEN m.dest_device = $1 AND m.state = 'DEST_PREPARING'
+             WHEN 'prepare_restore' THEN m.dest_device = $1 AND m.state = 'TRANSFERRING'
+             ELSE true
+           END
+         ORDER BY c.id LIMIT 50",
+    )
+    .bind(device)
+    .fetch_all(&s.pool)
+    .await?;
     Ok(rows
         .into_iter()
         .filter_map(|r| {
@@ -444,11 +462,16 @@ pub async fn ack_command(
                 // finished or lost its lease since.
                 let moved = sqlx::query(
                     "UPDATE jobs SET state = 'MIGRATING', updated_at = now()
-                     WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3 AND state = 'RUNNING'",
+                     WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3 AND state = 'RUNNING'
+                       AND lease_expires_at > clock_timestamp() - $5::interval
+                       AND EXISTS (SELECT 1 FROM room_devices rd WHERE rd.room_id = jobs.room_id AND rd.device_id = $3)
+                       AND EXISTS (SELECT 1 FROM room_devices rd WHERE rd.room_id = jobs.room_id AND rd.device_id = $4)",
                 )
                 .bind(job_id.0)
                 .bind(from)
                 .bind(src)
+                .bind(dev.device_id.0)
+                .bind(crate::routes::jobs::lease_grace(&s))
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
@@ -612,7 +635,10 @@ pub async fn ack_command(
                 let moved = sqlx::query(
                     "UPDATE jobs SET current_epoch = $2, lease_holder = $3, lease_expires_at = now() + $4::interval,
                             state = 'RUNNING', updated_at = now()
-                     WHERE id = $1 AND current_epoch = $5 AND lease_holder = $6 AND state = 'MIGRATING'",
+                     WHERE id = $1 AND current_epoch = $5 AND lease_holder = $6 AND state = 'MIGRATING'
+                       AND lease_expires_at > clock_timestamp() - $7::interval
+                       AND EXISTS (SELECT 1 FROM room_devices rd WHERE rd.room_id = jobs.room_id AND rd.device_id = $6)
+                       AND EXISTS (SELECT 1 FROM room_devices rd WHERE rd.room_id = jobs.room_id AND rd.device_id = $3)",
                 )
                 .bind(job_id.0)
                 .bind(target_epoch.0 as i64)
@@ -620,6 +646,7 @@ pub async fn ack_command(
                 .bind(format!("{} seconds", s.config.lease_ttl.num_seconds()))
                 .bind(from)
                 .bind(src)
+                .bind(crate::routes::jobs::lease_grace(&s))
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();

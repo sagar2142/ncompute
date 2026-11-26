@@ -5,6 +5,21 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ## [Unreleased]
 
+### Added
+- Run reviewed Python project folders. Each run keeps a group-scoped snapshot and downloadable outputs.
+- Run image or CSV batches with independent retries. Compare experiment sweep results by parameter combination.
+- Browse job history, download files and log tails, and rerun with editable settings and saved inputs.
+- Keep a group online from the Windows system tray and use the tray to invite computers or pause sharing.
+
+### Fixed
+- Require live job assignments for worker inputs and reject cross-group object references and expired execution leases.
+- Keep checkpoint and output access inside the worker workspace, and cap workload logs in memory and on disk.
+- Protect the browser development bridge with a preview token and reject redirects or invalid TLS pins on control-plane connections.
+- Bound password verification and device challenges, and remove expired credentials from the host database.
+- A fresh desktop group can run its first CPU Python job without another computer supplying the worker image.
+  The installer includes the pinned Python worker. New hosts start with preset CPU and memory limits and sharing
+  stays paused until the owner turns it on.
+
 ### Added — automatic, signed app updates (ADR-0020)
 - The app checks for a newer release 20 s after start, every 4 hours and on demand (Settings → About & updates), shows
   **Update to x.y.z**, downloads with progress, verifies the developer's signature (Tauri updater, Ed25519 public key

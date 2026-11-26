@@ -25,13 +25,15 @@ use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// Start the fabric if registered and not yet running.
-fn ensure_fabric(s: &Shared) -> anyhow::Result<Option<Arc<Fabric>>> {
-    if let Some(f) = s.fabric.read().clone() {
+fn ensure_fabric(s: &Shared, device_id: DeviceId) -> anyhow::Result<Option<Arc<Fabric>>> {
+    let control = s.control.read();
+    if control.device_id != Some(device_id) {
+        return Ok(None);
+    }
+    let mut slot = s.fabric.write();
+    if let Some(f) = slot.clone() {
         return Ok(Some(f));
     }
-    let Some(device_id) = s.control.read().device_id else {
-        return Ok(None);
-    };
     let bind: SocketAddr = s.config.quic_bind.parse()?;
     let fabric = Fabric::bind(s.identity.clone(), device_id, bind)?;
     fabric.spawn_accept(Arc::new(
@@ -40,7 +42,7 @@ fn ensure_fabric(s: &Shared) -> anyhow::Result<Option<Arc<Fabric>>> {
             .with_images(Arc::new(crate::images::Provider(Arc::downgrade(s)))),
     ));
     tracing::info!(addr = %fabric.local_addr()?, "peer fabric listening (QUIC)");
-    *s.fabric.write() = Some(fabric.clone());
+    *slot = Some(fabric.clone());
     Ok(Some(fabric))
 }
 
@@ -130,8 +132,8 @@ fn upgrade_due(s: &Shared, id: DeviceId) -> bool {
 }
 
 /// Apply the authorized peer list (and STUN servers) from a heartbeat response.
-pub fn apply(s: &Shared, peers: &[PeerView], stun: &[String]) {
-    let Ok(Some(fabric)) = ensure_fabric(s) else {
+pub fn apply(s: &Shared, device_id: DeviceId, peers: &[PeerView], stun: &[String]) {
+    let Ok(Some(fabric)) = ensure_fabric(s, device_id) else {
         return;
     };
     // Server-reflexive candidate, refreshed every STUN_EVERY.
@@ -308,7 +310,9 @@ pub async fn maintain(s: Shared, cancel: CancellationToken) {
             _ = cancel.cancelled() => break,
             _ = tick.tick() => {}
         }
-        let fabric = match ensure_fabric(&s) {
+        let device_id = s.control.read().device_id;
+        let Some(device_id) = device_id else { continue };
+        let fabric = match ensure_fabric(&s, device_id) {
             Ok(Some(f)) => f,
             Ok(None) => continue,
             Err(e) => {

@@ -51,11 +51,13 @@ pub async fn register(
     let mut tx = s.pool.begin().await?;
     let Some(row) = sqlx::query(
         "SELECT kind, parent_id FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
+           AND lease_expires_at > clock_timestamp() - $4::interval
            AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING') AND EXISTS (SELECT 1 FROM room_devices rd WHERE rd.room_id = jobs.room_id AND rd.device_id = $3) FOR UPDATE",
     )
     .bind(p.job)
     .bind(p.epoch)
     .bind(dev.device_id.0)
+    .bind(crate::routes::jobs::lease_grace(&s))
     .fetch_optional(&mut *tx)
     .await?
     else {
@@ -154,18 +156,45 @@ async fn view(s: &AppState, id: uuid::Uuid) -> Result<ObjectView, AppError> {
     })
 }
 
+pub(crate) async fn validate_scopes(
+    tx: &mut Transaction<'_, Postgres>,
+    room: uuid::Uuid,
+    spec: &JobSpec,
+) -> Result<(), AppError> {
+    let mut scopes: Vec<_> = spec.objects.iter().map(|o| o.scope.0).collect();
+    if scopes.is_empty() {
+        return Ok(());
+    }
+    scopes.sort_unstable();
+    scopes.dedup();
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM jobs WHERE room_id = $1 AND id = ANY($2)")
+            .bind(room)
+            .bind(&scopes)
+            .fetch_one(&mut **tx)
+            .await?;
+    if count as usize != scopes.len() {
+        return Err(AppError::invalid(
+            "Object inputs must come from jobs in this group.",
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve a job's object inputs: `Err` names the first one that does not exist yet or has
 /// no holder left.
 pub(crate) async fn resolve(
     s: &AppState,
+    room: uuid::Uuid,
     spec: &JobSpec,
 ) -> Result<Result<Vec<ObjectView>, String>, AppError> {
     let mut out = Vec::with_capacity(spec.objects.len());
     for o in &spec.objects {
         let id: Option<uuid::Uuid> =
-            sqlx::query("SELECT id FROM objects WHERE scope_job = $1 AND name = $2")
+            sqlx::query("SELECT o.id FROM objects o JOIN jobs j ON j.id = o.scope_job WHERE o.scope_job = $1 AND o.name = $2 AND j.room_id = $3")
                 .bind(o.scope.0)
                 .bind(&o.name)
+                .bind(room)
                 .fetch_optional(&s.pool)
                 .await?
                 .map(|r| r.get(0));
@@ -229,24 +258,15 @@ pub(crate) async fn of_group(
     )
 }
 
-/// A device in the job's room asks where to fetch the job's inputs (at execution start, for
+/// An assigned device asks where to fetch the job's inputs (at execution start, for
 /// granted, held and pre-warmed executions alike).
 pub async fn inputs(
     State(s): State<Arc<AppState>>,
     dev: DeviceAuth,
     Path(job): Path<uuid::Uuid>,
 ) -> ApiResult<Vec<ObjectView>> {
-    let r = sqlx::query(
-        "SELECT j.spec FROM jobs j JOIN room_devices rd ON rd.room_id = j.room_id AND rd.device_id = $2
-         WHERE j.id = $1",
-    )
-    .bind(job)
-    .bind(dev.device_id.0)
-    .fetch_optional(&s.pool)
-    .await?
-    .ok_or_else(|| AppError::not_found("job not found in a room of this device"))?;
-    let spec: JobSpec = serde_json::from_value(r.get(0)).map_err(anyhow::Error::from)?;
-    match resolve(&s, &spec).await? {
+    let (room, spec) = crate::routes::jobs::execution_inputs(&s, job, dev.device_id).await?;
+    match resolve(&s, room, &spec).await? {
         Ok(v) => Ok(Json(v)),
         Err(why) => Err(AppError::conflict(why)),
     }

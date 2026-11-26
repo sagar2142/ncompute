@@ -6,6 +6,7 @@ mod control;
 mod db;
 mod engine;
 mod executor;
+mod host;
 mod images;
 mod joincode;
 mod peers;
@@ -14,6 +15,7 @@ mod storage;
 mod telemetry_loop;
 mod trust;
 mod updates;
+mod workspaces;
 
 use anyhow::Context;
 use clap::Parser;
@@ -68,10 +70,13 @@ struct Cli {
     /// WSL distro name of the Ncompute engine (tests run several side by side).
     #[arg(long, env = "NC_AGENT_ENGINE_DISTRO", default_value = nc_engine::DISTRO, hide = true)]
     engine_distro: String,
-    /// Standard job images, pinned by id, that this device may copy from peers
-    /// (`images.lock.json`, shipped with the desktop app).
+    /// Standard job images pinned by id (`images.lock.json`). The installer places
+    /// Bundled image archives alongside it seed the first group without a peer.
     #[arg(long, env = "NC_AGENT_IMAGE_LOCK")]
     image_lock: Option<PathBuf>,
+    /// Directory containing the PostgreSQL binaries used for desktop LAN hosting.
+    #[arg(long, env = "NC_HOST_POSTGRES_BIN")]
+    host_postgres_bin: Option<PathBuf>,
     /// Emit JSON logs.
     #[arg(long)]
     json_logs: bool,
@@ -112,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(fingerprint = %identity.fingerprint(), "device identity loaded");
 
     let db = db::Db::open(&data_dir).await?;
+    let host = host::Host::new(data_dir.join("host"), cli.host_postgres_bin, &db).await?;
     let owner = identity.fingerprint().to_hex();
     let (executor, managed) = match cli.engine {
         EngineKind::Docker => (executor::Executor::init(&data_dir, owner).await, None),
@@ -179,6 +185,7 @@ async fn main() -> anyhow::Result<()> {
         utilization: parking_lot::RwLock::new(Default::default()),
         notifications: parking_lot::RwLock::new(Default::default()),
         control: parking_lot::RwLock::new(Default::default()),
+        host,
         fault_injection_enabled: cli.enable_fault_injection,
         telemetry_override: parking_lot::Mutex::new(None),
         shutdown: AtomicBool::new(false),
@@ -194,15 +201,23 @@ async fn main() -> anyhow::Result<()> {
         engine: managed.clone(),
         engine_paused: AtomicBool::new(false),
         engine_wake: tokio::sync::Notify::new(),
-        images: images::Images::new(image_lock, data_dir.join("tmp")),
+        images: images::Images::new(image_lock, cli.image_lock.as_deref(), data_dir.join("tmp")),
         shutdown_requested: tokio::sync::Notify::new(),
     });
     if cli.enable_fault_injection {
         tracing::warn!("fault injection ENABLED — for controlled tests only");
     }
     control::restore(&state).await?;
-    tokio::spawn(control::refresh_profile(state.clone()));
-    tokio::spawn(control::resume_session(state.clone()));
+    let resume = state.clone();
+    let resume_task = tokio::spawn(async move {
+        if resume.host.is_local(resume.control.read().url.as_deref())
+            && let Err(e) = resume.host.start(&resume.db).await
+        {
+            tracing::warn!(error = %format!("{e:#}"), "could not restart the local group host");
+        }
+        control::refresh_profile(resume.clone()).await;
+        control::resume_session(resume).await;
+    });
 
     write_endpoint_file(&data_dir, port, &api_token)?;
     let telemetry = telemetry_loop::spawn(state.clone(), collector);
@@ -257,6 +272,9 @@ async fn main() -> anyhow::Result<()> {
         f.shutdown().await;
     }
     let _ = tokio::task::spawn_blocking(move || telemetry.join()).await;
+    resume_task.abort();
+    let _ = resume_task.await;
+    state.host.stop().await;
     let _ = std::fs::remove_file(data_dir.join("agent.json"));
     Ok(())
 }
@@ -270,14 +288,9 @@ fn write_endpoint_file(dir: &std::path::Path, port: u16, token: &str) -> anyhow:
         version: env!("CARGO_PKG_VERSION").into(),
     };
     let path = dir.join("agent.json");
-    let tmp = dir.join("agent.json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&f)?)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&tmp, &path)?;
+    let tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(tmp.as_file(), &f)?;
+    tmp.persist(&path)?;
     Ok(())
 }
 

@@ -5,9 +5,10 @@
 //!
 //! The installed app runs its own agent (bundled next to the app executable) for exactly
 //! as long as the app is open: started on launch with the bundled Ncompute engine and
-//! pinned image list (ADR-0017), and asked to stop gracefully when the app closes. An agent
+//! pinned image list (ADR-0017), and asked to stop gracefully when the app quits. An agent
 //! that is already running (development) is used as it is.
 
+mod tray;
 mod updates;
 
 use nc_api::local::AgentEndpointFile;
@@ -135,6 +136,12 @@ fn start_agent(app: &tauri::AppHandle) -> Option<Child> {
     if let Some(l) = &lock {
         cmd.arg("--image-lock").arg(l);
     }
+    if let Some(bin) = res
+        .map(|r| r.join("postgres").join("bin"))
+        .filter(|p| p.is_dir())
+    {
+        cmd.arg("--host-postgres-bin").arg(bin);
+    }
     let logs = agent_data_dir().join("logs");
     let _ = std::fs::create_dir_all(&logs);
     let log = std::fs::OpenOptions::new()
@@ -235,6 +242,9 @@ async fn agent_request(
         .0
         .request(m, format!("http://127.0.0.1:{}{}", ep.port, path))
         .bearer_auth(&ep.token);
+    if path == "/v1/onboard/host" {
+        req = req.timeout(Duration::from_secs(90));
+    }
     if let Some(b) = body.filter(|b| !b.is_null()) {
         req = req.json(&b);
     }
@@ -280,6 +290,7 @@ pub fn run() {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_default();
     let app = tauri::Builder::default()
@@ -287,7 +298,12 @@ pub fn run() {
         .manage(Http(http))
         .manage(updates::Pending::default())
         .manage(OwnAgent(Mutex::new(None)))
+        .manage(tray::Preferences::load())
+        .on_window_event(tray::window_event)
         .setup(|app| {
+            if let Err(e) = tray::install(app.handle()) {
+                eprintln!("system tray is unavailable: {e}");
+            }
             let handle = app.handle().clone();
             // Off the UI thread: the window shows "starting" until the agent answers.
             std::thread::spawn(move || {
@@ -302,6 +318,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             agent_request,
+            tray::tray_preference,
             updates::update_check,
             updates::update_install,
             updates::app_version

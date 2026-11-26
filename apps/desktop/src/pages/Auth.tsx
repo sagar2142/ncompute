@@ -3,6 +3,7 @@ import { Icon } from "../components/icons";
 import { Button, cx, Field, inputClass, Notice } from "../components/ui";
 import { AgentError, api } from "../lib/api";
 import { useAgent } from "../lib/store";
+import { GroupInvite, GroupOption, HostGroup, type HostedGroup } from "./GroupSetup";
 
 /*
  * Joining without a sign-in (ADR-0023): a computer joins its group with the join code and
@@ -38,7 +39,7 @@ export function useAccountName(): { name: string; email: string; deviceAccount: 
 }
 
 /** Join code + name (+ share the graphics card): joins the group and shares this computer. */
-export function JoinForm({ onDone }: { onDone: () => void }) {
+export function JoinForm({ onDone, onBack }: { onDone: () => void; onBack?: () => void }) {
   const { status, inventory, refreshStatus } = useAgent();
   const [code, setCode] = useState("");
   const [name, setName] = useState(status?.control_plane.display_name ?? "");
@@ -117,6 +118,7 @@ export function JoinForm({ onDone }: { onDone: () => void }) {
         No email or password needed: your group's host creates an account for this computer, whose key stays encrypted here. Your name may be shared with
         the Ncompute developer.
       </p>
+      {onBack && <div><Button variant="ghost" disabled={busy} onClick={onBack}>Back</Button></div>}
     </form>
   );
 }
@@ -167,9 +169,12 @@ function SidePoint({ icon, title, children }: { icon: ReactNode; title: string; 
  * This computer has a group but no session: it was disconnected by its owner, or its
  * session ended and the agent could not sign in again. Joining with a code reconnects it.
  */
-export function ReconnectScreen({ onDone }: { onDone: () => void }) {
-  const { status } = useAgent();
+export function ReconnectScreen({ onDone, onHost }: { onDone: () => void; onHost: () => void }) {
+  const { status, refreshStatus } = useAgent();
   const [waited, setWaited] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [joining, setJoining] = useState(false);
   useEffect(() => {
     // The agent signs in again by itself after a session ends: give it a moment first.
     const t = setTimeout(() => setWaited(true), status?.control_plane.session_expired ? 0 : 8000);
@@ -181,9 +186,59 @@ export function ReconnectScreen({ onDone }: { onDone: () => void }) {
         <Icon.Spinner size={18} /> Reconnecting to your group…
       </div>
     );
-  return (
+  if (status?.control_plane.local_host) {
+    return (
+      <AuthFrame title="Reconnect to your group" subtitle="This computer hosts the group. Reconnect to manage it and create join codes.">
+        <div className="flex flex-col gap-4">
+          {error && <Notice tone="error">{error}</Notice>}
+          <Button variant="primary" size="lg" full disabled={busy} onClick={async () => {
+            setBusy(true);
+            setError(null);
+            try {
+              await api.resumeHost();
+              await refreshStatus();
+              onDone();
+            } catch (err) {
+              setError(err instanceof Error ? err.message : String(err));
+            } finally {
+              setBusy(false);
+            }
+          }}>
+            {busy ? "Reconnecting…" : "Reconnect"}
+          </Button>
+        </div>
+      </AuthFrame>
+    );
+  }
+  if (joining) return (
     <AuthFrame title="Join your group" subtitle={`${status?.device_name ?? "This computer"} is not connected to a group. Paste a join code from the group's host to connect it.`}>
-      <JoinForm onDone={onDone} />
+      <JoinForm onDone={onDone} onBack={() => setJoining(false)} />
+    </AuthFrame>
+  );
+  return (
+    <AuthFrame title="Host or join a group">
+      <div className="flex flex-col gap-3">
+        <GroupOption icon={<Icon.Group size={18} />} title="Host a group" onClick={onHost}>
+          Start a private group on this computer and get a join code to share.
+        </GroupOption>
+        <GroupOption icon={<Icon.Arrow size={18} />} title="Join a group" onClick={() => setJoining(true)}>
+          Connect to a group with a join code from its host.
+        </GroupOption>
+      </div>
+    </AuthFrame>
+  );
+}
+
+export function HostGroupScreen({ onBack, onDone }: { onBack: () => void; onDone: () => void }) {
+  const [group, setGroup] = useState<HostedGroup | null>(null);
+  if (group) return (
+    <AuthFrame title={`Invite computers to “${group.name}”`}>
+      <GroupInvite group={group} done={onDone} />
+    </AuthFrame>
+  );
+  return (
+    <AuthFrame title="Host a group" subtitle="Create a group on this computer. Ncompute will connect this computer to the new group.">
+      <HostGroup onBack={onBack} onDone={setGroup} />
     </AuthFrame>
   );
 }

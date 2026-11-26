@@ -39,8 +39,8 @@ pub fn token_hash(t: &str) -> Vec<u8> {
     blake3::hash(t.as_bytes()).as_bytes().to_vec()
 }
 
-pub async fn issue_token(
-    pool: &sqlx::PgPool,
+pub async fn issue_token<'e>(
+    db: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
     kind: &str,
     account: AccountId,
     device: Option<DeviceId>,
@@ -54,9 +54,25 @@ pub async fn issue_token(
         .bind(account.0)
         .bind(device.map(|d| d.0))
         .bind(expires)
-        .execute(pool)
+        .execute(db)
         .await?;
     Ok((token, expires))
+}
+
+pub(crate) async fn maintain(pool: sqlx::PgPool) {
+    let mut ticks = tokio::time::interval(std::time::Duration::from_secs(60));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        for sql in [
+            "DELETE FROM device_challenges WHERE id IN (SELECT id FROM device_challenges WHERE expires_at <= now() ORDER BY expires_at LIMIT 5000 FOR UPDATE SKIP LOCKED)",
+            "DELETE FROM tokens WHERE token_hash IN (SELECT token_hash FROM tokens WHERE expires_at <= now() ORDER BY expires_at LIMIT 5000 FOR UPDATE SKIP LOCKED)",
+        ] {
+            if let Err(error) = sqlx::query(sql).execute(&pool).await {
+                tracing::warn!(%error, "could not remove expired credentials");
+            }
+        }
+    }
 }
 
 fn bearer(parts: &Parts) -> Option<&str> {

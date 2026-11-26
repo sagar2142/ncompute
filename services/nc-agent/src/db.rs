@@ -6,7 +6,6 @@ use nc_core::policy::SharingPolicy;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 use std::path::Path;
-use std::str::FromStr;
 
 #[derive(Clone, Debug)]
 pub struct Db {
@@ -17,7 +16,10 @@ pub struct Db {
 impl Db {
     pub async fn open(data_dir: &Path) -> anyhow::Result<Self> {
         let path = data_dir.join("agent.db");
-        let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
+        #[cfg(unix)]
+        protect_database_files(data_dir)?;
+        let opts = SqliteConnectOptions::new()
+            .filename(&path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
@@ -174,4 +176,40 @@ impl Db {
             })
             .collect()
     }
+}
+
+#[cfg(unix)]
+fn protect_database_files(data_dir: &Path) -> std::io::Result<()> {
+    use std::fs::{self, OpenOptions, Permissions};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    for name in [
+        "agent.db",
+        "agent.db-wal",
+        "agent.db-shm",
+        "agent.db-journal",
+    ] {
+        let path = data_dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                fs::set_permissions(&path, Permissions::from_mode(0o600))?
+            }
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid agent database file",
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if name == "agent.db" {
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&path)?;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }

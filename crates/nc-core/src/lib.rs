@@ -12,6 +12,7 @@ pub mod job;
 pub mod net;
 pub mod policy;
 pub mod resources;
+pub mod workspace;
 
 pub use ids::{AccountId, DeviceId, Epoch, Hash32, JobId, RoomId};
 

@@ -140,18 +140,6 @@ impl TransferServer {
                 self.stream_chunks(id, w.chunk_hashes, send).await
             }
             Some(envelope::Body::FetchChunks(f)) => {
-                if f.chunk_hashes.len() > MAX_BATCH {
-                    write_msg(
-                        send,
-                        &error(
-                            id,
-                            "INVALID",
-                            format!("at most {MAX_BATCH} chunks per request"),
-                        ),
-                    )
-                    .await?;
-                    return Ok(());
-                }
                 self.stream_chunks(id, f.chunk_hashes, send).await
             }
             Some(envelope::Body::BandwidthProbe(p)) => {
@@ -221,6 +209,18 @@ impl TransferServer {
         hashes: Vec<Vec<u8>>,
         send: &mut quinn::SendStream,
     ) -> anyhow::Result<()> {
+        if hashes.len() > MAX_BATCH {
+            write_msg(
+                send,
+                &error(
+                    id,
+                    "INVALID",
+                    format!("at most {MAX_BATCH} chunks per request"),
+                ),
+            )
+            .await?;
+            return Ok(());
+        }
         for raw in hashes {
             let h = Hash32::from_slice(&raw)?;
             let cas = self.cas.clone();

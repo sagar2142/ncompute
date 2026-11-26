@@ -29,8 +29,7 @@ const K_NAME: &str = "control.display_name";
 const K_SESSION: &str = "control.session_token";
 const K_DEVICE: &str = "control.device_id";
 const K_PIN: &str = "control.pin";
-/// Password of the account a join code created for this device (DPAPI-protected), so the
-/// agent can sign in again when the session expires.
+/// Legacy password slot. Restore moves it to the credentials for its group host.
 const K_AUTO_PASSWORD: &str = "control.auto_password";
 /// The account last signed in on this device (kept after sign-out, to fill in the form).
 const K_LAST_EMAIL: &str = "control.last_email";
@@ -41,7 +40,7 @@ const PROTECTED: &str = "dpapi:";
 
 /// Session tokens are bearer credentials (threat model T10): on Windows they are stored
 /// DPAPI-protected for the current user, like the device key.
-fn seal(secret: &str) -> anyhow::Result<String> {
+pub(crate) fn seal(secret: &str) -> anyhow::Result<String> {
     use base64::Engine as _;
     if !nc_identity::keystore::protects_at_rest() {
         return Ok(secret.to_string());
@@ -54,7 +53,7 @@ fn seal(secret: &str) -> anyhow::Result<String> {
 }
 
 /// Returns the secret and whether it was stored in the clear (to be re-sealed).
-fn unseal(stored: &str) -> anyhow::Result<(String, bool)> {
+pub(crate) fn unseal(stored: &str) -> anyhow::Result<(String, bool)> {
     use base64::Engine as _;
     let Some(b64) = stored.strip_prefix(PROTECTED) else {
         return Ok((
@@ -117,22 +116,18 @@ pub(crate) fn client_with_timeout(s: &Shared, timeout: Duration) -> reqwest::Cli
 fn client_with(_s: &Shared, pin: Option<&[u8]>, timeout: Duration) -> reqwest::Client {
     let mut b = reqwest::Client::builder()
         .timeout(timeout)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("nc-agent/", env!("CARGO_PKG_VERSION")));
     if let Some(pin) = pin {
-        match nc_transport::tls::pinned_https_client(pin) {
-            Ok(cfg) => b = b.use_preconfigured_tls(cfg),
-            Err(e) => {
-                // Never fall back to an unpinned client.
-                tracing::error!(error = %e, "invalid control plane pin");
-                return reqwest::Client::builder()
-                    .https_only(true)
-                    .timeout(Duration::from_millis(1))
-                    .build()
-                    .unwrap_or_default();
-            }
-        }
+        let tls = nc_transport::tls::pinned_https_client(pin).unwrap_or_else(|e| {
+            tracing::error!(error = %e, "invalid saved control plane pin");
+            nc_transport::tls::denying_https_client()
+        });
+        b = b.https_only(true).use_preconfigured_tls(tls);
     }
-    b.build().unwrap_or_default()
+    b.build()
+        .expect("valid control plane HTTP client configuration")
 }
 
 pub(crate) async fn decode<T: DeserializeOwned>(
@@ -159,26 +154,35 @@ pub(crate) async fn decode<T: DeserializeOwned>(
 /// `https://` always; plain `http://` to localhost, or (with `allow_lan`) to a private IPv4
 /// address such as a laptop on the same Wi-Fi.
 fn control_url_allowed(base: &str, allow_lan: bool) -> bool {
-    if base.starts_with("https://") {
-        return true;
+    if base.chars().any(|c| c.is_control() || c == '\\') {
+        return false;
     }
-    let Some(rest) = base.strip_prefix("http://") else {
+    let Ok(url) = reqwest::Url::parse(base) else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
-    if host == "127.0.0.1" || host == "localhost" {
-        return true;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
     }
-    allow_lan
-        && host
+    match (url.scheme(), url.host_str()) {
+        ("https", Some(_)) => true,
+        ("http", Some("127.0.0.1" | "localhost" | "[::1]")) => true,
+        ("http", Some(host)) if allow_lan => host
             .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_private())
+            .is_ok_and(|ip| ip.is_private()),
+        _ => false,
+    }
 }
 
 /// Restore persisted sign-in state at startup.
 pub async fn restore(s: &Shared) -> anyhow::Result<()> {
-    let url = s.db.get_setting(K_URL).await?;
+    let url =
+        s.db.get_setting(K_URL)
+            .await?
+            .filter(|url| control_url_allowed(url, s.config.allow_http_lan));
     let email = s.db.get_setting(K_EMAIL).await?;
     let name = s.db.get_setting(K_NAME).await?;
     let session = match s.db.get_setting(K_SESSION).await? {
@@ -204,10 +208,22 @@ pub async fn restore(s: &Shared) -> anyhow::Result<()> {
         s.db.get_setting(K_DEVICE)
             .await?
             .and_then(|d| d.parse().ok());
-    let pin =
-        s.db.get_setting(K_PIN)
+    let pin = s.db.get_setting(K_PIN)
             .await?
-            .and_then(|h| hex::decode(h).ok());
+            // Preserve the presence of a pin even when its saved value is malformed.
+            .map(|h| hex::decode(h).unwrap_or_default());
+    if let (Some(url), Some(email), Some(password)) = (
+        url.as_deref(),
+        s.db.get_setting(K_LAST_EMAIL).await?,
+        s.db.get_setting(K_AUTO_PASSWORD).await?,
+    ) {
+        let key = credentials_key(url, pin.as_deref());
+        if s.db.get_setting(&key).await?.is_none() {
+            s.db.set_setting(&key, &serde_json::to_string(&(email, password))?)
+                .await?;
+        }
+        s.db.delete_setting(K_AUTO_PASSWORD).await?;
+    }
     let mut c = s.control.write();
     c.url = url;
     c.pin = pin;
@@ -311,6 +327,21 @@ pub async fn sign_in(s: &Shared, req: SignInRequest) -> Result<SignInResponse, C
         .await
         .map_err(|e| ControlError::Other(e.to_string()))?;
     let _ = s.db.audit("account.sign_in", serde_json::json!({ "url": base, "email": session.email, "device_id": device.device_id })).await;
+    let old_fabric = {
+        let mut c = s.control.write();
+        if c.device_id.is_some_and(|id| id != device.device_id) {
+            *c = Default::default();
+            s.fabric.write().take()
+        } else {
+            None
+        }
+    };
+    if let Some(fabric) = old_fabric {
+        fabric.shutdown().await;
+        s.peer_names.write().clear();
+        s.trust.lock().offered.clear();
+        *s.reach.lock() = Default::default();
+    }
     {
         let mut c = s.control.write();
         c.url = Some(base);
@@ -321,6 +352,7 @@ pub async fn sign_in(s: &Shared, req: SignInRequest) -> Result<SignInResponse, C
         c.session_expired = false;
         c.device_id = Some(device.device_id);
         c.device_token = None;
+        c.device_token_expires = None;
         c.last_error = None;
     }
     Ok(SignInResponse {
@@ -386,7 +418,7 @@ pub async fn authenticate(
     )
     .await?;
     // A real account now: an earlier device account's stored password is not needed.
-    let _ = s.db.delete_setting(K_AUTO_PASSWORD).await;
+    let _ = forget_device_credentials(s).await;
     let _ = s.db.set_setting(K_LAST_EMAIL, &r.account_email).await;
     Ok(r)
 }
@@ -439,7 +471,7 @@ pub async fn claim_account(
     s.db.set_setting(K_LAST_EMAIL, &email)
         .await
         .map_err(store)?;
-    s.db.delete_setting(K_AUTO_PASSWORD).await.map_err(store)?;
+    forget_device_credentials(s).await.map_err(store)?;
     {
         let mut c = s.control.write();
         c.account_email = Some(email);
@@ -495,16 +527,6 @@ pub async fn room_join_code(
         (c.url.clone(), c.pin.clone())
     };
     let url = url.ok_or(ControlError::NotSignedIn)?;
-    let invite = user_post(
-        s,
-        &format!("/v1/rooms/{room_id}/invites"),
-        &serde_json::json!({}),
-    )
-    .await?;
-    let code = invite["code"]
-        .as_str()
-        .ok_or_else(|| ControlError::Other("no invite code".into()))?
-        .to_string();
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| {
@@ -517,9 +539,17 @@ pub async fn room_join_code(
         Some((h, p)) => (h, p.parse().unwrap_or(443)),
         None => (rest, 443),
     };
-    let host = match host.parse::<std::net::Ipv4Addr>() {
-        Ok(ip) => crate::joincode::Host::V4(ip),
-        Err(_) => crate::joincode::Host::Name(host.to_string()),
+    let host = if s.host.is_local(Some(&url)) {
+        crate::joincode::Host::V4(crate::host::lan_address().ok_or_else(|| {
+            ControlError::Other(
+                "Connect this computer to your local network to create a join code.".into(),
+            )
+        })?)
+    } else {
+        match host.parse::<std::net::Ipv4Addr>() {
+            Ok(ip) => crate::joincode::Host::V4(ip),
+            Err(_) => crate::joincode::Host::Name(host.to_string()),
+        }
     };
     let pin = match (&host, pin) {
         (crate::joincode::Host::V4(_), Some(p)) if p.len() >= 16 => {
@@ -534,6 +564,16 @@ pub async fn room_join_code(
         }
         _ => None,
     };
+    let invite = user_post(
+        s,
+        &format!("/v1/rooms/{room_id}/invites"),
+        &serde_json::json!({}),
+    )
+    .await?;
+    let code = invite["code"]
+        .as_str()
+        .ok_or_else(|| ControlError::Other("no invite code".into()))?
+        .to_string();
     let join = crate::joincode::JoinCode {
         host,
         port,
@@ -588,6 +628,9 @@ async fn clear_session(s: &Shared) -> anyhow::Result<()> {
 /// The control plane no longer accepts the session (expired, ended elsewhere, password
 /// changed): forget it so the app asks the owner to sign in again.
 async fn session_rejected(s: &Shared, token: &str) {
+    let Ok(_setup) = s.host.setup.try_lock() else {
+        return;
+    };
     if s.control.read().session_token.as_deref() != Some(token) {
         return; // already replaced by a new sign-in
     }
@@ -627,18 +670,31 @@ async fn ensure_device_account(
     pin_hex: Option<String>,
     display_name: Option<&str>,
 ) -> Result<(), ControlError> {
-    let same_host = {
-        let c = s.control.read();
-        c.url.as_deref() == Some(url) && c.pin.as_ref().map(hex::encode) == pin_hex
-    };
-    if same_host && relogin(s).await {
+    if relogin_at(s, url.to_owned(), pin_hex.clone()).await {
         return Ok(());
     }
     let name = display_name
         .map(str::trim)
         .filter(|n| !n.is_empty())
         .ok_or_else(|| ControlError::Other("Enter your name.".into()))?;
-    use base64::Engine as _;
+    let (email, password) = device_credentials(name);
+    sign_in(
+        s,
+        SignInRequest {
+            control_plane_url: url.to_string(),
+            email: email.clone(),
+            password: password.clone(),
+            create_account: true,
+            display_name: Some(name.to_string()),
+            control_plane_pin: pin_hex,
+        },
+    )
+    .await?;
+    save_device_credentials(s, &email, &password).await?;
+    Ok(())
+}
+
+fn device_credentials(name: &str) -> (String, String) {
     use rand::RngCore;
     let mut raw = [0u8; 24];
     rand::thread_rng().fill_bytes(&mut raw);
@@ -667,26 +723,92 @@ async fn ensure_device_account(
         hex::encode(tag),
         nc_api::control::DEVICE_ACCOUNT_DOMAIN
     );
-    sign_in(
-        s,
-        SignInRequest {
-            control_plane_url: url.to_string(),
-            email: email.clone(),
-            password: password.clone(),
-            create_account: true,
-            display_name: Some(name.to_string()),
-            control_plane_pin: pin_hex,
-        },
-    )
-    .await?;
+    (email, password)
+}
+
+async fn save_device_credentials(
+    s: &Shared,
+    email: &str,
+    password: &str,
+) -> Result<(), ControlError> {
     let store = |e: anyhow::Error| ControlError::Other(e.to_string());
-    let sealed = seal(&password).map_err(store)?;
-    s.db.set_setting(K_AUTO_PASSWORD, &sealed)
-        .await
-        .map_err(store)?;
-    s.db.set_setting(K_LAST_EMAIL, &email)
-        .await
-        .map_err(store)?;
+    let key = current_credentials_key(s).ok_or(ControlError::NotSignedIn)?;
+    let sealed = seal(password).map_err(store)?;
+    let credentials = serde_json::to_string(&(email, sealed)).map_err(|e| store(e.into()))?;
+    s.db.set_setting(&key, &credentials).await.map_err(store)?;
+    s.db.set_setting(K_LAST_EMAIL, email).await.map_err(store)?;
+    Ok(())
+}
+
+/// A pinned host keeps its account when its LAN address changes. Unpinned hosts use their URL.
+fn credentials_key(url: &str, pin: Option<&[u8]>) -> String {
+    match pin.and_then(|p| p.get(..16)) {
+        Some(pin) => format!("control.credentials.pin.{}", hex::encode(pin)),
+        None => format!("control.credentials.url.{}", blake3::hash(url.as_bytes())),
+    }
+}
+
+fn current_credentials_key(s: &Shared) -> Option<String> {
+    let c = s.control.read();
+    c.url
+        .as_deref()
+        .map(|url| credentials_key(url, c.pin.as_deref()))
+}
+
+async fn forget_device_credentials(s: &Shared) -> anyhow::Result<()> {
+    if let Some(key) = current_credentials_key(s) {
+        s.db.delete_setting(&key).await?;
+    }
+    Ok(())
+}
+
+/// A local host's owner account uses the same device credentials as a guest. Persist
+/// them before creating the account so an interrupted setup can safely be retried.
+pub async fn sign_in_local_host(
+    s: &Shared,
+    pin: String,
+    name: Option<&str>,
+) -> Result<(), ControlError> {
+    let store = |e: anyhow::Error| ControlError::Other(e.to_string());
+    let key = crate::host::OWNER;
+    let url = crate::host::URL;
+    let saved = s.db.get_setting(key).await.map_err(store)?;
+    let (email, password, create) = match saved {
+        Some(saved) => {
+            let (email, sealed): (String, String) =
+                serde_json::from_str(&saved).map_err(|e| store(e.into()))?;
+            (email, unseal(&sealed).map_err(store)?.0, false)
+        }
+        None => {
+            let name = name.ok_or_else(|| ControlError::Other("Enter your name.".into()))?;
+            let (email, password) = device_credentials(name);
+            let saved = serde_json::to_string(&(&email, seal(&password).map_err(store)?))
+                .map_err(|e| store(e.into()))?;
+            s.db.set_setting(key, &saved).await.map_err(store)?;
+            s.host.mark_configured();
+            (email, password, true)
+        }
+    };
+    let mut req = SignInRequest {
+        control_plane_url: url.into(),
+        control_plane_pin: Some(pin),
+        email: email.clone(),
+        password: password.clone(),
+        display_name: name.map(str::to_owned),
+        create_account: create,
+    };
+    match sign_in(s, req.clone()).await {
+        // Setup may have saved credentials and stopped before registering the account.
+        Err(ControlError::Api { status: 401, .. }) if !create && name.is_some() => {
+            req.create_account = true;
+            sign_in(s, req).await?;
+        }
+        result => {
+            result?;
+        }
+    }
+    save_device_credentials(s, &email, &password).await?;
+    s.db.delete_setting(K_DISCONNECTED).await.map_err(store)?;
     Ok(())
 }
 
@@ -698,19 +820,26 @@ pub async fn relogin(s: &Shared) -> bool {
         (c.url.clone(), c.pin.as_ref().map(hex::encode))
     };
     let Some(url) = url else { return false };
-    let email = s.db.get_setting(K_LAST_EMAIL).await.ok().flatten();
-    let stored = s.db.get_setting(K_AUTO_PASSWORD).await.ok().flatten();
-    let (Some(email), Some(stored)) = (email, stored) else {
+    relogin_at(s, url, pin).await
+}
+
+async fn relogin_at(s: &Shared, url: String, pin: Option<String>) -> bool {
+    let decoded_pin = pin.as_ref().and_then(|p| hex::decode(p).ok());
+    let key = credentials_key(&url, decoded_pin.as_deref());
+    let Ok(Some(stored)) = s.db.get_setting(&key).await else {
         return false;
     };
-    let Ok((password, _)) = unseal(&stored) else {
+    let Ok((email, sealed)) = serde_json::from_str::<(String, String)>(&stored) else {
+        return false;
+    };
+    let Ok((password, _)) = unseal(&sealed) else {
         return false;
     };
     match sign_in(
         s,
         SignInRequest {
             control_plane_url: url,
-            email,
+            email: email.clone(),
             password,
             create_account: false,
             display_name: None,
@@ -720,6 +849,7 @@ pub async fn relogin(s: &Shared) -> bool {
     .await
     {
         Ok(_) => {
+            let _ = s.db.set_setting(K_LAST_EMAIL, &email).await;
             tracing::info!("signed in again with this computer's account");
             true
         }
@@ -733,6 +863,7 @@ pub async fn relogin(s: &Shared) -> bool {
 /// At start: a computer that has a group but no session (it ended while the app was
 /// closed) signs in again by itself, unless its owner disconnected it.
 pub async fn resume_session(s: Shared) {
+    let _setup = s.host.setup.lock().await;
     let need = {
         let c = s.control.read();
         c.url.is_some() && c.session_token.is_none()
@@ -810,25 +941,23 @@ pub async fn user_delete(s: &Shared, path: &str) -> Result<serde_json::Value, Co
 }
 
 /// Challenge–response to obtain a short-lived device token.
-pub(crate) async fn device_token(
+async fn device_token(
     s: &Shared,
     http: &reqwest::Client,
+    base: &str,
+    device_id: nc_core::DeviceId,
 ) -> Result<String, ControlError> {
     {
         let c = s.control.read();
+        if c.url.as_deref() != Some(base) || c.device_id != Some(device_id) {
+            return Err(ControlError::NotSignedIn);
+        }
         if let (Some(t), Some(exp)) = (&c.device_token, c.device_token_expires) {
             if exp > Utc::now() + chrono::Duration::seconds(60) {
                 return Ok(t.clone());
             }
         }
     }
-    let (base, device_id) = {
-        let c = s.control.read();
-        (
-            c.url.clone().ok_or(ControlError::NotSignedIn)?,
-            c.device_id.ok_or(ControlError::NotSignedIn)?,
-        )
-    };
     let r = http
         .post(format!("{base}/v1/devices/auth/challenge"))
         .json(&DeviceChallengeRequest { device_id })
@@ -854,6 +983,9 @@ pub(crate) async fn device_token(
         .await?;
     let tok: DeviceTokenResponse = decode(r).await?;
     let mut c = s.control.write();
+    if c.url.as_deref() != Some(base) || c.device_id != Some(device_id) {
+        return Err(ControlError::NotSignedIn);
+    }
     c.device_token = Some(tok.token.clone());
     c.device_token_expires = Some(tok.expires_at);
     Ok(tok.token)
@@ -895,6 +1027,7 @@ fn summarize(s: &Shared) -> Option<DeviceHeartbeat> {
             battery_pct: sm.power.battery_pct,
             simulated: !sm.simulated_fields.is_empty(),
             sandbox_available: s.executor.available(),
+            job_workspaces: true,
             utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
             cached_images: s.executor.cached_images(),
             subsystems: l.health.subsystems.iter().map(Into::into).collect(),
@@ -943,7 +1076,7 @@ pub async fn heartbeat_loop(s: Shared, cancel: tokio_util::sync::CancellationTok
         let Some(hb) = summarize(&s) else { continue };
         let http = lc.get(&s);
         let result = async {
-            let token = device_token(&s, &http).await?;
+            let token = device_token(&s, &http, &base, device_id).await?;
             let r = http
                 .post(format!("{base}/v1/devices/{device_id}/heartbeat"))
                 .bearer_auth(token)
@@ -953,6 +1086,9 @@ pub async fn heartbeat_loop(s: Shared, cancel: tokio_util::sync::CancellationTok
             decode::<HeartbeatResponse>(r).await
         }
         .await;
+        if s.control.read().device_id != Some(device_id) {
+            continue;
+        }
         match result {
             Ok(resp) => {
                 {
@@ -969,7 +1105,7 @@ pub async fn heartbeat_loop(s: Shared, cancel: tokio_util::sync::CancellationTok
                     }
                 }
                 crate::storage::set_retain(&s, resp.retain.as_deref());
-                crate::peers::apply(&s, &resp.peers, &resp.stun);
+                crate::peers::apply(&s, device_id, &resp.peers, &resp.stun);
             }
             Err(e) => {
                 let mut c = s.control.write();
@@ -996,7 +1132,7 @@ pub(crate) async fn device_ctx(
             c.device_id.ok_or(ControlError::NotSignedIn)?,
         )
     };
-    let token = device_token(s, http).await?;
+    let token = device_token(s, http, &base, id).await?;
     Ok((base, id, token))
 }
 
@@ -1026,6 +1162,10 @@ mod tests {
             "http://cp.example.net",
             "http://192.168.1.20.evil.com",
             "ftp://127.0.0.1",
+            "https://",
+            "https://user@cp.example.net",
+            "https://cp.example.net/?query=1",
+            "https://cp.example.net/#fragment",
         ] {
             assert!(!control_url_allowed(bad, true), "{bad}");
         }

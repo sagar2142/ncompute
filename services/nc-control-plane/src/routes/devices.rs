@@ -4,10 +4,11 @@ use crate::auth::{DeviceAuth, UserAuth, issue_token};
 use crate::error::{ApiResult, AppError};
 use axum::Json;
 use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use chrono::{DateTime, Utc};
-use nc_api::control::*;
+use nc_api::{codes, control::*};
 use nc_core::hardware::HardwareInventory;
 use nc_core::{AccountId, DeviceId};
 use rand::RngCore;
@@ -105,15 +106,31 @@ pub async fn register(
 
 pub async fn challenge(
     State(s): State<Arc<AppState>>,
+    crate::limits::ClientIp(ip): crate::limits::ClientIp,
     Json(req): Json<DeviceChallengeRequest>,
 ) -> ApiResult<DeviceChallengeResponse> {
-    let exists = sqlx::query("SELECT 1 FROM devices WHERE id = $1 AND revoked_at IS NULL")
-        .bind(req.device_id.0)
-        .fetch_optional(&s.pool)
-        .await?
-        .is_some();
+    let too_many = || {
+        AppError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            codes::RATE_LIMITED,
+            "Too many device authentication requests. Try again shortly.",
+        )
+    };
+    s.limits.take_challenge(ip).map_err(|_| too_many())?;
+    let mut tx = s.pool.begin().await?;
+    let exists =
+        sqlx::query("SELECT 1 FROM devices WHERE id = $1 AND revoked_at IS NULL FOR NO KEY UPDATE")
+            .bind(req.device_id.0)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
     if !exists {
         return Err(AppError::unauthorized("unknown or revoked device"));
+    }
+    let outstanding: i64 = sqlx::query_scalar("SELECT count(*) FROM device_challenges WHERE device_id = $1 AND expires_at > now() AND used_at IS NULL")
+        .bind(req.device_id.0).fetch_one(&mut *tx).await?;
+    if outstanding >= 8 {
+        return Err(too_many());
     }
     let mut nonce = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut nonce);
@@ -126,8 +143,9 @@ pub async fn challenge(
     .bind(req.device_id.0)
     .bind(&nonce[..])
     .bind(expires_at)
-    .execute(&s.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(Json(DeviceChallengeResponse {
         challenge_id: id,
         nonce_b64: B64.encode(nonce),

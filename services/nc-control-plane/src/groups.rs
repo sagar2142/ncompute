@@ -6,8 +6,10 @@
 //! like any other, with `NC_PARTITION` (0-based) and `NC_PARTITIONS` in its environment.
 //!
 //! The sweep settles each running group:
-//! - a partition that failed for good (retries exhausted) or was cancelled fails the group,
-//!   and the remaining stages are cancelled;
+//! - in a batch or experiment sweep, a failed or cancelled partition leaves the others
+//!   running. The group records the result and error for each item once all are terminal;
+//! - in other distributed jobs, a failed or cancelled partition fails the group and cancels
+//!   its remaining stages;
 //! - when every partition succeeded, the group succeeds with `{"partitions": [r0, r1, …]}`,
 //!   or, with `reduce`, a **reduce** job starts with those results as `/nc/in/partials.json`
 //!   (`NC_REDUCE=1`) and its result becomes the group's;
@@ -174,6 +176,10 @@ enum Outcome {
     Running(f64),
     Succeeded(serde_json::Value),
     Failed(String),
+    PlanFinished {
+        result: serde_json::Value,
+        failures: usize,
+    },
     StartReduce(Vec<serde_json::Value>),
 }
 
@@ -184,6 +190,39 @@ fn decide(spec: &JobSpec, stages: &[Stage]) -> Outcome {
         .filter(|s| s.kind == JobKind::Partition)
         .collect();
     parts.sort_by_key(|p| p.partition);
+    if spec.plan.is_some() {
+        if parts.len() == k && parts.iter().all(|p| p.state.is_terminal()) {
+            let failures = parts
+                .iter()
+                .filter(|p| p.state != JobState::Succeeded)
+                .count();
+            let results: Vec<_> = parts
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "index": p.partition, "state": p.state, "result": p.result, "error": p.error
+                    })
+                })
+                .collect();
+            return Outcome::PlanFinished {
+                result: serde_json::json!({ "items": results }),
+                failures,
+            };
+        }
+        return Outcome::Running(
+            parts
+                .iter()
+                .map(|p| {
+                    if p.state.is_terminal() {
+                        1.0
+                    } else {
+                        p.fraction
+                    }
+                })
+                .sum::<f64>()
+                / k.max(1) as f64,
+        );
+    }
     let reduce = stages.iter().find(|s| s.kind == JobKind::Reduce);
     let ended_badly = |s: &Stage| matches!(s.state, JobState::Failed | JobState::Cancelled);
     if let Some(p) = parts.iter().find(|p| ended_badly(p)) {
@@ -359,6 +398,31 @@ async fn settle(s: &AppState, group: uuid::Uuid) -> Result<(), AppError> {
         Outcome::Failed(error) => {
             fail(&mut tx, group, &error).await?;
             wake = cancel_stages(&mut tx, group, "another stage of this job failed").await?;
+        }
+        Outcome::PlanFinished { result, failures } => {
+            let state = if failures == 0 {
+                JobState::Succeeded
+            } else {
+                JobState::Failed
+            };
+            let error = (failures > 0)
+                .then(|| format!("{failures} of {k} items or trials did not succeed."));
+            sqlx::query(
+                "UPDATE jobs SET state=$2,result=$3,error=$4,finished_at=now(),updated_at=now(),
+                 progress=jsonb_build_object('fraction',1.0,'step',NULL,'message','done','at',now())
+                 WHERE id=$1",
+            )
+            .bind(group)
+            .bind(finish(state))
+            .bind(result)
+            .bind(error)
+            .execute(&mut *tx)
+            .await?;
+            audit::append_tx(&mut tx, Event {
+                actor_account: None, actor_device: None, action: "job.group_complete",
+                target: Some(format!("job:{group}")),
+                detail: serde_json::json!({ "partitions": k, "state": finish(state), "failed": failures }),
+            }).await?;
         }
     }
     tx.commit().await?;

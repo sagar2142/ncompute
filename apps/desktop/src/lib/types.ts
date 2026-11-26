@@ -203,6 +203,7 @@ export interface StatusResponse {
     last_email?: string | null;
     /** The Ncompute account server built into this release: no join code needed. */
     account_server?: string | null;
+    local_host?: boolean;
   };
   sandbox: { available: boolean; engine_version: string | null; gpu_runtime: boolean; detail: string | null };
   fault_injection_enabled: boolean;
@@ -341,7 +342,29 @@ export interface JobSpec {
   /** Objects of other jobs, mounted at /nc/in/objects/<name>. */
   objects?: { scope: string; name: string }[];
   inline_files: Record<string, string>;
+  project?: { snapshot: string | null; entry: string | null } | null;
+  plan?: JobPlan | null;
+  collect_outputs?: boolean;
 }
+
+export type BatchItem = { kind: "file"; path: string } | { kind: "row"; values: Record<string, string> };
+export type ParameterValue = string | number | boolean | null;
+export type JobPlan =
+  | { kind: "batch"; items: BatchItem[] }
+  | { kind: "sweep"; parameters: Record<string, ParameterValue[]> };
+export type JobFileInfo = { path: string; bytes: number };
+export type JobFileKind = "project" | "inline" | "output";
+export type WorkspaceFiles = {
+  project: JobFileInfo[];
+  inline: JobFileInfo[];
+  outputs: JobFileInfo[];
+  output_warning: string | null;
+};
+export type JobHistoryItem = Pick<JobView, "id" | "name" | "state" | "epoch" | "progress" | "created_at" | "submitter_email" | "waiting_reason"> & {
+  device_name: string | null;
+  partitions: number | null;
+  plan_kind: JobPlan["kind"] | null;
+};
 
 export type JobKind = "single" | "group" | "partition" | "reduce";
 

@@ -54,6 +54,13 @@ HTTPS control plane), `NC_DATABASE_URL`. B can run on the Ncompute engine (`nc-a
 `docs/benchmarks/engine.md`). Scenario `10` needs both agents HEALTHY: a laptop on battery
 reports power WARM, so run it plugged in (or skip it).
 
+### First desktop job on Windows
+
+With WSL enabled and the desktop bundle resources staged, run `cargo build -p nc-agent -p nc-control-plane` and
+`node tests/e2e/desktop-first-job.mjs`. It creates an isolated WSL distro and desktop host, checks that Python is
+ready before connecting to any group, turns on sharing, and verifies a job result on the only computer in the group.
+The test simulates AC power and removes its temporary distro afterward. TCP 47700 must be free.
+
 ### Relay (NAT traversal) on one machine
 
 ```powershell

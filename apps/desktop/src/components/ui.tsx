@@ -231,6 +231,7 @@ export function Button({
   title,
   size = "md",
   full,
+  "aria-pressed": pressed,
 }: {
   children: ReactNode;
   onClick?: () => void;
@@ -240,6 +241,7 @@ export function Button({
   title?: string;
   size?: "md" | "lg";
   full?: boolean;
+  "aria-pressed"?: boolean;
 }) {
   const v = {
     primary: "bg-accent text-accent-fg hover:bg-accent-hover border-transparent",
@@ -251,6 +253,7 @@ export function Button({
     <button
       type={type}
       title={title}
+      aria-pressed={pressed}
       disabled={disabled}
       onClick={onClick}
       className={cx(

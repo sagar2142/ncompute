@@ -6,18 +6,20 @@ import { api } from "../lib/api";
 import { useAgent, usePoll } from "../lib/store";
 import type { EngineView, ImageView } from "../lib/types";
 import { JoinForm } from "./Auth";
+import { GroupInvite, GroupOption, HostGroup, type HostedGroup } from "./GroupSetup";
 
 export type Step = "welcome" | "prepare" | "account" | "ready";
 const STEPS: { id: Step; label: string; hint: string }[] = [
   { id: "welcome", label: "Welcome", hint: "What Ncompute does" },
   { id: "prepare", label: "Prepare this computer", hint: "The private engine for jobs" },
-  { id: "account", label: "Join a group", hint: "Paste a join code" },
-  { id: "ready", label: "Get ready", hint: "Job environments" },
+  { id: "account", label: "Set up a group", hint: "Host or join a group" },
+  { id: "ready", label: "Get ready", hint: "Join code or job environments" },
 ];
 
 /** First run: from a fresh install to a signed-in computer shared into a group. */
 export function Onboarding({ onDone, initial = "welcome" }: { onDone: () => void; initial?: Step }) {
   const [step, setStep] = useState<Step>(initial);
+  const [group, setGroup] = useState<HostedGroup | null>(null);
   const idx = STEPS.findIndex((s) => s.id === step);
   return (
     <div className="grid h-full grid-cols-[300px_minmax(0,1fr)] overflow-hidden">
@@ -58,8 +60,22 @@ export function Onboarding({ onDone, initial = "welcome" }: { onDone: () => void
         <div className="mx-auto max-w-[600px] px-10 py-14">
           {step === "welcome" && <Welcome next={() => setStep("prepare")} />}
           {step === "prepare" && <Prepare back={() => setStep("welcome")} next={() => setStep("account")} />}
-          {step === "account" && <AccountStep back={() => setStep("prepare")} next={() => setStep("ready")} />}
-          {step === "ready" && <Ready done={onDone} />}
+          {step === "account" && (
+            <AccountStep
+              back={() => setStep("prepare")}
+              joined={() => setStep("ready")}
+              hosted={(created) => {
+                setGroup(created);
+                setStep("ready");
+              }}
+            />
+          )}
+          {step === "ready" && (group ? (
+            <>
+              <Heading kicker="Step 4 of 4" title={`Invite computers to “${group.name}”`} />
+              <GroupInvite group={group} done={onDone} />
+            </>
+          ) : <Ready done={onDone} />)}
         </div>
       </main>
     </div>
@@ -221,21 +237,29 @@ function Prepare({ back, next }: { back: () => void; next: () => void }) {
   );
 }
 
-function AccountStep({ back, next }: { back: () => void; next: () => void }) {
+function AccountStep({ back, joined, hosted }: { back: () => void; joined: () => void; hosted: (group: HostedGroup) => void }) {
+  const [action, setAction] = useState<"host" | "join" | null>(null);
+  const chooseAgain = () => setAction(null);
   return (
     <>
-      <Heading kicker="Step 3 of 4" title="Join a group">
-        Ask the person who runs your group for a join code. It tells this computer exactly which host to trust, so nobody on the network can pretend to
-        be it. No email or password needed.
-      </Heading>
-      <div className="rounded-[var(--radius)] border border-line bg-surface p-6 shadow-[var(--shadow)]">
-        <JoinForm onDone={() => next()} />
-      </div>
-      <div className="mt-6 flex items-center justify-between">
-        <Button variant="ghost" onClick={back}>
-          Back
-        </Button>
-      </div>
+      <Heading kicker="Step 3 of 4" title={action === "host" ? "Host a group" : action === "join" ? "Join a group" : "Host or join a group"} />
+      {action === null ? (
+        <>
+          <div className="flex flex-col gap-3">
+            <GroupOption icon={<Icon.Group size={18} />} title="Host a group" onClick={() => setAction("host")}>
+              Start a private group on this computer and get a join code to share.
+            </GroupOption>
+            <GroupOption icon={<Icon.Arrow size={18} />} title="Join a group" onClick={() => setAction("join")}>
+              Connect to an existing group with a join code from its host.
+            </GroupOption>
+          </div>
+          <div className="mt-6"><Button variant="ghost" onClick={back}>Back</Button></div>
+        </>
+      ) : (
+        <div className="rounded-[var(--radius)] border border-line bg-surface p-6 shadow-[var(--shadow)]">
+          {action === "host" ? <HostGroup onBack={chooseAgain} onDone={hosted} /> : <JoinForm onBack={chooseAgain} onDone={joined} />}
+        </div>
+      )}
     </>
   );
 }
@@ -307,8 +331,7 @@ function Ready({ done }: { done: () => void }) {
   return (
     <>
       <Heading kicker="Step 4 of 4" title={needed.length > 0 && ready === needed.length ? "All set" : "Getting job environments"}>
-        This computer is in the group. It now copies the software that jobs run on (Python, PyTorch) straight from the group's other
-        computers. Every piece is checked against a fingerprint built into this app before it is used.
+        Ncompute sets up the Python environment and can copy additional environments from other computers in your group. It checks each environment against the app’s pinned fingerprint.
       </Heading>
       <ImageList images={images} />
       <div className="mt-8 flex items-center justify-between">

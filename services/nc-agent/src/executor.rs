@@ -19,6 +19,7 @@ use nc_api::control::{
     CompleteRequest, DeviceCommand, ExecutionRef, JobProgress, RejectRequest, RenewRequest,
     RenewResponse, RestoreSource,
 };
+use nc_cas::files::{DirExt, open_root};
 use nc_core::health::Severity;
 use nc_core::job::JobSpec;
 use nc_core::{Epoch, JobId};
@@ -40,7 +41,6 @@ const HOLD_LIMIT: Duration = Duration::from_secs(240);
 /// Keep retrying a command acknowledgement this long (control-plane outage or restart).
 const ACK_RETRY_FOR: Duration = Duration::from_secs(300);
 const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(180);
-const MAX_RESULT_BYTES: u64 = 1 << 20;
 /// Images probed at startup for the "cached images" heartbeat field.
 const STANDARD_IMAGES: &[&str] = &[
     "ncompute/worker-python:3.12-cpu",
@@ -443,6 +443,7 @@ async fn ack(
 pub async fn assignment_loop(s: Shared, cancel: CancellationToken) {
     let mut lc = control::LoopClient::new(&s, Duration::from_secs(40));
     let mut seen_cmds: HashSet<i64> = HashSet::new();
+    let mut last_device = None;
     loop {
         if cancel.is_cancelled() {
             break;
@@ -455,13 +456,13 @@ pub async fn assignment_loop(s: Shared, cancel: CancellationToken) {
                 .bearer_auth(token)
                 .send()
                 .await?;
-            control::decode::<AssignmentsResponse>(r).await
+            Ok((id, control::decode::<AssignmentsResponse>(r).await?))
         };
         let resp = tokio::select! {
             _ = cancel.cancelled() => break,
             r = poll => r,
         };
-        let resp = match resp {
+        let (id, resp) = match resp {
             Ok(r) => r,
             Err(e) => {
                 if !matches!(e, ControlError::NotSignedIn) {
@@ -471,6 +472,13 @@ pub async fn assignment_loop(s: Shared, cancel: CancellationToken) {
                 continue;
             }
         };
+        if s.control.read().device_id != Some(id) {
+            continue;
+        }
+        if last_device != Some(id) {
+            seen_cmds.clear();
+            last_device = Some(id);
+        }
         // Fence anything we run that the control plane no longer lists as valid
         // (held migration destinations do not own a lease yet and are exempt).
         let valid: HashSet<ExecutionRef> = resp.valid.iter().copied().collect();
@@ -519,7 +527,7 @@ pub async fn assignment_loop(s: Shared, cancel: CancellationToken) {
 
 // ---------------------------------------------------------------- admission
 
-fn admit(
+async fn admit(
     s: &Shared,
     job: JobId,
     epoch: Epoch,
@@ -551,17 +559,19 @@ fn admit(
     if spec.network && !policy.workloads.allow_network {
         return Err("owner does not allow network access".into());
     }
-    if spec.network
-        && !s
-            .executor
-            .cached_images()
-            .iter()
-            .any(|i| i == nc_executor::EGRESS_IMAGE)
-    {
-        return Err(format!(
-            "network access needs the egress proxy image {}, which is not installed here",
-            nc_executor::EGRESS_IMAGE
-        ));
+    if spec.network {
+        let sb = s.executor.sandbox().ok_or("sandbox unavailable")?;
+        let installed = sb.image_id(nc_executor::EGRESS_IMAGE).await;
+        let expected = s.images.lock.as_ref().and_then(|lock| {
+            lock.images
+                .iter()
+                .find(|image| image.reference == nc_executor::EGRESS_IMAGE)
+        });
+        if installed.is_none()
+            || expected.is_some_and(|image| installed.as_deref() != Some(image.id.as_str()))
+        {
+            return Err("network access needs the current egress proxy image".into());
+        }
     }
     if spec.requires_gpu() && !policy.workloads.allow_gpu {
         return Err("owner does not allow GPU workloads".into());
@@ -640,7 +650,7 @@ async fn run(
         Mode::Granted { .. } => None,
     };
 
-    let reservation = match admit(&s, job, epoch, &spec) {
+    let reservation = match admit(&s, job, epoch, &spec).await {
         Ok(r) => r,
         Err(why) => {
             tracing::info!(%job, reason = %why, "refusing work");
@@ -762,6 +772,8 @@ async fn run(
                 result: None,
                 log_lines: vec![],
                 duration_ms: 0,
+                outputs: Default::default(),
+                output_warning: None,
             };
             let _: Result<serde_json::Value, _> =
                 post_json(&s, &http, &path("complete"), &done).await;
@@ -781,13 +793,19 @@ async fn materialize_checkpoint(
         .map_err(|e| format!("checkpoint transfer: {e}"))?;
     let cas = s.cas.clone();
     let hash = src.manifest_hash.clone();
-    let dest = ws.join("ckpt").join(src.seq.to_string());
+    let workspace = ws.to_owned();
+    let seq = src.seq.to_string();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let h = nc_core::Hash32::from_hex(&hash).map_err(|e| e.to_string())?;
         let m = cas.get_manifest(&h).map_err(|e| e.to_string())?;
         cas.verify(&m)
             .map_err(|e| format!("verification failed: {e}"))?;
-        cas.materialize(&m, &dest).map_err(|e| e.to_string())
+        let ckpt = open_root(&workspace)
+            .and_then(|root| root.open_dir_nofollow("ckpt"))
+            .map_err(|e| e.to_string())?;
+        ckpt.create_dir(&seq).map_err(|e| e.to_string())?;
+        let dest = ckpt.open_dir_nofollow(&seq).map_err(|e| e.to_string())?;
+        cas.materialize_into(&m, &dest).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -811,6 +829,12 @@ async fn execute(
 
     // 0. Workspace (inputs + control dir).
     nc_executor::prepare_workspace(ws).map_err(|e| e.to_string())?;
+    if spec.project.is_some() {
+        tokio::select! {
+            _ = stop.cancelled() => return Err("stopped while getting project files".into()),
+            result = crate::workspaces::materialize(s, http, job, ws) => result?,
+        }
+    }
     for (rel, content) in &spec.inline_files {
         let p = ws.join("in").join(rel);
         if let Some(parent) = p.parent() {
@@ -857,6 +881,13 @@ async fn execute(
     };
     let mut transfer_stats = None;
     let mut env = spec.env.clone();
+    if spec.project.is_some() {
+        let path = env.entry("PYTHONPATH".into()).or_default();
+        if !path.is_empty() {
+            path.insert(0, ':');
+        }
+        path.insert_str(0, "/nc/in/project");
+    }
     if let Some(src) = &restore {
         let t = Instant::now();
         let st = tokio::select! {
@@ -923,7 +954,9 @@ async fn execute(
             .map(|g| g.uuid.clone())
     });
     let mut args = spec.command.clone();
-    if args.is_empty() {
+    if let Some(entry) = spec.project.as_ref().and_then(|p| p.entry.as_deref()) {
+        args.insert(0, format!("/nc/in/project/{entry}"));
+    } else if args.is_empty() {
         args.push("/nc/in/main.py".into());
     }
     let (restored_tx, restored_rx) = oneshot::channel();
@@ -1174,8 +1207,20 @@ async fn execute(
             exit.error = Some(format!("could not publish objects: {e}"));
         }
     }
-    let result = read_result(ws);
+    let result = crate::workspaces::read_result(ws);
     let _ = sandbox.remove(&cid).await;
+    let (outputs, output_warning) = if spec.collect_outputs {
+        let ws = ws.to_owned();
+        match tokio::task::spawn_blocking(move || crate::workspaces::collect(&ws)).await {
+            Ok(files) => files,
+            Err(e) => (
+                Default::default(),
+                Some(format!("Could not collect outputs: {e}")),
+            ),
+        }
+    } else {
+        Default::default()
+    };
     let pending: Vec<String> = s
         .executor
         .tasks
@@ -1190,6 +1235,8 @@ async fn execute(
         result,
         log_lines: pending.into_iter().rev().take(100).rev().collect(),
         duration_ms: t_launch.elapsed().as_millis() as u64,
+        outputs,
+        output_warning,
     })
 }
 
@@ -1373,12 +1420,17 @@ async fn ingest_and_register(
     ws: &Path,
     saved: &Saved,
 ) -> Result<CheckpointView, String> {
-    let dir = ws.join("ckpt").join(saved.seq.to_string());
+    let workspace = ws.to_owned();
+    let seq = saved.seq.to_string();
     let cas = s.cas.clone();
     let meta = serde_json::json!({ "job": job, "epoch": epoch.0, "seq": saved.seq, "step": saved.step, "state_digest": saved.state_digest, "created_at": Utc::now() });
     let t = Instant::now();
     let (hash, stats) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let (m, stats) = cas.ingest_dir(&dir, meta).map_err(|e| e.to_string())?;
+        let dir = open_root(&workspace)
+            .and_then(|root| root.open_dir_nofollow("ckpt"))
+            .and_then(|ckpt| ckpt.open_dir_nofollow(&seq))
+            .map_err(|e| e.to_string())?;
+        let (m, stats) = cas.ingest_open_dir(&dir, meta).map_err(|e| e.to_string())?;
         let h = cas.put_manifest(&m).map_err(|e| e.to_string())?;
         Ok((h, stats))
     })
@@ -1764,10 +1816,15 @@ async fn publish_objects(
     epoch: Epoch,
     ws: &Path,
 ) -> Result<(), String> {
-    let root = ws.join("out").join("objects");
-    let Ok(entries) = std::fs::read_dir(&root) else {
-        return Ok(()); // nothing published
+    let output = open_root(ws)
+        .and_then(|root| root.open_dir_nofollow("out"))
+        .map_err(|e| e.to_string())?;
+    let root = match output.open_dir_nofollow("objects") {
+        Ok(root) => root,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("invalid object output directory: {e}")),
     };
+    let entries = root.entries().map_err(|e| e.to_string())?;
     let mut names: Vec<String> = entries
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
@@ -1780,10 +1837,13 @@ async fn publish_objects(
                 "{name:?} is not a valid object name (a-z 0-9 . _ -)"
             ));
         }
-        let (cas, dir) = (s.cas.clone(), root.join(&name));
+        let (cas, dir) = (
+            s.cas.clone(),
+            root.open_dir_nofollow(&name).map_err(|e| e.to_string())?,
+        );
         let meta = serde_json::json!({ "object": name, "job": job, "epoch": epoch.0, "created_at": Utc::now() });
         let (hash, size) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-            let (m, stats) = cas.ingest_dir(&dir, meta).map_err(|e| e.to_string())?;
+            let (m, stats) = cas.ingest_open_dir(&dir, meta).map_err(|e| e.to_string())?;
             Ok((
                 cas.put_manifest(&m).map_err(|e| e.to_string())?,
                 stats.logical_bytes,
@@ -1850,16 +1910,6 @@ fn write_lease_file(ws: &Path, deadline: Instant, epoch: Epoch) {
         "lease.json",
         &serde_json::json!({ "deadline_unix": unix_now + remaining, "epoch": epoch.0 }),
     );
-}
-
-/// Read `/nc/out/result.json` (bounded size, must be valid JSON).
-fn read_result(ws: &Path) -> Option<serde_json::Value> {
-    let p = ws.join("out").join("result.json");
-    let meta = std::fs::metadata(&p).ok()?;
-    if !meta.is_file() || meta.len() > MAX_RESULT_BYTES {
-        return None;
-    }
-    serde_json::from_slice(&std::fs::read(&p).ok()?).ok()
 }
 
 /// Periodically sample container usage into the `utilized` capacity layer.

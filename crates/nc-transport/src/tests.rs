@@ -453,4 +453,5 @@ fn pinned_https_accepts_only_the_pinned_control_plane_key() {
     );
     // A pin must be 16..=32 bytes.
     assert!(tls::pinned_https_client(&fp.0[..8]).is_err());
+    assert!(handshake(tls::denying_https_client(), server()).is_err());
 }

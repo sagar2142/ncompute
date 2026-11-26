@@ -16,14 +16,14 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 nc-api.workspace = true
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 directories.workspace = true
 tokio.workspace = true
 parking_lot.workspace = true
-tauri-plugin-updater = "2"
+tauri-plugin-updater = "2.14.1"
 semver = "1"
 base64.workspace = true
 url = "2"

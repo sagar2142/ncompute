@@ -77,6 +77,7 @@ pub fn router(state: Shared, port: u16) -> Router {
         .route("/v1/telemetry/history", get(telemetry_history))
         .route("/v1/notifications", get(notifications))
         .route("/v1/sharing", get(get_sharing).put(put_sharing))
+        .route("/v1/sharing/pause", post(pause_sharing_api))
         .route("/v1/resources", get(resources))
         .route("/v1/storage", get(storage))
         .route("/v1/emergency-stop", post(emergency_stop))
@@ -93,6 +94,8 @@ pub fn router(state: Shared, port: u16) -> Router {
         .route("/v1/rooms/{room_id}/share-this-device", post(share_device))
         .route("/v1/rooms/{room_id}/join-code", post(room_join_code))
         .route("/v1/onboard/join", post(onboard_join))
+        .route("/v1/onboard/host", post(onboard_host))
+        .route("/v1/onboard/resume-host", post(resume_host))
         .route("/v1/engine", get(engine_status))
         .route("/v1/engine/enable-wsl", post(engine_enable_wsl))
         .route("/v1/engine/restart", post(engine_restart))
@@ -119,7 +122,19 @@ pub fn router(state: Shared, port: u16) -> Router {
         .route("/v1/peers/{device_id}/ping", post(ping_peer))
         .route("/v1/workloads/local", get(local_workloads))
         .route("/v1/rooms/{room_id}/jobs", get(room_jobs).post(submit_job))
+        .route("/v1/rooms/{room_id}/job-history", get(job_history))
+        .route(
+            "/v1/rooms/{room_id}/workspace-jobs",
+            post(submit_workspace).layer(axum::extract::DefaultBodyLimit::max(
+                nc_core::workspace::FILE_REQUEST_LIMIT,
+            )),
+        )
         .route("/v1/jobs/{job_id}", get(job))
+        .route("/v1/jobs/{job_id}/files", get(workspace_files))
+        .route(
+            "/v1/jobs/{job_id}/files/{kind}/{index}",
+            get(workspace_file),
+        )
         .route("/v1/jobs/{job_id}/cancel", post(cancel_job))
         .route("/v1/jobs/{job_id}/migrate", post(migrate_job))
         .route("/v1/rooms/{room_id}/migrations", get(room_migrations))
@@ -170,6 +185,7 @@ async fn status(State(s): State<Shared>) -> ApiResult<StatusResponse> {
             .ends_with(nc_api::control::DEVICE_ACCOUNT_DOMAIN)
     });
     let last_email = control::last_email(&s).await;
+    let local_host = s.host.is_local(c.url.as_deref());
     Ok(Json(StatusResponse {
         agent_version: env!("CARGO_PKG_VERSION").into(),
         protocol_version: nc_core::PROTOCOL_VERSION.into(),
@@ -190,6 +206,7 @@ async fn status(State(s): State<Shared>) -> ApiResult<StatusResponse> {
             session_expired: c.session_expired,
             last_email,
             account_server: control::account_server().map(str::to_string),
+            local_host,
         },
         sandbox: {
             let info = s.executor.engine_info();
@@ -257,8 +274,21 @@ async fn get_sharing(State(s): State<Shared>) -> ApiResult<SharingPolicy> {
 /// Owner changes sharing limits. Applies locally and immediately (the owner's copy wins).
 async fn put_sharing(
     State(s): State<Shared>,
-    Json(p): Json<SharingPolicy>,
+    Json(mut p): Json<SharingPolicy>,
 ) -> ApiResult<SharingPolicy> {
+    let factory_enabled = SharingPolicy {
+        enabled: true,
+        ..SharingPolicy::default()
+    };
+    // Older desktop hosts can have a factory policy with zero capacity. An explicit
+    // toggle to On should start sharing with meaningful limits.
+    if p == factory_enabled
+        && s.policy.read().version == 0
+        && s.host.is_local(s.control.read().url.as_deref())
+    {
+        p = group_defaults(&s, false);
+        p.enabled = true;
+    }
     Ok(Json(apply_policy(&s, p).await?))
 }
 
@@ -327,17 +357,19 @@ async fn apply_policy(s: &Shared, mut p: SharingPolicy) -> Result<SharingPolicy,
     Ok(p)
 }
 
-/// Sharing limits for a computer that just joined a room with a join code: modest, and
-/// easy to change in the app. Half the cores (at most 8), a quarter of the memory (at most
-/// 8 GiB), 10 GiB of storage, never on battery, standard job images only, and the GPU only
-/// if the owner ticked it.
-fn join_policy(s: &Shared, share_gpu: bool) -> SharingPolicy {
+/// Suggested group limits: half the cores (at most 8), a quarter of the memory
+/// (at most 8 GiB), 10 GiB of storage, and standard job images. Battery use stays
+/// disabled and the GPU is included only if the owner opts in.
+fn group_defaults(s: &Shared, share_gpu: bool) -> SharingPolicy {
     let inv = s.inventory.read();
     let mut p = s.policy.read().clone();
-    p.enabled = true;
-    p.cpu.max_cores = (inv.cpu.logical_cores / 2).clamp(1, 8);
+    p.cpu.max_cores = (inv.cpu.logical_cores / 2)
+        .clamp(1, 8)
+        .min(inv.cpu.logical_cores);
     p.cpu.max_utilization_pct = 80;
-    p.memory.max_bytes = (inv.memory.total_bytes / 4).clamp(1 << 30, 8 << 30);
+    p.memory.max_bytes = (inv.memory.total_bytes / 4)
+        .clamp(1 << 30, 8 << 30)
+        .min(inv.memory.total_bytes);
     p.storage.max_bytes = 10 << 30;
     p.power.allow_on_battery = false;
     p.workloads.allowed_images = vec![
@@ -386,7 +418,9 @@ async fn join_and_share(
         .ok_or_else(|| AppError::invalid("the control plane returned no room"))?;
     let current = s.policy.read().clone();
     if !current.enabled || (share_gpu && !current.workloads.allow_gpu) {
-        apply_policy(s, join_policy(s, share_gpu)).await?;
+        let mut policy = group_defaults(s, share_gpu);
+        policy.enabled = true;
+        apply_policy(s, policy).await?;
     }
     let device_id = s
         .control
@@ -422,9 +456,96 @@ async fn onboard_join(
             "Use at most 60 characters for your name.",
         ));
     }
+    let _setup = s.host.setup.lock().await;
     Ok(Json(
         join_and_share(&s, &code, r.share_gpu, r.display_name.as_deref()).await?,
     ))
+}
+
+#[derive(Deserialize)]
+struct OnboardHost {
+    display_name: String,
+    group_name: String,
+}
+
+async fn onboard_host(
+    State(s): State<Shared>,
+    Json(req): Json<OnboardHost>,
+) -> ApiResult<serde_json::Value> {
+    let name = req.display_name.trim();
+    let group = req.group_name.trim();
+    if name.is_empty() || name.chars().count() > 60 {
+        return Err(AppError::invalid("Enter your name (up to 60 characters)."));
+    }
+    if group.is_empty() || group.len() > 80 {
+        return Err(AppError::invalid("Enter a shorter group name."));
+    }
+    if crate::host::lan_address().is_none() {
+        return Err(AppError::unavailable(
+            "Connect this computer to your local network to host a group.",
+        ));
+    }
+    let _setup = s.host.setup.lock().await;
+    let changing_host = {
+        let c = s.control.read();
+        let remote = c
+            .url
+            .as_deref()
+            .is_some_and(|url| !s.host.is_local(Some(url)));
+        if remote && c.session_token.is_some() {
+            return Err(AppError::invalid(
+                "Disconnect from your current group before hosting a new one.",
+            ));
+        }
+        remote
+    };
+    if changing_host {
+        pause_sharing(&s).await?;
+        if s.executor.running_count() > 0 {
+            return Err(AppError::unavailable(
+                "This computer is finishing its previous group's jobs. Try again once they stop.",
+            ));
+        }
+    }
+    let pin = s.host.start(&s.db).await?;
+    control::sign_in_local_host(&s, pin, Some(name)).await?;
+
+    use nc_api::control::{RoomRole, RoomView};
+    let rooms: Vec<RoomView> = serde_json::from_value(control::user_get(&s, "/v1/rooms").await?)
+        .map_err(anyhow::Error::from)?;
+    let room = match rooms
+        .into_iter()
+        .find(|room| room.my_role == RoomRole::Owner && room.name == group)
+    {
+        Some(room) => room,
+        None => serde_json::from_value(
+            control::user_post(
+                &s,
+                "/v1/rooms",
+                &nc_api::control::CreateRoomRequest { name: group.into() },
+            )
+            .await?,
+        )
+        .map_err(anyhow::Error::from)?,
+    };
+    if s.policy.read().version == 0 {
+        // Fill the limits for the host's first explicit opt-in. Leave sharing paused.
+        apply_policy(&s, group_defaults(&s, false)).await?;
+    }
+    attach_this_device(&s, room.id.0).await?;
+    s.heartbeat_now.notify_one();
+    Ok(Json(control::room_join_code(&s, room.id.0).await?))
+}
+
+async fn resume_host(State(s): State<Shared>) -> Result<StatusCode, AppError> {
+    let _setup = s.host.setup.lock().await;
+    if !s.host.is_local(s.control.read().url.as_deref()) {
+        return Err(AppError::invalid("This computer has no local group host."));
+    }
+    let pin = s.host.start(&s.db).await?;
+    control::sign_in_local_host(&s, pin, None).await?;
+    s.heartbeat_now.notify_one();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Sign in or create an account (ADR-0019); with a join code, also join its group and
@@ -447,6 +568,7 @@ async fn account_auth(
     {
         return Err(AppError::invalid("Enter your name."));
     }
+    let _setup = s.host.setup.lock().await;
     let signed = control::authenticate(&s, code.as_ref(), &r).await?;
     let room = match &code {
         Some(c) => Some(join_and_share(&s, c, r.share_gpu, None).await?),
@@ -464,6 +586,7 @@ async fn account_claim(
     State(s): State<Shared>,
     Json(r): Json<nc_api::control::ClaimAccountRequest>,
 ) -> ApiResult<serde_json::Value> {
+    let _setup = s.host.setup.lock().await;
     Ok(Json(control::claim_account(&s, &r).await?))
 }
 
@@ -622,18 +745,30 @@ async fn sign_in(
     State(s): State<Shared>,
     Json(req): Json<SignInRequest>,
 ) -> ApiResult<SignInResponse> {
+    let _setup = s.host.setup.lock().await;
     Ok(Json(control::sign_in(&s, req).await?))
 }
 
 /// Sign out: sharing pauses first (running jobs continue on other computers), then the
 /// session ends here and on the control plane. The device stays registered.
 async fn sign_out(State(s): State<Shared>) -> Result<StatusCode, AppError> {
+    let _setup = s.host.setup.lock().await;
+    pause_sharing(&s).await?;
+    control::sign_out(&s).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn pause_sharing(s: &Shared) -> Result<(), AppError> {
     let mut p = s.policy.read().clone();
     if p.enabled {
         p.enabled = false;
-        apply_policy(&s, p).await?;
+        apply_policy(s, p).await?;
     }
-    control::sign_out(&s).await?;
+    Ok(())
+}
+
+async fn pause_sharing_api(State(s): State<Shared>) -> Result<StatusCode, AppError> {
+    pause_sharing(&s).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -681,19 +816,26 @@ async fn share_device(
     State(s): State<Shared>,
     axum::extract::Path(room_id): axum::extract::Path<uuid::Uuid>,
 ) -> ApiResult<serde_json::Value> {
+    Ok(Json(attach_this_device(&s, room_id).await?))
+}
+
+async fn attach_this_device(
+    s: &Shared,
+    room_id: uuid::Uuid,
+) -> Result<serde_json::Value, AppError> {
     let device_id = s
         .control
         .read()
         .device_id
         .ok_or(control::ControlError::NotSignedIn)?;
     let body = nc_api::control::AttachDeviceRequest { device_id };
-    let v = control::user_post(&s, &format!("/v1/rooms/{room_id}/devices"), &body).await?;
+    let v = control::user_post(s, &format!("/v1/rooms/{room_id}/devices"), &body).await?;
     s.db.audit(
         "room.share_device",
         serde_json::json!({ "room_id": room_id }),
     )
     .await?;
-    Ok(Json(v))
+    Ok(v)
 }
 
 async fn set_override(
@@ -867,9 +1009,59 @@ async fn submit_job(
     let body = nc_api::control::SubmitJobRequest {
         spec,
         submitter_device: device,
+        files: Default::default(),
+        request_id: None,
     };
     Ok(Json(
         control::user_post(&s, &format!("/v1/rooms/{room_id}/jobs"), &body).await?,
+    ))
+}
+
+async fn submit_workspace(
+    State(s): State<Shared>,
+    axum::extract::Path(room_id): axum::extract::Path<uuid::Uuid>,
+    Json(mut req): Json<nc_api::control::SubmitJobRequest>,
+) -> ApiResult<serde_json::Value> {
+    req.spec.validate().map_err(AppError::invalid)?;
+    req.submitter_device = s.control.read().device_id;
+    Ok(Json(
+        control::user_post(&s, &format!("/v1/rooms/{room_id}/workspace-jobs"), &req).await?,
+    ))
+}
+
+async fn job_history(
+    State(s): State<Shared>,
+    axum::extract::Path(room_id): axum::extract::Path<uuid::Uuid>,
+    Query(q): Query<nc_api::control::JobListQuery>,
+) -> ApiResult<serde_json::Value> {
+    let mut path = format!(
+        "/v1/rooms/{room_id}/job-history?limit={}",
+        q.limit.unwrap_or(30)
+    );
+    if let Some(id) = q.before {
+        path.push_str(&format!("&before={id}"));
+    }
+    Ok(Json(control::user_get(&s, &path).await?))
+}
+
+async fn workspace_files(
+    State(s): State<Shared>,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+) -> ApiResult<serde_json::Value> {
+    Ok(Json(
+        control::user_get(&s, &format!("/v1/jobs/{id}/files")).await?,
+    ))
+}
+
+async fn workspace_file(
+    State(s): State<Shared>,
+    axum::extract::Path((id, kind, index)): axum::extract::Path<(uuid::Uuid, String, usize)>,
+) -> ApiResult<serde_json::Value> {
+    if !matches!(kind.as_str(), "project" | "inline" | "output") {
+        return Err(AppError::invalid("Invalid job file type."));
+    }
+    Ok(Json(
+        control::user_get(&s, &format!("/v1/jobs/{id}/files/{kind}/{index}")).await?,
     ))
 }
 
