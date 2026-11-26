@@ -37,9 +37,11 @@ struct Running {
 
 impl Host {
     pub async fn new(dir: PathBuf, postgres_bin: Option<PathBuf>, db: &Db) -> anyhow::Result<Self> {
+        // Tauri resolves bundled resources to verbatim Windows paths. PostgreSQL rewrites
+        // their separators when locating and launching its companion programs.
         Ok(Self {
-            dir,
-            postgres_bin,
+            dir: dunce::simplified(&dir).to_path_buf(),
+            postgres_bin: postgres_bin.map(|bin| dunce::simplified(&bin).to_path_buf()),
             configured: AtomicBool::new(db.get_setting(OWNER).await?.is_some()),
             setup: Mutex::new(()),
             running: Mutex::new(None),
@@ -220,11 +222,16 @@ async fn init_database(
     .await
     .context("initializing the local database timed out")?
     .context("starting PostgreSQL initialization")?;
-    ensure!(
-        output.status.success(),
-        "Could not initialize the local database: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    if !output.status.success() {
+        tracing::warn!(
+            status = %output.status,
+            stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+            "PostgreSQL initialization failed"
+        );
+        bail!(
+            "Could not initialize the local database. See logs/agent.log in the agent data folder."
+        );
+    }
     std::fs::rename(data, pgdata).context("saving the local PostgreSQL cluster")
 }
 

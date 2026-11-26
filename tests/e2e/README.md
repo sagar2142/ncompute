@@ -60,6 +60,7 @@ With WSL enabled and the desktop bundle resources staged, run `cargo build -p nc
 `node tests/e2e/desktop-first-job.mjs`. It creates an isolated WSL distro and desktop host, checks that Python is
 ready before connecting to any group, turns on sharing, and verifies a job result on the only computer in the group.
 The test simulates AC power and removes its temporary distro afterward. TCP 47700 must be free.
+Set `NC_DESKTOP_TEST_INSTALL_DIR` to the path of an installed or extracted Windows bundle to test its binaries and resources.
 
 ### Relay (NAT traversal) on one machine
 

@@ -3,13 +3,14 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { access, mkdtemp, open } from "node:fs/promises";
 import { createServer } from "node:net";
-import { basename, join, resolve } from "node:path";
+import { basename, join, resolve, toNamespacedPath } from "node:path";
 import { agent, follow, REPO, sleep, spec } from "./agent.mjs";
 
 assert.equal(process.platform, "win32", "This test uses the Windows installer resources and WSL.");
 const target = resolve(REPO, "target");
-const resources = resolve(REPO, "apps/desktop/src-tauri/resources");
-const bin = process.env.NC_DESKTOP_TEST_BIN_DIR ?? join(target, "debug");
+const installed = process.env.NC_DESKTOP_TEST_INSTALL_DIR;
+const resources = installed ?? resolve(REPO, "apps/desktop/src-tauri/resources");
+const bin = installed ?? process.env.NC_DESKTOP_TEST_BIN_DIR ?? join(target, "debug");
 const agentExe = join(bin, "nc-agent.exe");
 await Promise.all([
   agentExe,
@@ -34,7 +35,9 @@ const processA = spawn(agentExe, [
   "--data-dir", root, "--api-port", "0", "--quic-bind", "127.0.0.1:0",
   "--engine", "ncompute", "--engine-distro", distro, "--engine-bundle",
   join(resources, "engine/engine-rootfs.tar.gz"), "--image-lock",
-  join(resources, "images.lock.json"), "--host-postgres-bin", join(resources, "postgres/bin"),
+  join(resources, "images.lock.json"),
+  // Tauri's Windows resource directory comes from a canonicalized executable path.
+  "--host-postgres-bin", toNamespacedPath(resolve(resources, "postgres/bin")),
   "--enable-fault-injection",
 ], { windowsHide: true, stdio: ["ignore", log.fd, log.fd] });
 await log.close();

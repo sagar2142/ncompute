@@ -59,6 +59,7 @@ base64.workspace = true
 subtle.workspace = true
 hex.workspace = true
 tempfile.workspace = true
+dunce = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
