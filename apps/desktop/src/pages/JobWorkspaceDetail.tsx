@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Button, Card, Notice } from "../components/ui";
-import { AgentError, api } from "../lib/api";
+import { AgentError, api, isDesktop } from "../lib/api";
 import { bytes } from "../lib/format";
 import { planLabel, saveJobFile, saveJobText } from "../lib/jobWorkspace";
 import { usePoll } from "../lib/store";
@@ -14,13 +14,18 @@ export function JobFilesPanel({ job }: { job: JobView }) {
   const fileSet = usePoll(() => api.workspaceFiles(job.id), 0, [job.id, job.state]);
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [artifact, setArtifact] = useState<{ name: string; files: JobFileInfo[] } | null>(null);
 
-  async function download(kind: JobFileKind, index: number) {
+  async function download(kind: JobFileKind, index: number, info: JobFileInfo) {
     setPending(`${kind}/${index}`);
     setError(null);
     try {
-      const file = await api.workspaceDownload(job.id, kind, index);
-      saveJobFile(file.path, file.data);
+      if (kind === "project" && info.bytes > 64 * 1024 * 1024) {
+        await api.saveJobFile(job.id, null, index, info.path.split("/").at(-1)!);
+      } else {
+        const file = await api.workspaceDownload(job.id, kind, index);
+        saveJobFile(file.path, file.data);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally { setPending(null); }
@@ -60,12 +65,36 @@ export function JobFilesPanel({ job }: { job: JobView }) {
                 <li key={file.path} className="flex items-center gap-3 py-1 text-xs">
                   <span className="min-w-0 flex-1 break-all">{file.path}</span>
                   <span className="shrink-0 text-ink-2">{bytes(file.bytes)}</span>
-                  <Button variant="ghost" disabled={pending !== null} onClick={() => download(group.kind, i)}>{pending === `${group.kind}/${i}` ? "Downloading…" : "Download"}</Button>
+                  <Button variant="ghost" disabled={pending !== null || (!isDesktop && group.kind === "project" && file.bytes > 64 * 1024 * 1024)} onClick={() => download(group.kind, i, file)}>{pending === `${group.kind}/${i}` ? "Downloading…" : "Download"}</Button>
                 </li>
               ))}
             </ul>
           </section>
         ))}
+        {!!job.objects?.length && <section>
+          <h3 className="text-xs font-semibold text-ink">Shared artifacts</h3>
+          {job.objects.map(object => <div key={object.id} className="flex items-center justify-between gap-2 py-1 text-xs">
+            <span>{object.name} · {bytes(object.size_bytes)}</span>
+            <Button variant="ghost" disabled={pending !== null} onClick={async () => {
+              setPending(object.name); setError(null);
+              try {
+                setArtifact({ name: object.name, files: await api.artifactFiles(job.id, object.name) });
+              } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+              finally { setPending(null); }
+            }}>{pending === object.name ? "Retrieving…" : "View files"}</Button>
+          </div>)}
+          {artifact && <ul className="ml-2 max-h-40 divide-y divide-line overflow-auto">
+            {artifact.files.map((file, index) => <li key={file.path} className="flex items-center justify-between gap-2 py-1 text-xs">
+              <span>{artifact.name}/{file.path} · {bytes(file.bytes)}</span>
+              <Button variant="ghost" disabled={!isDesktop || pending !== null} onClick={async () => {
+                setPending(file.path); setError(null);
+                try { await api.saveJobFile(job.id, artifact.name, index, file.path.split("/").at(-1)!); }
+                catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+                finally { setPending(null); }
+              }}>{pending === file.path ? "Downloading…" : "Download"}</Button>
+            </li>)}
+          </ul>}
+        </section>}
       </div>
     </Card>
   );

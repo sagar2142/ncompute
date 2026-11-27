@@ -135,6 +135,7 @@ pub fn router(state: Shared, port: u16) -> Router {
         .route("/v1/peers/{device_id}/verify", post(verify_peer))
         .route("/v1/peers/{device_id}/ping", post(ping_peer))
         .route("/v1/workloads/local", get(local_workloads))
+        .route("/v1/images/import-cuda", post(crate::images::import_cuda))
         .route("/v1/rooms/{room_id}/jobs", get(room_jobs).post(submit_job))
         .route(
             "/v1/rooms/{room_id}/automations",
@@ -145,6 +146,8 @@ pub fn router(state: Shared, port: u16) -> Router {
             axum::routing::delete(room_tools),
         )
         .route("/v1/rooms/{room_id}/automations/{id}/run", post(room_tools))
+        .route("/v1/rooms/{room_id}/training", post(room_tools))
+        .route("/v1/rooms/{room_id}/training/{id}/resume", post(room_tools))
         .route(
             "/v1/rooms/{room_id}/datasets",
             get(room_tools).post(room_tools),
@@ -170,6 +173,18 @@ pub fn router(state: Shared, port: u16) -> Router {
         )
         .route("/v1/jobs/{job_id}", get(job))
         .route("/v1/jobs/{job_id}/files", get(workspace_files))
+        .route(
+            "/v1/jobs/{job_id}/project-download/{index}",
+            get(crate::workspaces::project_download),
+        )
+        .route(
+            "/v1/jobs/{job_id}/artifacts/{object}/files",
+            get(crate::workspaces::artifact_files),
+        )
+        .route(
+            "/v1/jobs/{job_id}/artifacts/{object}/files/{index}",
+            get(crate::workspaces::artifact_download),
+        )
         .route(
             "/v1/jobs/{job_id}/files/{kind}/{index}",
             get(workspace_file),
@@ -333,16 +348,27 @@ async fn put_sharing(
 
 /// Validate, persist and enforce a new sharing policy (evicting what no longer fits).
 async fn apply_policy(s: &Shared, mut p: SharingPolicy) -> Result<SharingPolicy, AppError> {
+    let _update = s.policy_update.lock().await;
     let current = s.policy.read().clone();
+    if p.version != current.version {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            codes::CONFLICT,
+            "Sharing settings changed. Reload them before saving.",
+        ));
+    }
     p.validate(&s.inventory.read())
         .map_err(|e| AppError::invalid(e.to_string()))?;
     p.version = current.version + 1;
     s.db.save_policy(&p).await?;
     *s.policy.write() = p.clone();
     s.upload.set_mbps(p.network.max_upload_mbps);
-    s.db
+    if let Err(error) = s.db
         .audit("sharing.update", serde_json::json!({ "from_version": current.version, "to_version": p.version, "enabled": p.enabled }))
-        .await?;
+        .await
+    {
+        tracing::warn!(%error, "could not audit sharing policy update");
+    }
     tracing::info!(
         version = p.version,
         enabled = p.enabled,
@@ -393,6 +419,7 @@ async fn apply_policy(s: &Shared, mut p: SharingPolicy) -> Result<SharingPolicy,
         );
     }
     s.images.wake.notify_one();
+    s.heartbeat_now.notify_one();
     Ok(p)
 }
 
@@ -487,7 +514,7 @@ async fn room_tools(
                 serde_json::from_slice(&body)
                     .map_err(|_| AppError::invalid("Invalid group tools request."))?
             };
-            if path.ends_with("/automations") {
+            if path.ends_with("/automations") || path.ends_with("/training") {
                 let data = body
                     .as_object_mut()
                     .ok_or_else(|| AppError::invalid("Expected a schedule."))?;
@@ -819,18 +846,29 @@ async fn resources(State(s): State<Shared>) -> ApiResult<serde_json::Value> {
 
 /// Stop all remote workloads now and disable sharing. Works without the control plane.
 async fn emergency_stop(State(s): State<Shared>) -> ApiResult<EmergencyStopResponse> {
+    let _update = s.policy_update.lock().await;
     let mut p = s.policy.read().clone();
     p.enabled = false;
     p.version += 1;
-    s.db.save_policy(&p).await?;
-    *s.policy.write() = p;
+    *s.policy.write() = p.clone();
     let stopped = s.executor.stop_all_local("emergency stop by device owner");
-    s.db.audit("emergency_stop", serde_json::json!({ "stopped": stopped }))
-        .await?;
+    s.heartbeat_now.notify_one();
     s.notify(
         nc_core::health::Severity::Critical,
         "Emergency stop: sharing disabled, remote workloads stopped",
     );
+    if let Err(error) = s.db.save_policy(&p).await {
+        tracing::error!(%error, "could not persist emergency stop");
+        return Err(AppError::unavailable(
+            "Local jobs were stopped and sharing is off for this session. Retry to save the stop across restarts.",
+        ));
+    }
+    if let Err(error) =
+        s.db.audit("emergency_stop", serde_json::json!({ "stopped": stopped }))
+            .await
+    {
+        tracing::warn!(%error, "could not audit emergency stop");
+    }
     Ok(Json(EmergencyStopResponse {
         stopped_workloads: stopped,
         sharing_disabled: true,

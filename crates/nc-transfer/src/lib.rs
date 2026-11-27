@@ -26,7 +26,7 @@ mod probe;
 mod server;
 
 pub use catalog::image_catalog;
-pub use fetch::{FetchOptions, FetchStats, HolderStats, fetch, fetch_with};
+pub use fetch::{FetchOptions, FetchStats, HolderStats, fetch, fetch_manifest_only, fetch_with};
 pub use limit::UploadLimiter;
 pub use probe::{MAX_PROBE_BYTES, ProbeResult, probe};
 pub use server::{ImageProvider, TransferServer};

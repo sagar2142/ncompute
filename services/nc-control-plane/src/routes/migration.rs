@@ -998,7 +998,11 @@ pub(crate) async fn retention_sweep(s: &AppState) -> Result<u64, AppError> {
     // Objects live as long as their job (or group), plus the linger.
     let o = sqlx::query(
         "DELETE FROM objects o USING jobs j WHERE j.id = o.scope_job
-           AND j.state IN ('SUCCEEDED','FAILED','CANCELLED') AND j.finished_at < now() - make_interval(secs => $1)",
+           AND j.state IN ('SUCCEEDED','FAILED','CANCELLED') AND j.finished_at < now() - make_interval(secs => $1)
+           AND NOT (o.name = 'training-state' AND EXISTS (
+               SELECT 1 FROM automations a WHERE a.room_id=j.room_id AND a.training IS NOT NULL
+                 AND (o.scope_job = a.jobs[a.step+1] OR (a.status <> 'succeeded' AND o.scope_job = a.jobs[a.step]))
+           ))",
     )
     .bind(r.linger.as_secs_f64())
     .execute(&s.pool)

@@ -145,6 +145,8 @@ export interface GpuCapacity {
   shared: boolean;
   slot: Layers;
   vram_bytes: Layers;
+  compute_capability?: GpuInfo["compute_capability"];
+  cuda_driver_version?: string | null;
 }
 
 export interface CapacityView {
@@ -328,7 +330,11 @@ export interface JobSpec {
   image: string;
   command: string[];
   env: Record<string, string>;
-  resources: { cpu_millicores: number; memory_bytes: number; storage_bytes: number; gpu: { vram_bytes: number } | null };
+  resources: { cpu_millicores: number; memory_bytes: number; storage_bytes: number; gpu: {
+    vram_bytes: number;
+    min_compute_capability?: GpuInfo["compute_capability"];
+    min_cuda_driver?: string | null;
+  } | null };
   checkpoint: { adapter: "none" | "app_protocol" | "pytorch" | "criu"; interval_seconds: number | null; replicas: number };
   inputs: unknown[];
   mode: ExecutionMode;
@@ -360,6 +366,7 @@ export type Dataset = {
   files: JobFileInfo[];
   published: boolean;
   can_remove: boolean;
+  can_resume?: boolean;
 };
 export type AutomationDraft = {
   id: string;
@@ -373,6 +380,7 @@ export type Automation = Omit<AutomationDraft, "next_at"> & {
   next_at: string | null;
   last_run_at: string | null;
   status: "waiting" | "starting" | "running" | "succeeded" | "failed" | "missed";
+  training_rounds?: number | null;
   step: number;
   jobs: string[];
   message: string | null;

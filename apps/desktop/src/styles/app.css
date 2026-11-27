@@ -19,6 +19,9 @@
   --color-accent-hover: var(--accent-hover);
   --color-accent-fg: var(--accent-fg);
   --color-accent-soft: var(--accent-soft);
+  --color-stop: var(--stop);
+  --color-stop-hover: var(--stop-hover);
+  --color-stop-text: var(--stop-text);
   --color-ok: var(--ok);
   --color-warm: var(--warm);
   --color-throttle: var(--throttle);
@@ -73,6 +76,14 @@ body {
 
 .num {
   font-variant-numeric: tabular-nums;
+}
+
+@layer components {
+  .panel {
+    border-radius: var(--radius);
+    background: var(--surface);
+    box-shadow: var(--panel-shadow);
+  }
 }
 
 :focus-visible {

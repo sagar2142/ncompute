@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Icon } from "./components/icons";
-import { Avatar, Button, cx, Dot, Menu, MenuItem, Modal, StatusBadge, Toggle } from "./components/ui";
+import { Avatar, Button, cx, Dot, Menu, MenuItem, Modal, Notice, StatusBadge, Toggle } from "./components/ui";
 import { api } from "./lib/api";
 import { AgentProvider, useAgent, usePoll } from "./lib/store";
 import { SidebarUpdate, UpdateDot, UpdateMemo, WhatsNew } from "./components/UpdateNotice";
 import { useTrayFeedback } from "./components/Tray";
-import { UpdateProvider, useUpdates } from "./lib/updates";
+import { UpdateProvider, useUpdates, type UpdateInfo } from "./lib/updates";
 import { About, UpdateDialog } from "./pages/About";
 import { Account } from "./pages/Account";
 import { HostGroupScreen, ReconnectScreen, useAccountName } from "./pages/Auth";
@@ -118,7 +118,8 @@ function Shell() {
   const [pinnedOpen, setPinnedOpen] = useState(false);
   const collapsed = narrow && !pinnedOpen;
   const updates = useUpdates();
-  const [updating, setUpdating] = useState(false);
+  const [updating, setUpdating] = useState<UpdateInfo | null>(null);
+  const openUpdate = () => setUpdating(updates.available);
   // Development only: `?onboarding=<step>` previews the first-run flow.
   const preview = import.meta.env.DEV ? (new URLSearchParams(window.location.search).get("onboarding") as Step | null) : null;
 
@@ -205,7 +206,7 @@ function Shell() {
             );
           })}
         </nav>
-        <SidebarUpdate collapsed={collapsed} onOpen={() => setUpdating(true)} />
+        <SidebarUpdate collapsed={collapsed} onOpen={openUpdate} />
         <div className={cx("flex shrink-0 flex-col gap-2 border-t border-white/10 py-3 text-[11px]", collapsed ? "items-center px-2" : "px-4")}>
           {collapsed ? (
             <>
@@ -272,15 +273,15 @@ function Shell() {
           {page === "performance" && <Performance />}
           {page === "account" && <Account />}
           {page === "security" && <Security />}
-          {page === "about" && <About />}
+          {page === "about" && <About onUpdate={openUpdate} />}
           {page === "workloads" && <Workloads go={go} />}
           {page === "migration" && <Migration go={go} />}
         </main>
       </div>
-      <UpdateMemo onOpen={() => setUpdating(true)} />
+      <UpdateMemo onOpen={openUpdate} />
       <WhatsNew />
       {trayFeedback}
-      {updating && updates.available && <UpdateDialog info={updates.available} onClose={() => setUpdating(false)} />}
+      {updating && <UpdateDialog info={updating} onClose={() => setUpdating(null)} />}
     </div>
   );
 }
@@ -291,12 +292,19 @@ function TopBar({ health, go, page }: { health: Parameters<typeof StatusBadge>[0
   const { name, email } = useAccountName();
   const policy = usePoll(() => api.sharing(), 4000);
   const [stopping, setStopping] = useState(false);
+  const [stopPending, setStopPending] = useState(false);
+  const [stopError, setStopError] = useState<string | null>(null);
+  const [sharingError, setSharingError] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [result, setResult] = useState<string | null>(null);
   const on = !!policy.data?.enabled;
   const toggle = async (v: boolean) => {
     if (!policy.data) return;
-    await api.saveSharing({ ...policy.data, enabled: v });
+    try {
+      await api.saveSharing({ ...policy.data, enabled: v });
+    } catch (error) {
+      setSharingError(error instanceof Error ? error.message : String(error));
+    }
     await policy.refresh();
   };
   return (
@@ -313,7 +321,7 @@ function TopBar({ health, go, page }: { health: Parameters<typeof StatusBadge>[0
           <span className={cx("text-xs font-medium", on ? "text-ink" : "text-ink-2")}>{on ? "Sharing" : "Paused"}</span>
           <Toggle checked={on} onChange={toggle} label="Share this computer" disabled={!policy.data} />
         </div>
-        <Button variant="danger" onClick={() => setStopping(true)} title="Stop every job here and turn sharing off">
+        <Button variant="stop" aria-label="Stop everything" onClick={() => { setStopError(null); setStopping(true); }} title="Stop every job here and turn sharing off">
           <Icon.Stop size={13} /> <span className="hidden md:inline">Stop everything</span>
         </Button>
         <Menu
@@ -371,28 +379,37 @@ function TopBar({ health, go, page }: { health: Parameters<typeof StatusBadge>[0
       {stopping && (
         <Modal
           title="Stop everything on this computer?"
-          onClose={() => setStopping(false)}
+          onClose={stopPending ? undefined : () => setStopping(false)}
           footer={
             <>
-              <Button onClick={() => setStopping(false)}>Cancel</Button>
+              <Button disabled={stopPending} onClick={() => setStopping(false)}>Cancel</Button>
               <Button
-                variant="danger"
+                variant="stop"
+                disabled={stopPending}
                 onClick={async () => {
-                  setStopping(false);
-                  const r = await api.emergencyStop();
-                  setResult(`Stopped ${r.stopped_workloads} job(s). Sharing is off.`);
-                  await policy.refresh();
+                  setStopPending(true);
+                  setStopError(null);
+                  try {
+                    const r = await api.emergencyStop();
+                    setStopping(false);
+                    setResult(`Stopped ${r.stopped_workloads} job(s). Sharing is off.`);
+                    await policy.refresh();
+                  } catch (error) {
+                    setStopError(error instanceof Error ? error.message : String(error));
+                  } finally {
+                    setStopPending(false);
+                  }
                 }}
               >
-                Stop now
+                {stopPending ? "Stopping…" : "Stop now"}
               </Button>
             </>
           }
         >
           <p className="text-[13px] leading-relaxed text-ink-2">
-            Every job running here stops at once and sharing turns off. The group continues the jobs on other computers from their last
-            checkpoint. Turn sharing back on whenever you like.
+            This stops local jobs and pauses sharing. Eligible jobs can resume on other computers using their last checkpoint.
           </p>
+          {stopError && <div className="mt-3"><Notice tone="error">{stopError}</Notice></div>}
         </Modal>
       )}
       {signingOut && (
@@ -425,6 +442,11 @@ function TopBar({ health, go, page }: { health: Parameters<typeof StatusBadge>[0
       {result && (
         <Modal title="Stopped" onClose={() => setResult(null)} footer={<Button onClick={() => setResult(null)}>OK</Button>}>
           <p className="text-[13px] text-ink-2">{result}</p>
+        </Modal>
+      )}
+      {sharingError && (
+        <Modal title="Sharing settings" onClose={() => setSharingError(null)} footer={<Button onClick={() => setSharingError(null)}>OK</Button>}>
+          <Notice tone="error">{sharingError}</Notice>
         </Modal>
       )}
     </header>

@@ -15,6 +15,7 @@
 //!   loads it, and checks the loaded image id again.
 
 use crate::state::{AppState, Shared};
+use nc_core::job::PYTORCH_CUDA_IMAGE;
 use nc_core::{DeviceId, Hash32};
 use nc_proto::v1;
 use parking_lot::Mutex;
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -48,6 +49,8 @@ pub struct LockedImage {
     /// Archive size in bytes, for display before the transfer starts.
     #[serde(default)]
     pub size: u64,
+    #[serde(default)]
+    pub archive_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +133,7 @@ pub struct Images {
     states: Mutex<HashMap<String, ImageState>>,
     failed_at: Mutex<HashMap<String, Instant>>,
     pub wake: tokio::sync::Notify,
+    install: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Images {
@@ -149,11 +153,16 @@ impl Images {
             states: Mutex::new(HashMap::new()),
             failed_at: Mutex::new(HashMap::new()),
             wake: tokio::sync::Notify::new(),
+            install: Arc::default(),
         }
     }
 
     fn set(&self, reference: &str, st: ImageState) {
         self.states.lock().insert(reference.to_string(), st);
+    }
+
+    pub fn is_ready(&self, reference: &str) -> bool {
+        matches!(self.states.lock().get(reference), Some(ImageState::Ready))
     }
 
     pub fn views(&self) -> Vec<ImageView> {
@@ -346,6 +355,7 @@ fn needed(s: &AppState, i: &LockedImage) -> bool {
 }
 
 async fn sync_once(s: &Shared) -> anyhow::Result<()> {
+    let _installing = s.images.install.lock().await;
     let Some(lock) = &s.images.lock else {
         return Ok(());
     };
@@ -522,6 +532,131 @@ async fn sync_once(s: &Shared) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct ImportCuda {
+    path: PathBuf,
+}
+
+const CUDA_RELEASE_PART_BYTES: u64 = 1900 * 1024 * 1024;
+const CUDA_MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+fn cuda_archive_sources(first: &Path, size: u64, part_bytes: u64) -> Vec<(PathBuf, u64)> {
+    if first.extension() != Some(std::ffi::OsStr::new("001")) {
+        return vec![(first.to_owned(), size)];
+    }
+    (0..size.div_ceil(part_bytes))
+        .map(|index| {
+            let path = first.with_extension(format!("{:03}", index + 1));
+            let expected = (size - index * part_bytes).min(part_bytes);
+            (path, expected)
+        })
+        .collect()
+}
+
+pub async fn import_cuda(
+    axum::extract::State(s): axum::extract::State<Shared>,
+    axum::Json(req): axum::Json<ImportCuda>,
+) -> Result<axum::http::StatusCode, crate::api::AppError> {
+    use crate::api::AppError;
+    let img = s
+        .images
+        .lock
+        .as_ref()
+        .and_then(|lock| {
+            lock.images
+                .iter()
+                .find(|i| i.reference == PYTORCH_CUDA_IMAGE && i.gpu)
+        })
+        .cloned()
+        .ok_or_else(|| AppError::invalid("This app build does not have a pinned CUDA runtime."))?;
+    let sb = s.executor.sandbox().ok_or_else(|| {
+        AppError::unavailable("Start the job engine before importing the runtime.")
+    })?;
+    let expected = img.archive_sha256.clone().ok_or_else(|| {
+        AppError::invalid("This build needs the checksum for its matching CUDA archive.")
+    })?;
+    if !req.path.is_absolute() || !(1..=CUDA_MAX_ARCHIVE_BYTES).contains(&img.size) {
+        return Err(AppError::invalid(
+            "Select the matching Ncompute CUDA runtime archive.",
+        ));
+    }
+    let sources = cuda_archive_sources(&req.path, img.size, CUDA_RELEASE_PART_BYTES);
+    for (path, expected_bytes) in &sources {
+        if !tokio::fs::metadata(path)
+            .await
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == *expected_bytes)
+        {
+            return Err(AppError::invalid(format!(
+                "Missing or incomplete runtime file: {}. Keep all downloaded parts in the same folder.",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            )));
+        }
+    }
+    let installing = s.images.install.clone().try_lock_owned().map_err(|_| {
+        AppError::unavailable(
+            "The engine is already preparing a job environment. Try again when it finishes.",
+        )
+    })?;
+    s.images.set(&img.reference, ImageState::Loading);
+    tokio::spawn(async move {
+        let _installing = installing;
+        let result: anyhow::Result<()> = async {
+            tokio::fs::create_dir_all(&s.images.tmp).await?;
+            let temp = tempfile::tempdir_in(&s.images.tmp)?;
+            let staged = temp.path().join("runtime.tar");
+            let mut dest = tokio::fs::File::create(&staged).await?;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+            let mut buffer = vec![0; 1024 * 1024];
+            for (path, expected_bytes) in sources {
+                let mut source = tokio::fs::File::open(path).await?.take(expected_bytes + 1);
+                let mut written = 0u64;
+                loop {
+                    let read = source.read(&mut buffer).await?;
+                    if read == 0 {
+                        break;
+                    }
+                    written += read as u64;
+                    anyhow::ensure!(
+                        written <= expected_bytes,
+                        "The runtime file grew while reading it."
+                    );
+                    digest.update(&buffer[..read]);
+                    dest.write_all(&buffer[..read]).await?;
+                }
+                anyhow::ensure!(
+                    written == expected_bytes,
+                    "The runtime file changed while reading it."
+                );
+            }
+            anyhow::ensure!(
+                hex::encode(digest.finish()) == expected,
+                "The runtime archive checksum does not match this app build."
+            );
+            dest.sync_all().await?;
+            drop(dest);
+            load_verified_image(&sb, &staged, &img).await
+        }
+        .await;
+        match result {
+            Ok(()) => image_loaded(&s, &img),
+            Err(error) => {
+                s.images
+                    .failed_at
+                    .lock()
+                    .insert(img.reference.clone(), Instant::now());
+                s.images.set(
+                    &img.reference,
+                    ImageState::Failed {
+                        detail: error.to_string(),
+                    },
+                );
+            }
+        }
+    });
+    Ok(axum::http::StatusCode::ACCEPTED)
 }
 
 fn image_loaded(s: &Shared, img: &LockedImage) {
@@ -760,6 +895,22 @@ fn read_tar_member(path: &Path, want: &str) -> anyhow::Result<Option<Vec<u8>>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn runtime_parts_follow_the_locked_size() {
+        assert_eq!(
+            cuda_archive_sources(Path::new("runtime.tar.001"), 10, 4),
+            vec![
+                (PathBuf::from("runtime.tar.001"), 4),
+                (PathBuf::from("runtime.tar.002"), 4),
+                (PathBuf::from("runtime.tar.003"), 2),
+            ]
+        );
+        assert_eq!(
+            cuda_archive_sources(Path::new("runtime.tar"), 10, 4),
+            vec![(PathBuf::from("runtime.tar"), 10)]
+        );
+    }
+
     fn tar_with(entries: &[(&str, &[u8])]) -> tempfile::NamedTempFile {
         let mut out = Vec::new();
         for (name, data) in entries {
@@ -786,6 +937,7 @@ mod tests {
             id: format!("sha256:{}", "a".repeat(64)),
             gpu: false,
             size: 0,
+            archive_sha256: None,
         }
     }
 

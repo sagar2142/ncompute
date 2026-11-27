@@ -36,7 +36,7 @@ The installer includes the Python environment for CPU jobs and the egress proxy 
 ## Run and revisit jobs
 
 - **Project folder**. Choose or drop a folder, review the files to share with your group, and pick a Python entry script. Read project files from `/nc/in/project` or relative to your script's `__file__`.
-- **Batch job**. Use a folder of images or a CSV with column names on the first row. Each selected image or CSV row runs and retries independently. Python can read the input as JSON with `json.loads(os.environ["NC_BATCH_ITEM"])`.
+- **Batch job**. Use a folder of files or a CSV with column names on the first row. Each selected file or CSV row runs and retries independently. Python can read the input as JSON with `json.loads(os.environ["NC_BATCH_ITEM"])`.
 - **Experiment sweep**. Enter JSON lists for the parameters. Ncompute runs every combination and shows the results side by side. Python can read the trial parameters with `json.loads(os.environ["NC_PARAMETERS"])` and report metrics with `ncompute.result(...)`.
 - **Job history**. Open a run to download reviewed inputs, saved outputs, or the log tail. Open an individual batch item or trial to see its own files. **Rerun** opens an editable copy and reuses the saved inputs until you select new ones.
 
@@ -45,10 +45,23 @@ Project snapshots and per-run outputs each support up to 512 files and 8 MiB tot
 ### Ready-to-run jobs and workflows
 
 - **Jobs → Ready-to-run jobs** runs a CSV summary or image resize after you review the input files. Open the completed job to download the output.
-- **Jobs → Dataset library** shares up to 512 files and 64 MiB per dataset version. The group host reuses identical 2 MiB chunks across versions. **Use in a job** mounts the selected version read-only under `/nc/in/project`.
+- **Jobs → Dataset library** shares up to 512 files and 2 GiB per version and up to 8 GiB of versions per group. A paused upload can resume after you reselect the same inputs. The host reuses identical 2 MiB chunks. **Use in a job** mounts the selected version read-only under `/nc/in/project`.
 - **Jobs → Schedules & workflows** runs completed job definitions again, once or on an interval. A workflow can run up to six steps. Each following step uses an inline Python job and can read its predecessor's saved files under `/nc/in/project/previous`. Missed starts are shown for manual catch-up.
 - **Groups → Group health** shows host reachability, the local engine, and connected computers. On the Join screen, **Check group connection** verifies the host before using the code.
 - **Groups → Group backup** exports an encrypted copy of group membership, device registrations, and the host's identity. Stop the old host before moving a group. On a fresh installation choose **Restore a group** in setup and share a fresh join code afterward. Keep job outputs, datasets, schedules, and checkpoints separately.
+
+### GPU jobs and multi-PC training
+
+1. On a computer with an NVIDIA Turing GPU or newer and a driver that supports CUDA 13.0, turn on GPU sharing under **Resource sharing**. Download all PyTorch archive parts to the same folder. Open **Engine → Import PyTorch archive** and select the file ending in `.tar.001`. The engine also accepts the complete `.tar` if you have it. Other eligible computers can acquire the verified environment from the computer that imported it.
+2. Open **Jobs → Custom job** and select **PyTorch · NVIDIA GPU**. Set the memory needed by one worker. Try the inline example or choose a Python project. **Experiment sweep** runs independent PyTorch trials and **Batch job** runs independent inputs. A batch path prefix can select the data files while keeping model weights and other dataset files available.
+3. Choose **Multi-PC training** to run a synchronous optimizer update across at least two NVIDIA workers. Select the computers and number of rounds. Each worker calculates gradients on its shard. The first selected computer combines them and stores the model and optimizer state for the next round. Training scripts can use `ncompute.training.run_round`; see the inline example for the expected loss function.
+4. Follow a training run under **Schedules & workflows**. Open a completed round, expand the `training-state` shared artifact under **Run files**, and download `model.pt` or `state.pt`. **Retry round** resumes with the last completed round's model and optimizer state when its artifact is available.
+
+Use `ncompute.objects.output_dir(name)` for artifacts larger than the ordinary output-file limit. In parallel jobs, use a distinct artifact name per trial or shard. Workers keep a verified chunk cache for datasets and retrieve model artifacts from the group devices holding them.
+
+Multi-PC training synchronizes through the job scheduler and artifact transfers. Each GPU needs room for the full model. The first worker also needs VRAM for the optimizer state and system memory for combining gradients. The SDK helper supports models without buffers and runs one optimizer update per round.
+
+For packaging, run `scripts/build-ai-runtime.ps1` before building the app. It prepares the separately distributed runtime archive and its matching image lock. Share the archive with the installer built using that lock.
 
 ## Prerequisites
 

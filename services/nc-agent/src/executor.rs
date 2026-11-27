@@ -21,7 +21,7 @@ use nc_api::control::{
 };
 use nc_cas::files::{DirExt, open_root};
 use nc_core::health::Severity;
-use nc_core::job::JobSpec;
+use nc_core::job::{JobSpec, PYTORCH_CUDA_IMAGE};
 use nc_core::{Epoch, JobId};
 use nc_executor::{EngineInfo, Sandbox, SandboxSpec, TaskEvent, WorkloadEvent};
 use nc_resources::CapacityInputs;
@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 /// Safety margin subtracted from the lease TTL for the local deadline.
 const LEASE_MARGIN: Duration = Duration::from_secs(5);
@@ -46,6 +47,7 @@ const STANDARD_IMAGES: &[&str] = &[
     "ncompute/worker-python:3.12-cpu",
     "ncompute/worker-pytorch:2.5-cpu",
     "ncompute/worker-pytorch:2.5-cu121",
+    PYTORCH_CUDA_IMAGE,
     nc_executor::EGRESS_IMAGE,
 ];
 
@@ -269,10 +271,15 @@ impl Executor {
 
     /// Stop every task (emergency stop / critical health). Returns how many were stopped.
     pub fn stop_all_local(&self, msg: &str) -> u32 {
-        let ids: Vec<JobId> = self.tasks.lock().keys().copied().collect();
-        ids.into_iter()
-            .filter(|j| self.stop(*j, StopReason::Local, msg))
-            .count() as u32
+        let mut stopped = 0;
+        for task in self.tasks.lock().values_mut() {
+            if task.stop_reason.is_none() {
+                task.stop_reason = Some((StopReason::Local, msg.to_owned()));
+                stopped += 1;
+            }
+            task.stop.cancel();
+        }
+        stopped
     }
 
     /// Every task on this device.
@@ -650,9 +657,20 @@ async fn run(
         Mode::Granted { .. } => None,
     };
 
-    let reservation = match admit(&s, job, epoch, &spec).await {
+    let admission = admit(&s, job, epoch, &spec).await;
+    let policy_update = s.policy_update.lock().await;
+    let admission = admission.and_then(|reservation| {
+        if s.policy.read().enabled {
+            Ok(reservation)
+        } else {
+            s.ledger.lock().release(reservation.id);
+            Err("owner has sharing disabled".into())
+        }
+    });
+    let reservation = match admission {
         Ok(r) => r,
         Err(why) => {
+            drop(policy_update);
             tracing::info!(%job, reason = %why, "refusing work");
             let _ =
                 s.db.audit(
@@ -711,6 +729,7 @@ async fn run(
             fail_cmd: prepared_cmd,
         },
     );
+    drop(policy_update);
     let outcome = execute(&s, &http, job, epoch, &spec, gpu_index, &mode, &ws, stop).await;
     let (reason, was_held, fail_cmd) = s
         .executor
@@ -829,6 +848,39 @@ async fn execute(
 
     // 0. Workspace (inputs + control dir).
     nc_executor::prepare_workspace(ws).map_err(|e| e.to_string())?;
+    // Take ownership before staging datasets and checkpoints. Large transfers and image
+    // pulls can take longer than one execution lease.
+    let deadline = Arc::new(Mutex::new(Instant::now() + HOLD_LIMIT));
+    let mut renewal = None;
+    if matches!(mode, Mode::Granted { .. }) {
+        let start_path = path("start");
+        let lease: RenewResponse = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err("stopped before taking ownership".into()),
+            lease = post_json(s, http, &start_path, &serde_json::Value::Null) => match lease {
+                Ok(lease) => lease,
+                Err(error) => {
+                    s.executor.stop(job, StopReason::Fenced, &format!("start refused: {error}"));
+                    return Err(error.to_string());
+                }
+            },
+        };
+        let ttl = Duration::from_millis(lease.lease_ttl_ms);
+        *deadline.lock() = Instant::now() + ttl.saturating_sub(LEASE_MARGIN);
+        write_lease_file(ws, *deadline.lock(), epoch);
+        renewal = Some(AbortOnDropHandle::new(spawn_renewals(
+            s,
+            http,
+            job,
+            epoch,
+            ws,
+            stop.clone(),
+            deadline.clone(),
+            ttl,
+        )));
+    } else {
+        write_lease_file(ws, *deadline.lock(), epoch);
+    }
     if spec.project.is_some() {
         tokio::select! {
             _ = stop.cancelled() => return Err("stopped while getting project files".into()),
@@ -851,27 +903,6 @@ async fn execute(
         };
         tracing::info!(%job, objects = spec.objects.len(), bytes_on_wire = fetched, ms = t.elapsed().as_millis() as u64, "object inputs ready");
     }
-
-    // 1. Lease: take ownership now (granted) or hold without it (prepared destination).
-    let deadline = Arc::new(Mutex::new(Instant::now() + HOLD_LIMIT));
-    let mut lease_ttl = Duration::from_secs(30);
-    match mode {
-        Mode::Granted { .. } => {
-            let lease: RenewResponse =
-                match post_json(s, http, &path("start"), &serde_json::json!({})).await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        s.executor
-                            .stop(job, StopReason::Fenced, &format!("start refused: {e}"));
-                        return Err(e.to_string());
-                    }
-                };
-            lease_ttl = Duration::from_millis(lease.lease_ttl_ms);
-            *deadline.lock() = Instant::now() + lease_ttl.saturating_sub(LEASE_MARGIN);
-        }
-        Mode::Prepared { .. } | Mode::Prewarm { .. } => {}
-    }
-    write_lease_file(ws, *deadline.lock(), epoch);
 
     // 2. Restore source (re-grant after failure, or migration destination).
     let mut restore = match mode {
@@ -919,17 +950,34 @@ async fn execute(
     }
 
     // 3. Image + launch.
-    if !sandbox.has_image(&spec.image).await {
+    let pinned = s.images.lock.as_ref().and_then(|lock| {
+        lock.images
+            .iter()
+            .find(|image| image.reference == spec.image)
+    });
+    if spec.image == PYTORCH_CUDA_IMAGE && s.engine.is_some() && pinned.is_none() {
+        return Err("This app build does not have a pinned PyTorch GPU environment.".into());
+    }
+    if let Some(image) = pinned {
+        if sandbox.image_id(&spec.image).await.as_deref() != Some(image.id.as_str()) {
+            s.images.wake.notify_one();
+            return Err(format!(
+                "The verified {} environment is still preparing.",
+                spec.image
+            ));
+        }
+    } else if !sandbox.has_image(&spec.image).await {
         tracing::info!(image = %spec.image, "pulling allow-listed image");
         tokio::select! {
             _ = stop.cancelled() => return Err("stopped while pulling image".into()),
             r = sandbox.pull(&spec.image) => r.map_err(|e| e.to_string())?,
         }
     }
+    let launch_image = pinned.map_or(spec.image.as_str(), |image| image.id.as_str());
     s.executor.known_images.lock().insert(spec.image.clone());
     if let Mode::Prewarm { cmd_id, .. } = mode
         && sandbox
-            .image_label(&spec.image, nc_executor::LABEL_PREWARM)
+            .image_label(launch_image, nc_executor::LABEL_PREWARM)
             .await
             .as_deref()
             != Some("1")
@@ -963,11 +1011,14 @@ async fn execute(
     if let Some(t) = s.executor.tasks.lock().get_mut(&job) {
         t.restored = Some(restored_tx);
     }
+    if stop.is_cancelled() {
+        return Err("stopped before launching the workload".into());
+    }
     let t_launch = Instant::now();
     let mut task = sandbox
         .launch(&SandboxSpec {
             name: format!("nc-{job}-e{}", epoch.0),
-            image: spec.image.clone(),
+            image: launch_image.to_owned(),
             args,
             env,
             job_id: job.to_string(),
@@ -1142,7 +1193,6 @@ async fn execute(
         }
         // We own the lease now (the control plane set it at ownership transfer). The first
         // renewal (immediate) replaces this conservative deadline with the real one.
-        lease_ttl = Duration::from_secs(6);
         *deadline.lock() = Instant::now() + Duration::from_secs(8);
         write_lease_file(ws, *deadline.lock(), epoch);
         write_json_atomic(
@@ -1153,16 +1203,18 @@ async fn execute(
     }
 
     // 6. Lease renewals + local-deadline watchdog.
-    let renew = spawn_renewals(
-        s,
-        http,
-        job,
-        epoch,
-        ws,
-        stop.clone(),
-        deadline.clone(),
-        lease_ttl,
-    );
+    let _renewal = renewal.unwrap_or_else(|| {
+        AbortOnDropHandle::new(spawn_renewals(
+            s,
+            http,
+            job,
+            epoch,
+            ws,
+            stop.clone(),
+            deadline.clone(),
+            Duration::from_secs(6),
+        ))
+    });
     // 7. Periodic checkpoints.
     let periodic = spec.checkpoint.interval_seconds.filter(|_| spec.checkpoint.adapter.is_migratable()).map(|secs| {
         let (s, stop) = (s.clone(), stop.clone());
@@ -1183,7 +1235,6 @@ async fn execute(
         _ = stop.cancelled() => { let _ = sandbox.stop(&cid, 5).await; }
     }
     let exit = sandbox.wait(&cid).await.map_err(|e| e.to_string())?;
-    renew.abort();
     if let Some(p) = periodic {
         p.abort();
     }

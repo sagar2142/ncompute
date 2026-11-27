@@ -8,9 +8,13 @@ use crate::{
 };
 use axum::{
     Json,
+    body::Body,
     extract::{Path, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::StreamExt;
 use nc_api::workspace::{FileInfo, JobFileDownload, JobFiles, WorkspaceFiles};
 use nc_core::{
     JobId,
@@ -134,6 +138,69 @@ pub async fn project(
         return Err(AppError::not_found("Project snapshot is unavailable."));
     }
     Ok(Json(project_files(&s, room, &spec).await?))
+}
+
+pub async fn project_manifest(
+    State(s): State<Arc<AppState>>,
+    dev: DeviceAuth,
+    Path(id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    let (room, spec) = execution_inputs(&s, id, dev.device_id).await?;
+    let Some(snapshot) = spec.project.and_then(|p| p.snapshot) else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    let manifests = crate::datasets::files(&mut *s.pool.acquire().await?, room, snapshot.0).await?;
+    Ok(match manifests {
+        Some(files) => Json(files).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
+}
+
+pub async fn project_chunk(
+    State(s): State<Arc<AppState>>,
+    dev: DeviceAuth,
+    Path((id, file, at)): Path<(Uuid, i32, i32)>,
+) -> Result<Vec<u8>, AppError> {
+    let (room, spec) = execution_inputs(&s, id, dev.device_id).await?;
+    let snapshot = spec
+        .project
+        .and_then(|p| p.snapshot)
+        .ok_or_else(|| AppError::not_found("Dataset not found."))?;
+    crate::datasets::read_chunk(&mut *s.pool.acquire().await?, room, snapshot.0, file, at).await
+}
+
+pub async fn project_download(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+    Path((id, index)): Path<(Uuid, i32)>,
+) -> Result<Response, AppError> {
+    let (room, spec) = room_spec(&s, &user, id).await?;
+    let snapshot = spec
+        .project
+        .and_then(|p| p.snapshot)
+        .ok_or_else(|| AppError::not_found("Dataset file not found."))?;
+    let file = crate::datasets::files(&mut *s.pool.acquire().await?, room, snapshot.0)
+        .await?
+        .and_then(|files| files.into_iter().nth(index as usize))
+        .ok_or_else(|| AppError::not_found("Dataset file not found."))?;
+    let size = file.bytes;
+    let stream = futures::stream::iter(0..file.chunks.len()).then(move |at| {
+        let s = s.clone();
+        async move {
+            let mut db = s.pool.acquire().await.map_err(std::io::Error::other)?;
+            crate::datasets::read_chunk(&mut db, room, snapshot.0, index, at as i32)
+                .await
+                .map_err(|_| std::io::Error::other("Dataset chunk is unavailable."))
+        }
+    });
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (header::CONTENT_LENGTH, size.to_string()),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response())
 }
 
 async fn room_spec(s: &AppState, user: &UserAuth, id: Uuid) -> Result<(Uuid, JobSpec), AppError> {

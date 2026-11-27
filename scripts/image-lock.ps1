@@ -3,15 +3,21 @@
 # they match it.
 #
 # The archive options export the pinned images for a fresh desktop installation.
-param([string]$Out = "", [string]$StarterArchive = "", [string]$EgressArchive = "")
+param([string]$Out = "", [string]$StarterArchive = "", [string]$EgressArchive = "", [string]$CudaArchive = "")
 $ErrorActionPreference = "Continue"   # native stderr is not an error (PowerShell 5.1)
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not $Out) { $Out = "$repo\apps\desktop\src-tauri\resources\images.lock.json" }
+$previous = @()
+$cudaReference = "ncompute/worker-pytorch:2.14.1-cu130"
+if (Test-Path -LiteralPath $Out) {
+    $previous = (Get-Content -LiteralPath $Out -Raw | ConvertFrom-Json).images
+}
 $standard = @(
     @{ ref = "ncompute/worker-python:3.12-cpu"; gpu = $false },
     @{ ref = "ncompute/worker-pytorch:2.5-cpu"; gpu = $false },
     @{ ref = "ncompute/egress-proxy:1"; gpu = $false },
-    @{ ref = "ncompute/worker-pytorch:2.5-cu121"; gpu = $true }
+    @{ ref = "ncompute/worker-pytorch:2.5-cu121"; gpu = $true },
+    @{ ref = $cudaReference; gpu = $true }
 )
 $locked = @()
 foreach ($i in $standard) {
@@ -20,8 +26,19 @@ foreach ($i in $standard) {
         Write-Host "  not built here, not pinned: $($i.ref)" -ForegroundColor Yellow
         continue
     }
-    $locked += [ordered]@{ reference = $i.ref; id = "$id".Trim(); gpu = $i.gpu; size = 0 }
+    $image = [ordered]@{ reference = $i.ref; id = "$id".Trim(); gpu = $i.gpu; size = 0 }
+    $known = $previous | Where-Object { $_.reference -eq $image.reference -and $_.id -eq $image.id } | Select-Object -First 1
+    if ($known.archive_sha256 -match '^[0-9a-f]{64}$') {
+        $image['archive_sha256'] = $known.archive_sha256
+        $image.size = $known.size
+    }
+    $locked += $image
     Write-Host "  pinned $($i.ref) $("$id".Trim().Substring(0, 19))..."
+}
+if ($locked | Where-Object { $_.reference -eq $cudaReference }) {
+    # Prefer the release runtime on installed workers. The old CUDA image remains
+    # available for running the original developer scenarios with Docker.
+    $locked = @($locked | Where-Object { $_.reference -ne 'ncompute/worker-pytorch:2.5-cu121' })
 }
 if ($locked.Count -eq 0) { Write-Host "STOP: no standard job images here (build deploy\docker first)" -ForegroundColor Red; exit 1 }
 function Export-LockedImage([string]$Reference, [string]$Archive) {
@@ -47,6 +64,11 @@ function Export-LockedImage([string]$Reference, [string]$Archive) {
 }
 if ($StarterArchive) { Export-LockedImage 'ncompute/worker-python:3.12-cpu' $StarterArchive }
 if ($EgressArchive) { Export-LockedImage 'ncompute/egress-proxy:1' $EgressArchive }
+if ($CudaArchive) {
+    Export-LockedImage $cudaReference $CudaArchive
+    $image = $locked | Where-Object { $_.reference -eq $cudaReference }
+    $image['archive_sha256'] = (Get-FileHash -LiteralPath $CudaArchive -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+}
 New-Item -ItemType Directory -Force (Split-Path -Parent $Out) | Out-Null
 $json = [ordered]@{ version = 1; images = $locked } | ConvertTo-Json -Depth 5
 [IO.File]::WriteAllText($Out, $json, (New-Object Text.UTF8Encoding($false)))

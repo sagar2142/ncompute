@@ -225,6 +225,14 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(automations::list).post(automations::create),
         )
         .route(
+            "/v1/rooms/{id}/training",
+            post(automations::create_training),
+        )
+        .route(
+            "/v1/rooms/{id}/training/{run}/resume",
+            post(automations::resume_training),
+        )
+        .route(
             "/v1/rooms/{id}/automations/{id}/run",
             post(automations::run_now),
         )
@@ -257,6 +265,18 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/jobs/{id}", get(jobs::get))
         .route("/v1/jobs/{id}/project-files", get(workspaces::project))
+        .route(
+            "/v1/jobs/{id}/project-manifest",
+            get(workspaces::project_manifest),
+        )
+        .route(
+            "/v1/jobs/{id}/project-chunks/{file}/{at}",
+            get(workspaces::project_chunk),
+        )
+        .route(
+            "/v1/jobs/{id}/project-download/{index}",
+            get(workspaces::project_download),
+        )
         .route("/v1/jobs/{id}/files", get(workspaces::files))
         .route(
             "/v1/jobs/{id}/files/{kind}/{index}",

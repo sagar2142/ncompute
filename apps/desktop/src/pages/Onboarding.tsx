@@ -106,7 +106,7 @@ function Welcome({ next }: { next: () => void }) {
       </Heading>
       <div className="flex flex-col gap-3">
         {promises.map((p) => (
-          <div key={p.title} className="flex gap-4 rounded-[var(--radius)] border border-line bg-surface p-4 shadow-[var(--shadow)]">
+          <div key={p.title} className="panel flex gap-4 p-4">
             <span className="flex size-9 shrink-0 items-center justify-center rounded-[6px] bg-accent-soft text-accent">{p.icon}</span>
             <div>
               <div className="text-[14px] font-semibold text-ink">{p.title}</div>
@@ -190,7 +190,7 @@ export function EngineChecklist({ engine }: { engine: EngineView | null }) {
                 ? ["na", "Waits for virtualization"]
                 : ["busy", "Preparing…"];
   return (
-    <div className="divide-y divide-line rounded-[var(--radius)] border border-line bg-surface shadow-[var(--shadow)]">
+    <div className="panel divide-y divide-line/40">
       <Row icon={<Icon.Monitor size={18} />} title="Windows virtualization (WSL 2)" state={wsl[0]} detail={wsl[1]} action={wsl[2]} />
       <Row icon={<Icon.Engine size={18} />} title="Ncompute engine" state={eng[0]} detail={eng[1]} action={eng[2]} />
       <Row
@@ -260,7 +260,7 @@ function AccountStep({ back, joined, hosted }: { back: () => void; joined: () =>
           <div className="mt-6"><Button variant="ghost" onClick={back}>Back</Button></div>
         </>
       ) : (
-        <div className="rounded-[var(--radius)] border border-line bg-surface p-6 shadow-[var(--shadow)]">
+        <div className="panel p-6">
           {action === "host" ? <HostGroup onBack={chooseAgain} onDone={hosted} />
             : action === "restore" ? <RestoreGroup onBack={chooseAgain} onDone={joined} />
             : <JoinForm onBack={chooseAgain} onDone={joined} />}
@@ -273,7 +273,7 @@ function AccountStep({ back, joined, hosted }: { back: () => void; joined: () =>
 export function ImageList({ images, flush }: { images: ImageView[]; flush?: boolean }) {
   const shown = images.filter((i) => i.state !== "not_needed");
   return (
-    <div className={cx("divide-y divide-line", !flush && "rounded-[var(--radius)] border border-line bg-surface shadow-[var(--shadow)]")}>
+    <div className={cx("divide-y divide-line/40", !flush && "panel")}>
       {shown.map((i) => {
         const l = imageLabel(i.reference);
         let detail: ReactNode;

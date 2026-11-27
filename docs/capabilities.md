@@ -115,7 +115,9 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Temperature-aware placement: < 10 °C headroom to critical filtered; graded penalty below 25 °C | ✅ (CPU + the granted GPU; devices without temperatures get no headroom penalty) |
 | Distributed CPU jobs (map over `partitions`, each an ordinary leased/fenced/migratable job), result aggregation, optional reduce stage | ✅ Phase 5 (real Docker run: `15-distributed-map.mjs`) |
 | Automatic choice of the number of partitions from ECT | ⏳ (the submitter declares `partitions`) |
-| Data-parallel training across devices (allreduce between workers) | ❌ needs network between sandboxes, which isolation forbids |
+| Synchronous PyTorch rounds across selected PCs | 🧪 workers publish gradients and a reducer applies one weighted optimizer update. CPU reference and host coordination tests pass. The new CUDA archive still needs a two-PC run |
+| PyTorch DDP/FSDP collectives across devices | ❌ requires a separate job-scoped collective transport |
+| Models and datasets in desktop Jobs | ✅ 2 GiB per dataset version, resumable upload, chunk-verified worker inputs, and native streaming artifact downloads |
 | CUDA/PyTorch GPU workers (`ncompute/worker-pytorch:2.5-cu121`), GPU checkpoints and GPU → GPU migration (destination gets its own GPU, pre-warmed) | ✅ Phase 6: migrated GPU training bitwise identical, interruption 805 ms (one machine, one physical GPU) |
 | Native C++/CUDA kernels | ⏳ not needed so far (PyTorch's kernels do the GPU work) |
 | Content-addressed store (FastCDC + BLAKE3 + zstd, atomic, verified, path-safe) | ✅ |

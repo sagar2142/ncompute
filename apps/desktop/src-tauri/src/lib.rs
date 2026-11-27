@@ -8,6 +8,7 @@
 //! pinned image list (ADR-0017), and asked to stop gracefully when the app quits. An agent
 //! that is already running (development) is used as it is.
 
+mod files;
 mod tray;
 mod updates;
 
@@ -217,7 +218,9 @@ pub(crate) fn stop_agent(app: &tauri::AppHandle) {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    let _ = child.kill();
+    if child.kill().is_ok() {
+        let _ = child.wait();
+    }
 }
 
 #[tauri::command]
@@ -298,6 +301,7 @@ pub fn run() {
         .unwrap_or_default();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
         .manage(Http(http))
         .manage(updates::Pending::default())
         .manage(OwnAgent(Mutex::new(None)))
@@ -324,7 +328,9 @@ pub fn run() {
             tray::tray_preference,
             updates::update_check,
             updates::update_install,
-            updates::app_version
+            updates::app_version,
+            files::import_cuda_runtime,
+            files::save_job_file
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| {

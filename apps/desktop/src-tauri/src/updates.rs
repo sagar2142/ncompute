@@ -26,6 +26,9 @@ const ONLINE: &str = match option_env!("NC_UPDATE_URL") {
     Some(u) => u,
     None => "https://github.com/sagar2142/ncompute-releases/releases/latest/download/latest.json",
 };
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(900);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 
 /// This app's version (tauri.conf.json), for the update log.
 static APP_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -35,7 +38,10 @@ pub fn set_app_version(v: String) {
 }
 
 #[derive(Default)]
-pub struct Pending(Mutex<Option<(Update, &'static str)>>);
+pub struct Pending {
+    release: Mutex<Option<(Update, &'static str)>>,
+    installing: tokio::sync::Mutex<()>,
+}
 
 #[derive(Serialize, Clone)]
 pub struct UpdateInfo {
@@ -47,9 +53,11 @@ pub struct UpdateInfo {
 }
 
 #[derive(Serialize, Clone)]
-struct Progress {
-    downloaded: u64,
-    total: Option<u64>,
+#[serde(tag = "phase", rename_all = "snake_case")]
+enum Progress {
+    Downloading { downloaded: u64, total: Option<u64> },
+    Verifying,
+    Installing,
 }
 
 fn err(e: impl std::fmt::Display) -> UiError {
@@ -98,26 +106,49 @@ fn newer(a: &str, b: &str) -> bool {
     }
 }
 
+fn is_agent_asset(url: &url::Url, port: u16) -> bool {
+    url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port_or_known_default() == Some(port)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url
+            .path()
+            .strip_prefix("/v1/update/files/")
+            .is_some_and(|file| {
+                !file.is_empty()
+                    && !file.starts_with('.')
+                    && file.len() <= 128
+                    && file
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            })
+}
+
 async fn check_source(app: &AppHandle, source: &'static str) -> Result<Option<Update>, String> {
     let stop_handle = app.clone();
     let mut b = app
         .updater_builder()
-        .timeout(Duration::from_secs(900))
+        .timeout(CHECK_TIMEOUT)
         .on_before_exit(move || {
             log("installer starting: stopping the agent first");
             stop_agent(&stop_handle);
         });
-    match source {
+    let agent_port = match source {
         "group host" => {
             let ep = endpoint().map_err(|e| e.message)?;
             let url = format!("http://127.0.0.1:{}/v1/update/manifest", ep.port)
                 .parse()
                 .map_err(|e: url::ParseError| e.to_string())?;
             b = b
+                .no_proxy()
                 .endpoints(vec![url])
                 .map_err(|e| e.to_string())?
                 .header("Authorization", format!("Bearer {}", ep.token))
                 .map_err(|e| e.to_string())?;
+            Some(ep.port)
         }
         _ => {
             let Some(online) = Some(ONLINE).filter(|u| u.starts_with("https://")) else {
@@ -128,8 +159,9 @@ async fn check_source(app: &AppHandle, source: &'static str) -> Result<Option<Up
                     online.parse().map_err(|e: url::ParseError| e.to_string())?,
                 ])
                 .map_err(|e| e.to_string())?;
+            None
         }
-    }
+    };
     let found = b
         .build()
         .map_err(|e| e.to_string())?
@@ -137,6 +169,13 @@ async fn check_source(app: &AppHandle, source: &'static str) -> Result<Option<Up
         .await
         .map_err(|e| e.to_string())?;
     if let Some(u) = &found {
+        let allowed = match agent_port {
+            Some(port) => is_agent_asset(&u.download_url, port),
+            None => u.download_url.scheme() == "https",
+        };
+        if !allowed {
+            return Err("refused: the installer URL does not match the update source".into());
+        }
         match signed_version(&u.signature) {
             Some(v) if v == u.version => {}
             Some(v) => {
@@ -159,8 +198,12 @@ pub async fn update_check(
 ) -> Result<Option<UpdateInfo>, UiError> {
     let mut best: Option<(Update, &'static str)> = None;
     let mut errors = Vec::new();
-    for source in ["group host", "online"] {
-        match check_source(&app, source).await {
+    let (group, online) = tokio::join!(
+        check_source(&app, "group host"),
+        check_source(&app, "online")
+    );
+    for (source, result) in [("group host", group), ("online", online)] {
+        match result {
             Ok(Some(u)) => {
                 if best
                     .as_ref()
@@ -188,52 +231,113 @@ pub async fn update_check(
         None if errors.is_empty() => log("check: up to date"),
         None => log(&format!("check: nothing found ({})", errors.join("; "))),
     }
-    *pending.0.lock() = best;
+    *pending.release.lock() = best;
     if info.is_none() && errors.len() == 2 {
         return Err(err(errors.join("; ")));
     }
     Ok(info)
 }
 
+async fn download_installer(
+    app: &AppHandle,
+    update: &Update,
+    source: &str,
+) -> Result<Vec<u8>, UiError> {
+    let mut client = reqwest::Client::builder().timeout(DOWNLOAD_TIMEOUT);
+    let mut token = None;
+    if source == "group host" {
+        let ep = endpoint()?;
+        if !is_agent_asset(&update.download_url, ep.port) {
+            return Err(err("the local agent changed; check for updates again"));
+        }
+        client = client
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+        token = Some(ep.token);
+    } else {
+        client = client.https_only(true);
+    }
+    let mut request = client
+        .build()
+        .map_err(err)?
+        .get(update.download_url.clone());
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let mut response = request.send().await.map_err(err)?;
+    if !response.status().is_success() {
+        return Err(err(format!(
+            "Installer download failed ({})",
+            response.status()
+        )));
+    }
+    let total = response.content_length();
+    if total.is_some_and(|size| size > MAX_INSTALLER_BYTES) {
+        return Err(err("The installer exceeds the download size limit."));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(err)? {
+        let downloaded = (bytes.len() + chunk.len()) as u64;
+        if downloaded > MAX_INSTALLER_BYTES {
+            return Err(err("The installer exceeds the download size limit."));
+        }
+        bytes.extend_from_slice(&chunk);
+        let _ = app.emit(
+            "update-progress",
+            Progress::Downloading { downloaded, total },
+        );
+    }
+    Ok(bytes)
+}
+
 /// Download the pending release, verify the developer's signature, stop the agent and run
 /// the installer; the app restarts on the new version.
 #[tauri::command]
-pub async fn update_install(app: AppHandle, pending: State<'_, Pending>) -> Result<(), UiError> {
+pub async fn update_install(
+    app: AppHandle,
+    pending: State<'_, Pending>,
+    version: String,
+) -> Result<(), UiError> {
+    let _installing = pending
+        .installing
+        .try_lock()
+        .map_err(|_| err("an update is already in progress"))?;
     let (update, source) = pending
-        .0
+        .release
         .lock()
         .clone()
+        .filter(|(update, _)| update.version == version)
         .ok_or_else(|| err("no update is pending; check again"))?;
     log(&format!("download: {} from the {source}", update.version));
-    let mut done: u64 = 0;
-    let progress = app.clone();
-    let bytes = update
-        .download(
-            |chunk, total| {
-                done += chunk as u64;
-                let _ = progress.emit(
-                    "update-progress",
-                    Progress {
-                        downloaded: done,
-                        total,
-                    },
-                );
-            },
-            || {},
-        )
+    let bytes = download_installer(&app, &update, source)
         .await
-        .map_err(|e| {
-            log(&format!("download or signature check failed: {e}"));
-            err(e)
+        .inspect_err(|e| {
+            log(&format!("download failed: {}", e.message));
         })?;
-    log(&format!(
-        "verified: {} bytes signed by the developer key; installing",
-        bytes.len()
-    ));
-    update.install(bytes).map_err(|e| {
-        log(&format!("install failed: {e}"));
-        err(e)
-    })?;
+    let _ = app.emit("update-progress", Progress::Verifying);
+    // The Windows before-exit callback waits synchronously for the agent. Running it
+    // on a Tokio worker would panic when stop_agent uses its own runtime.
+    let result = tokio::task::spawn_blocking(move || {
+        update.verify(&bytes)?;
+        log(&format!(
+            "verified: {} bytes signed by the developer key; installing",
+            bytes.len()
+        ));
+        let _ = app.emit("update-progress", Progress::Installing);
+        update.install(bytes)
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            log(&format!("install failed: {e}"));
+            return Err(err(e));
+        }
+        Err(e) => {
+            log(&format!("installer task failed: {e}"));
+            return Err(err(e));
+        }
+    }
     Ok(())
 }
 
@@ -260,8 +364,8 @@ pub fn auto_install_for_tests(app: &AppHandle) {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let pending = app.state::<Pending>();
         match update_check(app.clone(), pending.clone()).await {
-            Ok(Some(_)) => {
-                if let Err(e) = update_install(app.clone(), pending).await {
+            Ok(Some(info)) => {
+                if let Err(e) = update_install(app.clone(), pending, info.version).await {
                     log(&format!("test auto-install: {}", e.message));
                 }
             }
@@ -273,6 +377,21 @@ pub fn auto_install_for_tests(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn group_updates_require_the_agents_installer_route() {
+        let url = url::Url::parse("http://127.0.0.1:47700/v1/update/files/Ncompute.exe").unwrap();
+        assert!(super::is_agent_asset(&url, 47700));
+        assert!(!super::is_agent_asset(&url, 47701));
+        assert!(!super::is_agent_asset(
+            &url.join("/v1/status").unwrap(),
+            47700
+        ));
+        assert!(!super::is_agent_asset(
+            &url::Url::parse("https://example.invalid/v1/update/files/Ncompute.exe").unwrap(),
+            47700
+        ));
+    }
+
     #[test]
     fn signed_version_is_read_from_the_trusted_comment() {
         use base64::Engine as _;

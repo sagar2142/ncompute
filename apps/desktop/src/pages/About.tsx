@@ -1,19 +1,18 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Icon } from "../components/icons";
 import { Button, Card, Columns, KV, Modal, Notice, Page, Progress, Stack } from "../components/ui";
 import { api } from "../lib/api";
 import { bytes } from "../lib/format";
 import { usePoll, useAgent } from "../lib/store";
-import { useUpdates, type UpdateInfo } from "../lib/updates";
+import { useUpdates, type UpdateInfo, type UpdateProgress } from "../lib/updates";
 import { UPDATED_KEY } from "../components/UpdateNotice";
 import { TraySettings } from "../components/Tray";
 
 /** Version, where updates come from, and the update itself. */
-export function About() {
+export function About({ onUpdate }: { onUpdate: () => void }) {
   const { status } = useAgent();
   const u = useUpdates();
   const engine = usePoll(() => api.engine(), 15000);
-  const [open, setOpen] = useState(false);
 
   return (
     <Page title="About & updates" subtitle="Which version runs here, and how new versions reach this computer.">
@@ -32,7 +31,7 @@ export function About() {
                         From your {u.available.source === "group host" ? "group host" : "update site"}, signed by the Ncompute developer.
                       </div>
                     </div>
-                    <Button variant="primary" onClick={() => setOpen(true)}>
+                    <Button variant="primary" onClick={onUpdate}>
                       <Icon.Download size={15} /> Update now
                     </Button>
                   </div>
@@ -97,7 +96,6 @@ export function About() {
           </Card>
         </Stack>
       </Columns>
-      {open && u.available && <UpdateDialog info={u.available} onClose={() => setOpen(false)} />}
     </Page>
   );
 }
@@ -105,11 +103,14 @@ export function About() {
 /** Confirm, download with progress, then the app restarts on the new version. */
 export function UpdateDialog({ info, onClose }: { info: UpdateInfo; onClose: () => void }) {
   const u = useUpdates();
-  const [phase, setPhase] = useState<"ask" | "downloading" | "installing" | "failed">("ask");
-  const [got, setGot] = useState<{ d: number; t: number | null }>({ d: 0, t: null });
+  const started = useRef(false);
+  const [progress, setProgress] = useState<UpdateProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const canClose = !progress || error !== null;
   const start = async () => {
-    setPhase("downloading");
+    if (started.current) return;
+    started.current = true;
+    setProgress({ phase: "downloading", downloaded: 0, total: null });
     try {
       // Shown once by the new version ("Updated to …: what's new").
       localStorage.setItem(UPDATED_KEY, JSON.stringify({ version: info.version, notes: info.notes }));
@@ -117,34 +118,29 @@ export function UpdateDialog({ info, onClose }: { info: UpdateInfo; onClose: () 
       /* storage unavailable: no memo after the update */
     }
     try {
-      await u.install((d, t) => {
-        setGot({ d, t });
-        if (t && d >= t) setPhase("installing");
-      });
-      setPhase("installing");
+      await u.install(info.version, setProgress);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
-      setPhase("failed");
     }
   };
   return (
     <Modal
       title={`Update to version ${info.version}`}
-      onClose={phase === "ask" || phase === "failed" ? onClose : () => undefined}
+      onClose={canClose ? onClose : undefined}
       footer={
-        phase === "ask" ? (
+        !progress ? (
           <>
             <Button onClick={onClose}>Later</Button>
             <Button variant="primary" onClick={start}>
               <Icon.Download size={15} /> Restart and update
             </Button>
           </>
-        ) : phase === "failed" ? (
+        ) : error ? (
           <Button onClick={onClose}>Close</Button>
         ) : undefined
       }
     >
-      {phase === "ask" && (
+      {!progress && (
         <div className="flex flex-col gap-3">
           {info.notes?.trim() && (
             <div className="rounded-[6px] border border-line bg-surface-2 px-3.5 py-3">
@@ -153,25 +149,29 @@ export function UpdateDialog({ info, onClose }: { info: UpdateInfo; onClose: () 
             </div>
           )}
           <p className="text-[13px] leading-relaxed text-ink-2">
-            Ncompute downloads version {info.version} (you have {info.current_version}), checks the developer's signature, and restarts. Jobs running here
-            save their progress and continue on other computers; this takes about a minute.
+            Ncompute downloads version {info.version} (you have {info.current_version}), checks the developer's signature, and restarts. Running jobs
+            can checkpoint before the app closes.
           </p>
         </div>
       )}
-      {(phase === "downloading" || phase === "installing") && (
+      {progress && !error && (
         <div className="flex flex-col gap-3">
           <div className="flex justify-between text-xs">
-            <span className="font-medium text-ink">{phase === "downloading" ? "Downloading" : "Checking the signature and installing…"}</span>
-            <span className="num text-ink-3">
-              {bytes(got.d)}
-              {got.t ? ` of ${bytes(got.t)}` : ""}
+            <span className="font-medium text-ink">
+              {progress.phase === "downloading" ? "Downloading" : progress.phase === "verifying" ? "Checking the signature…" : "Preparing to install…"}
             </span>
+            {progress.phase === "downloading" && (
+              <span className="num text-ink-3">
+                {bytes(progress.downloaded)}
+                {progress.total ? ` of ${bytes(progress.total)}` : ""}
+              </span>
+            )}
           </div>
-          {got.t && phase === "downloading" ? <Progress value={got.d} max={got.t} /> : <Progress />}
-          <p className="text-xs text-ink-3">The app closes and opens again on the new version.</p>
+          {progress.phase === "downloading" && progress.total ? <Progress value={progress.downloaded} max={progress.total} /> : <Progress />}
+          <p className="text-xs text-ink-3">Ncompute reopens after the Windows installer finishes.</p>
         </div>
       )}
-      {phase === "failed" && <Notice tone="error">The update was not installed: {error}. Nothing was changed.</Notice>}
+      {error && <Notice tone="error">Could not complete the update. {error}</Notice>}
     </Modal>
   );
 }

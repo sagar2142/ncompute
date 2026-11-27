@@ -7,6 +7,7 @@ use chrono::Utc;
 use nc_api::ApiError;
 use nc_api::control::*;
 use nc_api::local::{SignInRequest, SignInResponse};
+use nc_core::job::PYTORCH_CUDA_IMAGE;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::time::Duration;
@@ -875,7 +876,7 @@ pub async fn resume_session(s: Shared) {
     }
 }
 
-fn user_ctx(s: &Shared) -> Result<(String, String), ControlError> {
+pub(crate) fn user_ctx(s: &Shared) -> Result<(String, String), ControlError> {
     let c = s.control.read();
     match (&c.url, &c.session_token) {
         (Some(u), Some(t)) => Ok((u.clone(), t.clone())),
@@ -991,6 +992,10 @@ fn summarize(s: &Shared) -> Option<DeviceHeartbeat> {
     let live = s.live.read();
     let l = live.as_ref()?;
     let sm = &l.sample;
+    let mut cached_images = s.executor.cached_images();
+    if s.engine.is_some() && !s.images.is_ready(PYTORCH_CUDA_IMAGE) {
+        cached_images.retain(|image| image != PYTORCH_CUDA_IMAGE);
+    }
     Some(DeviceHeartbeat {
         at: Utc::now(),
         agent_version: env!("CARGO_PKG_VERSION").into(),
@@ -1024,8 +1029,9 @@ fn summarize(s: &Shared) -> Option<DeviceHeartbeat> {
             simulated: !sm.simulated_fields.is_empty(),
             sandbox_available: s.executor.available(),
             job_workspaces: true,
+            dataset_streaming: true,
             utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
-            cached_images: s.executor.cached_images(),
+            cached_images,
             subsystems: l.health.subsystems.iter().map(Into::into).collect(),
             cpu_perf_factor: cpu_perf_factor(sm),
             links: crate::peers::link_reports(s),

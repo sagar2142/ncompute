@@ -110,9 +110,9 @@ export function Stack({ children }: { children: ReactNode }) {
 
 export function Card({ title, aside, children, className, pad = true }: { title?: ReactNode; aside?: ReactNode; children: ReactNode; className?: string; pad?: boolean }) {
   return (
-    <section className={cx("min-w-0 rounded-[var(--radius)] border border-line bg-surface shadow-[var(--shadow)]", className)}>
+    <section className={cx("panel min-w-0", className)}>
       {(title || aside) && (
-        <div className="flex min-h-11 items-center justify-between gap-3 border-b border-line px-5 py-2.5">
+        <div className="flex min-h-11 items-center justify-between gap-3 border-b border-line/40 px-5 py-2.5">
           <h2 className="min-w-0 truncate text-[13px] font-semibold text-ink">{title}</h2>
           {aside && <div className="flex shrink-0 items-center gap-2 text-xs text-ink-2">{aside}</div>}
         </div>
@@ -138,7 +138,7 @@ export function Grid({ cols = 4, children }: { cols?: 2 | 3 | 4; children: React
 /** Stat tile: label · value · optional sub-line. */
 export function Stat({ label, value, sub, tone, icon }: { label: string; value: ReactNode; sub?: ReactNode; tone?: HealthState; icon?: ReactNode }) {
   return (
-    <div className="min-w-0 rounded-[var(--radius)] border border-line bg-surface px-5 py-4 shadow-[var(--shadow)]">
+    <div className="panel min-w-0 px-5 py-4">
       <div className="flex items-center justify-between gap-2">
         <span className="flex items-center gap-2 text-xs text-ink-2">
           {icon && <span className="text-ink-3">{icon}</span>}
@@ -229,16 +229,18 @@ export function Button({
   disabled,
   type = "button",
   title,
+  "aria-label": ariaLabel,
   size = "md",
   full,
   "aria-pressed": pressed,
 }: {
   children: ReactNode;
   onClick?: () => void;
-  variant?: "primary" | "secondary" | "danger" | "ghost";
+  variant?: "primary" | "secondary" | "danger" | "stop" | "ghost";
   disabled?: boolean;
   type?: "button" | "submit";
   title?: string;
+  "aria-label"?: string;
   size?: "md" | "lg";
   full?: boolean;
   "aria-pressed"?: boolean;
@@ -247,12 +249,14 @@ export function Button({
     primary: "bg-accent text-accent-fg hover:bg-accent-hover border-transparent",
     secondary: "bg-surface text-ink border-line-strong hover:bg-surface-2",
     danger: "bg-surface text-critical border-critical/50 hover:bg-critical-soft",
+    stop: "bg-stop text-stop-text hover:bg-stop-hover border-transparent",
     ghost: "bg-transparent text-ink-2 border-transparent hover:bg-surface-2 hover:text-ink",
   }[variant];
   return (
     <button
       type={type}
       title={title}
+      aria-label={ariaLabel}
       aria-pressed={pressed}
       disabled={disabled}
       onClick={onClick}
@@ -444,20 +448,23 @@ export function CopyField({ value, mono = true, label }: { value: string; mono?:
 }
 
 /** Centered dialog with a dimmed backdrop. Esc and the backdrop close it. */
-export function Modal({ title, onClose, children, footer, width = 520 }: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; width?: number }) {
+export function Modal({ title, onClose, children, footer, width = 520 }: { title: string; onClose?: () => void; children: ReactNode; footer?: ReactNode; width?: number }) {
   useEffect(() => {
+    if (!onClose) return;
     const k = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", k);
     return () => window.removeEventListener("keydown", k);
   }, [onClose]);
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-6" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-6" onMouseDown={(e) => e.target === e.currentTarget && onClose?.()}>
       <div role="dialog" aria-modal aria-label={title} className="w-full rounded-[var(--radius)] border border-line bg-surface shadow-2xl" style={{ maxWidth: width }}>
         <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
           <h2 className="text-[15px] font-semibold text-ink">{title}</h2>
-          <button onClick={onClose} className="rounded-[4px] p-1 text-ink-3 hover:bg-surface-2 hover:text-ink" aria-label="Close">
-            <Icon.X />
-          </button>
+          {onClose && (
+            <button onClick={onClose} className="rounded-[4px] p-1 text-ink-3 hover:bg-surface-2 hover:text-ink" aria-label="Close">
+              <Icon.X />
+            </button>
+          )}
         </div>
         <div className="px-5 py-4">{children}</div>
         {footer && <div className="flex justify-end gap-2 border-t border-line px-5 py-3">{footer}</div>}

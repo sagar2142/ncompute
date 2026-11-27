@@ -13,7 +13,8 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use nc_api::workspace::{
-    DATASET_CHUNK_BYTES, DatasetFile, FileInfo, JobFileDownload, JobFiles, MAX_DATASET_BYTES,
+    DATASET_CHUNK_BYTES, DatasetFile, FileInfo, JobFileDownload, JobFiles, LEGACY_DATASET_BYTES,
+    MAX_DATASET_BYTES,
 };
 use nc_core::workspace::{MAX_FILES, validate_paths};
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,7 @@ pub struct Dataset {
     files: Vec<FileInfo>,
     published: bool,
     can_remove: bool,
+    can_resume: bool,
 }
 
 fn chunks(files: &[DatasetFile]) -> Result<BTreeMap<&str, usize>, AppError> {
@@ -50,7 +52,7 @@ fn chunks(files: &[DatasetFile]) -> Result<BTreeMap<&str, usize>, AppError> {
     for file in files {
         remaining = remaining
             .checked_sub(file.bytes)
-            .ok_or_else(|| AppError::invalid("A dataset can contain at most 64 MiB."))?;
+            .ok_or_else(|| AppError::invalid("A dataset can contain at most 2 GiB."))?;
         if file.chunks.len() != file.bytes.div_ceil(DATASET_CHUNK_BYTES) {
             return Err(AppError::invalid(
                 "The dataset chunk counts do not match the files.",
@@ -76,7 +78,7 @@ fn chunks(files: &[DatasetFile]) -> Result<BTreeMap<&str, usize>, AppError> {
     Ok(result)
 }
 
-async fn files(
+pub async fn files(
     db: &mut PgConnection,
     room: Uuid,
     dataset: Uuid,
@@ -130,6 +132,7 @@ pub async fn list(
                 files: summary(parse(row.get(2))?),
                 published: row.get(3),
                 can_remove: manage || row.get::<Uuid, _>(4) == user.account_id.0,
+                can_resume: row.get::<Uuid, _>(4) == user.account_id.0,
             })
         })
         .collect::<Result<_, AppError>>()?;
@@ -157,7 +160,8 @@ pub async fn remove(
         return Err(AppError::not_found("This dataset is unavailable."));
     }
     let linked: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM jobs WHERE room_id=$1 AND spec #>> '{project,snapshot}'=$2)",
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE room_id=$1 AND spec #>> '{project,snapshot}'=$2)
+          OR EXISTS(SELECT 1 FROM automations WHERE room_id=$1 AND training #>> '{spec,project,snapshot}'=$2)",
     )
     .bind(room)
     .bind(id.to_string())
@@ -165,7 +169,7 @@ pub async fn remove(
     .await?;
     if linked {
         return Err(AppError::conflict(
-            "This dataset is attached to job history.",
+            "This dataset is attached to job history or a training run.",
         ));
     }
     sqlx::query("DELETE FROM datasets WHERE id=$1")
@@ -235,13 +239,13 @@ pub async fn create(
         .await?;
     let remaining = missing(&mut tx, room, &input.files).await?;
     let json = serde_json::to_value(&input.files).map_err(anyhow::Error::from)?;
-    let previous: Option<(Uuid, Uuid, serde_json::Value)> =
-        sqlx::query_as("SELECT room_id,owner_id,files FROM datasets WHERE id=$1")
+    let previous: Option<(Uuid, Uuid, String, serde_json::Value)> =
+        sqlx::query_as("SELECT room_id,owner_id,name,files FROM datasets WHERE id=$1")
             .bind(input.id)
             .fetch_optional(&mut *tx)
             .await?;
     if let Some(old) = previous {
-        if old != (room, user.account_id.0, json) {
+        if old != (room, user.account_id.0, input.name.trim().to_owned(), json) {
             return Err(AppError::conflict(
                 "The dataset upload ID is already in use.",
             ));
@@ -254,6 +258,23 @@ pub async fn create(
         if count >= 8 {
             return Err(AppError::conflict(
                 "A group can keep up to eight dataset versions.",
+            ));
+        }
+        let used: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(sum((f->>'bytes')::bigint), 0)::bigint
+             FROM datasets d, jsonb_array_elements(d.files) f WHERE room_id=$1",
+        )
+        .bind(room)
+        .fetch_one(&mut *tx)
+        .await?;
+        let added = input
+            .files
+            .iter()
+            .map(|file| file.bytes as u64)
+            .sum::<u64>();
+        if used as u64 + added > 8 * 1024 * 1024 * 1024 {
+            return Err(AppError::conflict(
+                "This group can keep up to 8 GiB of dataset versions.",
             ));
         }
         sqlx::query("INSERT INTO datasets(id,room_id,owner_id,name,files) VALUES($1,$2,$3,$4,$5)")
@@ -359,6 +380,9 @@ async fn read_file(
     room: Uuid,
     file: DatasetFile,
 ) -> Result<String, AppError> {
+    if file.bytes > LEGACY_DATASET_BYTES {
+        return Err(AppError::invalid("This file requires chunked download."));
+    }
     let mut bytes = Vec::with_capacity(file.bytes);
     for hash in file.chunks {
         let data: Vec<u8> =
@@ -380,12 +404,40 @@ pub async fn project(
     let Some(files) = files(db, room, id).await? else {
         return Ok(None);
     };
+    if files.iter().map(|file| file.bytes as u64).sum::<u64>() > LEGACY_DATASET_BYTES as u64 {
+        return Err(AppError::invalid(
+            "Update the worker to use datasets larger than 64 MiB.",
+        ));
+    }
     let mut output = JobFiles::default();
     for file in files {
         let path = file.path.clone();
         output.0.insert(path, read_file(db, room, file).await?);
     }
     Ok(Some(output))
+}
+
+pub async fn read_chunk(
+    db: &mut PgConnection,
+    room: Uuid,
+    id: Uuid,
+    file: i32,
+    at: i32,
+) -> Result<Vec<u8>, AppError> {
+    if file < 0 || at < 0 {
+        return Err(AppError::not_found("Dataset chunk not found."));
+    }
+    sqlx::query_scalar(
+        "SELECT c.data FROM datasets d JOIN dataset_chunks c ON c.room_id=d.room_id
+         AND c.hash=(d.files->$3->'chunks'->>$4) WHERE d.room_id=$1 AND d.id=$2 AND d.published",
+    )
+    .bind(room)
+    .bind(id)
+    .bind(file)
+    .bind(at)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| AppError::not_found("Dataset chunk not found."))
 }
 
 pub async fn download(

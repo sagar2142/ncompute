@@ -88,5 +88,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e "python/ncompute-sdk[test]"
+      - name: Install PyTorch CPU for training tests
+        run: pip install "torch==2.14.1+cpu" --index-url https://download.pytorch.org/whl/cpu
       - run: pytest python/ncompute-sdk -q
       - run: pytest deploy/docker/egress-proxy -q

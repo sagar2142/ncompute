@@ -7,7 +7,7 @@ import { usePoll } from "../lib/store";
 import type { Dataset, DatasetFile, RoomView } from "../lib/types";
 
 const CHUNK = 2 * 1024 * 1024;
-const LIMIT = 64 * 1024 * 1024;
+const LIMIT = 2 * 1024 * 1024 * 1024;
 
 export function DatasetLibrary({ room, onUse }: { room: RoomView; onUse: (dataset: Dataset) => void }) {
   const library = usePoll(() => api.datasets(room.id), 5000);
@@ -19,9 +19,19 @@ export function DatasetLibrary({ room, onUse }: { room: RoomView; onUse: (datase
   const [error, setError] = useState<string | null>(null);
   const [remove, setRemove] = useState<Dataset | null>(null);
   const request = useRef<string | null>(null);
+  const [resuming, setResuming] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
   const total = files.reduce((sum, file) => sum + file.file.size, 0);
   const accepted = files.length > 0 && files.length <= MAX_FILES && total <= LIMIT;
+
+  function resetUpload() {
+    request.current = null;
+    setName("");
+    setFiles([]);
+    setSkipped(0);
+    setResuming(false);
+    if (picker.current) picker.current.value = "";
+  }
 
   async function upload(event: FormEvent) {
     event.preventDefault();
@@ -53,11 +63,7 @@ export function DatasetLibrary({ room, onUse }: { room: RoomView; onUse: (datase
       }
       await api.publishDataset(room.id, id);
       setProgress(`Dataset published · ${content.size - missing.length} chunks reused`);
-      setName("");
-      setFiles([]);
-      setSkipped(0);
-      if (picker.current) picker.current.value = "";
-      request.current = null;
+      resetUpload();
       await library.refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -75,22 +81,29 @@ export function DatasetLibrary({ room, onUse }: { room: RoomView; onUse: (datase
         {error && <Notice tone="error">{error}</Notice>}
         {progress && <Notice tone="info">{progress}</Notice>}
         {room.my_role !== "viewer" && !library.error && <form onSubmit={upload} className="space-y-3">
-          <Field label="Dataset name"><input className={inputClass} required maxLength={80} value={name} disabled={busy} onChange={event => { setName(event.target.value); request.current = null; }} /></Field>
-          <Field label="Dataset folder" hint="Review up to 512 files and 64 MiB. Identical chunks already in this group are reused.">
+          <Field label="Dataset name"><input className={inputClass} required maxLength={80} value={name} disabled={busy || resuming} onChange={event => { setName(event.target.value); request.current = null; }} /></Field>
+          <Field label="Dataset folder" hint={resuming ? "Select the same files. The host will request only the chunks still missing." : "Review up to 512 files and 2 GiB. The host reuses matching chunks."}>
             <input ref={picker} className="w-full text-sm" type="file" multiple {...{ webkitdirectory: "" }} disabled={busy} onChange={event => {
               if (!event.target.files?.length) return;
               const result = folderFiles(event.target.files, false);
-              setFiles(result.reviewed); setSkipped(result.skipped); setProgress(""); setError(null); request.current = null;
+              setFiles(result.reviewed); setSkipped(result.skipped); setProgress(""); setError(null);
+              if (!resuming) request.current = null;
             }} />
           </Field>
           {files.length > 0 && <div className="space-y-1 rounded-md bg-surface-2 p-3 text-xs">
             <p>{files.length} files · {bytes(total)}{skipped > 0 && ` · ${skipped} skipped`}</p>
             <ul className="max-h-32 space-y-1 overflow-auto">{files.map(({ path, file }, i) => <li key={`${path}/${i}`} className="flex items-start gap-2">
               <span className="min-w-0 flex-1 break-all">{path}</span><span>{bytes(file.size)}</span>
-              <button type="button" disabled={busy} className="text-accent hover:underline" onClick={() => { setFiles(old => old.filter((_, index) => index !== i)); request.current = null; }}>Exclude</button>
+              <button type="button" disabled={busy} className="text-accent hover:underline" onClick={() => {
+                setFiles(old => old.filter((_, index) => index !== i));
+                if (!resuming) request.current = null;
+              }}>Exclude</button>
             </li>)}</ul>
           </div>}
-          <Button type="submit" variant="primary" disabled={!accepted || busy}>Upload dataset</Button>
+          <div className="flex gap-2">
+            <Button type="submit" variant="primary" disabled={!accepted || busy}>{resuming ? "Resume upload" : "Upload dataset"}</Button>
+            {resuming && <Button type="button" disabled={busy} onClick={() => { resetUpload(); setError(null); }}>Cancel resume</Button>}
+          </div>
         </form>}
         {!library.data?.length && !library.error && <p className="text-sm text-ink-2">No saved datasets in this group.</p>}
         {library.data?.map(dataset => <div key={dataset.id} className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-3">
@@ -102,6 +115,10 @@ export function DatasetLibrary({ room, onUse }: { room: RoomView; onUse: (datase
           </div>
           <div className="flex gap-1">
             {dataset.published && room.my_role !== "viewer" && <Button disabled={busy} onClick={() => onUse(dataset)}>Use in a job</Button>}
+            {!dataset.published && dataset.can_resume && <Button disabled={busy} onClick={() => {
+              request.current = dataset.id; setName(dataset.name); setFiles([]); setProgress(""); setError(null); setResuming(true);
+              if (picker.current) { picker.current.value = ""; picker.current.focus(); }
+            }}>Resume</Button>}
             {dataset.can_remove && <Button variant="ghost" disabled={busy} onClick={() => setRemove(dataset)}>Remove</Button>}
           </div>
         </div>)}
@@ -112,7 +129,7 @@ export function DatasetLibrary({ room, onUse }: { room: RoomView; onUse: (datase
           setBusy(true); setError(null);
           try {
             await api.removeDataset(room.id, remove.id);
-            if (request.current === remove.id) request.current = null;
+            if (request.current === remove.id) resetUpload();
             await library.refresh();
           } catch (err) {
             setError(err instanceof Error ? err.message : String(err));

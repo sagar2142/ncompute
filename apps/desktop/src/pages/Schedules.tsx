@@ -80,18 +80,22 @@ export function Schedules({ room, history, onJob }: { room: RoomView; history: J
         {schedules.data?.map(item => {
           const running = item.status === "starting" || item.status === "running";
           const owned = item.owner_id === caller;
+          const training = !!item.training_rounds;
+          const count = item.training_rounds ?? item.templates.length;
+          const stepLabel = training ? "Round" : "Step";
           return <div key={item.id} className="space-y-2 border-t border-line pt-3">
             <div className="flex flex-wrap justify-between gap-2">
               <div className="text-sm font-medium">{item.name}</div>
               <span className="rounded-sm bg-surface-3 px-2 py-0.5 text-xs capitalize">{item.status}</span>
             </div>
-            <div className="text-xs text-ink-2">{item.templates.length} {item.templates.length === 1 ? "step" : "steps"} · {running ? `Step ${item.step + 1} running` : `Next run: ${when(item.next_at)}`}</div>
+            <div className="text-xs text-ink-2">{count} {training ? (count === 1 ? "round" : "rounds") : (count === 1 ? "step" : "steps")}{running ? ` · ${stepLabel} ${item.step + 1} running` : !training ? ` · Next run: ${when(item.next_at)}` : ""}</div>
             {item.message && <p className="text-xs text-ink-2">{item.message}</p>}
             <div className="flex flex-wrap gap-1">
               {item.jobs.slice(0, item.step + 1).map((job, i) => <Button key={job} variant="ghost"
-                disabled={item.status === "starting" && i === item.step} onClick={() => onJob(job)}>Step {i + 1}</Button>)}
-              {owned && room.my_role !== "viewer" && <Button disabled={busy || running} onClick={() => change(() => api.runSchedule(room.id, item.id))}>Run now</Button>}
-              {(owned || manager) && <Button variant="ghost" disabled={busy || running} onClick={() => change(() => api.removeSchedule(room.id, item.id))}>Remove schedule</Button>}
+                disabled={item.status === "starting" && i === item.step} onClick={() => onJob(job)}>{stepLabel} {i + 1}</Button>)}
+              {owned && room.my_role !== "viewer" && <Button disabled={busy || running} onClick={() => change(() => api.runSchedule(room.id, item.id))}>{training ? "Run again" : "Run now"}</Button>}
+              {owned && training && item.status === "failed" && room.my_role !== "viewer" && <Button disabled={busy} onClick={() => change(() => api.resumeTraining(room.id, item.id))}>Retry round</Button>}
+              {(owned || manager) && <Button variant="ghost" disabled={busy || running} onClick={() => change(() => api.removeSchedule(room.id, item.id))}>{training ? "Remove training run" : "Remove schedule"}</Button>}
             </div>
           </div>;
         })}

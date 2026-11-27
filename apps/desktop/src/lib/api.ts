@@ -12,6 +12,17 @@ export class AgentError extends Error {
 }
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+export const isDesktop = inTauri;
+export const PYTORCH_CUDA_IMAGE = "ncompute/worker-pytorch:2.14.1-cu130";
+
+async function desktopFile(command: string, args: Record<string, unknown> = {}): Promise<boolean> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  try { return await invoke<boolean>(command, args); }
+  catch (error) {
+    const e = error as { message?: string };
+    throw new Error(e.message ?? String(error));
+  }
+}
 const previewToken = (() => {
   if (!import.meta.env.DEV || inTauri || typeof window === "undefined") return null;
   const token = new URLSearchParams(window.location.hash.slice(1)).get("agent-token");
@@ -56,6 +67,9 @@ async function call<T>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, 
 }
 
 export const api = {
+  importCuda: () => desktopFile("import_cuda_runtime"),
+  saveJobFile: (job: string, object: string | null, index: number, name: string) => desktopFile("save_job_file", { job, object, index, name }),
+  artifactFiles: (job: string, name: string) => call<import("./types").JobFileInfo[]>("GET", `/v1/jobs/${job}/artifacts/${name}/files`),
   checkGroup: (join_code: string) => call<{ host_reachable: boolean; engine_ready: boolean }>("POST", "/v1/onboard/check", { join_code }),
   backupGroup: (passphrase: string) => call<{ archive: string }>("POST", "/v1/onboard/backup", { passphrase }),
   restoreGroup: (passphrase: string, archive: string) => call<void>("POST", "/v1/onboard/restore", { passphrase, archive }),
@@ -69,6 +83,9 @@ export const api = {
   automations: (room: string) => call<import("./types").Automation[]>("GET", `/v1/rooms/${room}/automations`),
   schedule: (room: string, plan: import("./types").AutomationDraft) =>
     call<import("./types").Automation>("POST", `/v1/rooms/${room}/automations`, plan),
+  startTraining: (room: string, run: { id: string; spec: JobSpec; workers: string[]; rounds: number }) =>
+    call<import("./types").Automation>("POST", `/v1/rooms/${room}/training`, run),
+  resumeTraining: (room: string, id: string) => call<void>("POST", `/v1/rooms/${room}/training/${id}/resume`, {}),
   runSchedule: (room: string, id: string) => call<void>("POST", `/v1/rooms/${room}/automations/${id}/run`, {}),
   removeSchedule: (room: string, id: string) => call<void>("DELETE", `/v1/rooms/${room}/automations/${id}`),
   status: () => call<StatusResponse>("GET", "/v1/status"),

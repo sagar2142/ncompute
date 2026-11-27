@@ -80,6 +80,53 @@ async fn wait_connected(fabric: &Fabric, peer: DeviceId, wait: Duration) -> bool
     true
 }
 
+/// Read a verified artifact manifest without requesting any data chunks.
+pub async fn fetch_manifest_only(
+    fabric: &Arc<Fabric>,
+    cas: &Arc<Cas>,
+    holders: &[DeviceId],
+    manifest_hash: &str,
+) -> anyhow::Result<nc_cas::Manifest> {
+    resolve_manifest(
+        fabric,
+        cas,
+        holders,
+        Hash32::from_hex(manifest_hash)?,
+        &FetchOptions::default(),
+    )
+    .await
+}
+
+async fn resolve_manifest(
+    fabric: &Arc<Fabric>,
+    cas: &Arc<Cas>,
+    holders: &[DeviceId],
+    hash: Hash32,
+    opt: &FetchOptions,
+) -> anyhow::Result<nc_cas::Manifest> {
+    if let Ok(manifest) = cas.get_manifest(&hash) {
+        return Ok(manifest);
+    }
+    let mut last_err = anyhow::anyhow!("no holder reachable");
+    for &holder in holders.iter().filter(|&&id| id != fabric.self_id()) {
+        if !wait_connected(fabric, holder, opt.connect_wait).await {
+            last_err = anyhow::anyhow!("holder {holder} not connected");
+            continue;
+        }
+        match fetch_manifest(fabric, holder, hash, opt.priority).await {
+            Ok(bytes) => {
+                let cas = cas.clone();
+                return Ok(tokio::task::spawn_blocking(move || {
+                    cas.put_manifest_bytes(&hash, &bytes)
+                })
+                .await??);
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
 pub async fn fetch_with(
     fabric: &Arc<Fabric>,
     cas: &Arc<Cas>,
@@ -98,30 +145,7 @@ pub async fn fetch_with(
             remotes.push(*h);
         }
     }
-    let manifest = match cas.get_manifest(&hash) {
-        Ok(m) => m,
-        Err(_) => {
-            let mut got = None;
-            let mut last_err = anyhow::anyhow!("no holder reachable");
-            for h in &remotes {
-                if !wait_connected(fabric, *h, opt.connect_wait).await {
-                    last_err = anyhow::anyhow!("holder {h} not connected");
-                    continue;
-                }
-                match fetch_manifest(fabric, *h, hash, opt.priority).await {
-                    Ok(bytes) => {
-                        got = Some(bytes);
-                        break;
-                    }
-                    Err(e) => last_err = e,
-                }
-            }
-            let bytes = got.ok_or(last_err)?;
-            // Stored exactly as received, under the hash it was asked for.
-            let c2 = cas.clone();
-            tokio::task::spawn_blocking(move || c2.put_manifest_bytes(&hash, &bytes)).await??
-        }
-    };
+    let manifest = resolve_manifest(fabric, cas, &remotes, hash, &opt).await?;
     let total = manifest.chunk_set().len() as u64;
     let missing = cas.missing(&manifest);
     let mut stats = FetchStats {

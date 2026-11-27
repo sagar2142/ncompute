@@ -8,7 +8,7 @@
 use chrono::NaiveDateTime;
 use nc_core::DeviceId;
 use nc_core::health::{Confidence, HealthState};
-use nc_core::job::{ExecutionMode, JobSpec};
+use nc_core::job::{ExecutionMode, JobSpec, PYTORCH_CUDA_IMAGE};
 use nc_core::net::LinkEstimate;
 use nc_core::policy::SharingPolicy;
 use nc_core::resources::CapacityView;
@@ -177,6 +177,9 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
     }
     if !p.workloads.image_allowed(&spec.image) {
         why.push(format!("image {} not in owner allow-list", spec.image));
+    }
+    if spec.image == PYTORCH_CUDA_IMAGE && c.image_cached != Some(true) {
+        why.push("the verified PyTorch environment is not ready".into());
     }
     if spec.network && !p.workloads.allow_network {
         why.push("owner does not allow network access".into());

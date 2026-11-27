@@ -16,6 +16,7 @@ use std::time::Duration;
 
 /// Downloads of a ~100 MB installer over Wi-Fi.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(900);
+const MAX_MANIFEST_BYTES: usize = 128 * 1024;
 
 fn valid_name(n: &str) -> bool {
     !n.is_empty()
@@ -23,6 +24,19 @@ fn valid_name(n: &str) -> bool {
         && !n.starts_with('.')
         && n.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn relay_url(entry: &mut serde_json::Value, host: &str) {
+    let Some(fields) = entry.as_object_mut() else {
+        return;
+    };
+    let url = fields
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|u| u.rsplit('/').next())
+        .filter(|n| valid_name(n))
+        .map(|n| format!("http://{host}/v1/update/files/{n}"));
+    fields.insert("url".into(), serde_json::Value::from(url));
 }
 
 /// The host's `latest.json`, with download URLs pointing back at this agent. 204 when the
@@ -39,24 +53,28 @@ pub async fn manifest(State(s): State<Shared>, headers: HeaderMap) -> Result<Res
     if r.status() == StatusCode::NOT_FOUND {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    let mut v: serde_json::Value = control::decode(r).await?;
+    let mut r = r.error_for_status().map_err(ControlError::from)?;
+    let mut body = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(ControlError::from)? {
+        if chunk.len() > MAX_MANIFEST_BYTES - body.len() {
+            return Err(AppError::invalid("The group update manifest is too large."));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let mut v: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| AppError::invalid("The group update manifest is invalid."))?;
     // The guard admitted only a loopback Host header for this agent's port.
     let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("127.0.0.1")
         .to_string();
+    if v.get("url").is_some() {
+        relay_url(&mut v, &host);
+    }
     if let Some(platforms) = v.get_mut("platforms").and_then(|p| p.as_object_mut()) {
         for entry in platforms.values_mut() {
-            let name = entry["url"]
-                .as_str()
-                .and_then(|u| u.rsplit('/').next())
-                .filter(|n| valid_name(n))
-                .map(str::to_string);
-            match name {
-                Some(n) => entry["url"] = format!("http://{host}/v1/update/files/{n}").into(),
-                None => entry["url"] = serde_json::Value::Null,
-            }
+            relay_url(entry, &host);
         }
     }
     Ok(axum::Json(v).into_response())

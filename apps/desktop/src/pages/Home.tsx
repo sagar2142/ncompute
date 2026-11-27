@@ -18,6 +18,7 @@ export function Home({ go }: { go: (p: string) => void }) {
   const devices = usePoll(() => (signedIn ? api.devices() : Promise.resolve([] as DeviceView[])), 5000, [signedIn]);
   const notes = usePoll(() => api.notifications(), 6000);
   const [inviteFor, setInviteFor] = useState<RoomView | null>(null);
+  const [sharingError, setSharingError] = useState<string | null>(null);
   const { name } = useAccountName();
 
   const p = policy.data;
@@ -32,7 +33,12 @@ export function Home({ go }: { go: (p: string) => void }) {
 
   const toggle = async (on: boolean) => {
     if (!p) return;
-    await api.saveSharing({ ...p, enabled: on });
+    setSharingError(null);
+    try {
+      await api.saveSharing({ ...p, enabled: on });
+    } catch (error) {
+      setSharingError(error instanceof Error ? error.message : String(error));
+    }
     await policy.refresh();
   };
 
@@ -54,8 +60,9 @@ export function Home({ go }: { go: (p: string) => void }) {
         </>
       }
     >
+      {sharingError && <Notice tone="error">{sharingError}</Notice>}
       {/* Sharing state */}
-      <section className="overflow-hidden rounded-[var(--radius)] border border-line bg-surface shadow-[var(--shadow)]">
+      <section className="panel overflow-hidden">
         <div className="flex flex-wrap items-center gap-5 px-6 py-5">
           <div className={cx("flex size-12 shrink-0 items-center justify-center rounded-[8px]", p?.enabled ? "bg-accent text-white" : "bg-surface-3 text-ink-3")}>
             {p?.enabled ? <Icon.Bolt size={22} /> : <Icon.Pause size={22} />}
@@ -275,7 +282,7 @@ function Strip({ icon, label, children }: { icon: ReactNode; label: string; chil
 function Gauge({ icon, label, value, detail, warn }: { icon: ReactNode; label: string; value: number | null; detail: string; warn?: boolean }) {
   const v = value === null ? null : Math.max(0, Math.min(100, value));
   return (
-    <div className="min-w-0 rounded-[var(--radius)] border border-line bg-surface px-5 py-4 shadow-[var(--shadow)]">
+    <div className="panel min-w-0 px-5 py-4">
       <div className="flex items-center justify-between gap-2">
         <span className="flex items-center gap-2 text-xs text-ink-2">
           <span className="text-ink-3">{icon}</span>

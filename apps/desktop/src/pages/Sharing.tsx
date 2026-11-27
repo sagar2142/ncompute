@@ -18,17 +18,20 @@ export function Sharing() {
   const [saved, setSaved] = useState<SharingPolicy | null>(null);
   const [msg, setMsg] = useState<{ tone: "info" | "error"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [store, setStore] = useState<StoreStatus | null>(null);
 
   useEffect(() => {
     api.sharing().then((p) => {
       setPolicy(p);
       setSaved(p);
-    });
+    }).catch(error => setMsg({ tone: "error", text: error instanceof Error ? error.message : String(error) }));
     api.storage().then(setStore).catch(() => setStore(null));
   }, []);
 
-  if (!policy || !inventory) return <Page title="Resource sharing">Loading…</Page>;
+  if (!policy || !inventory) return <Page title="Resource sharing">
+    {msg?.tone === "error" ? <Notice tone="error">{msg.text}</Notice> : "Loading…"}
+  </Page>;
   const dirty = JSON.stringify(policy) !== JSON.stringify(saved);
   const set = (f: (p: SharingPolicy) => void) =>
     setPolicy((p) => {
@@ -54,11 +57,22 @@ export function Sharing() {
 
   const stop = async () => {
     if (!confirm("Stop all remote workloads now and turn sharing off?")) return;
-    const r = await api.emergencyStop();
-    const p = await api.sharing();
-    setPolicy(p);
-    setSaved(p);
-    setMsg({ tone: "info", text: `Emergency stop: ${r.stopped_workloads} workload(s) stopped, sharing disabled.` });
+    setStopping(true);
+    setMsg(null);
+    try {
+      const r = await api.emergencyStop();
+      setMsg({ tone: "info", text: `Stopped ${r.stopped_workloads} workload(s). Sharing is off.` });
+      setPolicy(current => current && { ...current, enabled: false });
+      const p = await api.sharing().catch(() => null);
+      if (p) {
+        setPolicy(p);
+        setSaved(p);
+      }
+    } catch (error) {
+      setMsg({ tone: "error", text: error instanceof Error ? error.message : String(error) });
+    } finally {
+      setStopping(false);
+    }
   };
 
   const memTotal = inventory.memory.total_bytes;
@@ -70,8 +84,8 @@ export function Sharing() {
       subtitle="You decide what other members can use. Limits are enforced on this computer, even when it is offline."
       actions={
         <>
-          <Button variant="danger" onClick={stop}>Emergency stop</Button>
-          <Button variant="primary" onClick={save} disabled={!dirty || busy}>
+          <Button variant="stop" onClick={stop} disabled={stopping}>{stopping ? "Stopping…" : "Emergency stop"}</Button>
+          <Button variant="primary" onClick={save} disabled={!dirty || busy || stopping}>
             {busy ? "Saving…" : "Save changes"}
           </Button>
         </>

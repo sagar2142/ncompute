@@ -138,6 +138,8 @@ pub struct TelemetrySummary {
     pub sandbox_available: bool,
     #[serde(default)]
     pub job_workspaces: bool,
+    #[serde(default)]
+    pub dataset_streaming: bool,
     /// Device-local UTC offset, for evaluating the owner's availability windows.
     #[serde(default)]
     pub utc_offset_minutes: i32,

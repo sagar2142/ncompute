@@ -186,7 +186,7 @@ function ComputerCard({ d, me, open }: { d: DeviceView; me: string | null | unde
   // Offline: the last conditions it reported, dimmed (the tag says how old they are).
   const live = !!s;
   return (
-    <section className="flex min-w-0 flex-col rounded-[var(--radius)] border border-line bg-surface shadow-[var(--shadow)]">
+    <section className="panel flex min-w-0 flex-col">
       <div className="border-b border-line px-5 py-4">
         <Head d={d} me={me} />
         <div className="mt-3 truncate text-xs text-ink-3">

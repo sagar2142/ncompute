@@ -4,7 +4,7 @@ use crate::{
     AppState,
     auth::UserAuth,
     error::{ApiResult, AppError},
-    routes::jobs::{room_role, submit_for},
+    routes::jobs::{room_role, submit_for, submit_with_workers},
 };
 use axum::{
     Json,
@@ -13,7 +13,11 @@ use axum::{
 };
 use chrono::{DateTime, Duration, Utc};
 use nc_api::{control::SubmitJobRequest, workspace::JobFiles};
-use nc_core::{AccountId, DeviceId, JobId, job::JobSpec, workspace::Project};
+use nc_core::{
+    AccountId, DeviceId, JobId,
+    job::{CheckpointAdapterKind, ExecutionMode, JobSpec, ObjectInput, PYTORCH_CUDA_IMAGE},
+    workspace::Project,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::sync::Arc;
@@ -21,6 +25,24 @@ use uuid::Uuid;
 
 const MAX_PER_ROOM: i64 = 24;
 const MAX_STEPS: usize = 6;
+const MAX_ROUNDS: usize = 32;
+const MAX_WORKERS: usize = 8;
+
+#[derive(Deserialize)]
+pub struct CreateTraining {
+    id: Uuid,
+    #[serde(default)]
+    device_id: Option<Uuid>,
+    #[serde(flatten)]
+    training: Training,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Training {
+    spec: JobSpec,
+    workers: Vec<DeviceId>,
+    rounds: usize,
+}
 
 #[derive(Deserialize)]
 pub struct Create {
@@ -46,9 +68,10 @@ pub struct Automation {
     jobs: Vec<Uuid>,
     last_run_at: Option<DateTime<Utc>>,
     message: Option<String>,
+    training_rounds: Option<i32>,
 }
 
-const SELECT: &str = "SELECT id,owner_id,name,templates,repeat_minutes,next_at,status,step,jobs,last_run_at,message FROM automations";
+const SELECT: &str = "SELECT id,owner_id,name,templates,repeat_minutes,next_at,status,step,jobs,last_run_at,message,(training->>'rounds')::int AS training_rounds FROM automations";
 
 pub async fn list(
     State(s): State<Arc<AppState>>,
@@ -149,6 +172,125 @@ pub async fn create(
     Ok(Json(view))
 }
 
+pub async fn create_training(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+    Path(room): Path<Uuid>,
+    Json(mut request): Json<CreateTraining>,
+) -> ApiResult<Automation> {
+    if !room_role(&s, room, &user).await?.can_submit() {
+        return Err(AppError::forbidden("Viewers cannot start training."));
+    }
+    let training = &mut request.training;
+    if let Some(device) = request.device_id {
+        let owned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=$1 AND owner_id=$2 AND revoked_at IS NULL)")
+            .bind(device).bind(user.account_id.0).fetch_one(&s.pool).await?;
+        if !owned {
+            return Err(AppError::forbidden(
+                "Choose one of your registered computers.",
+            ));
+        }
+    }
+    let mut unique = training.workers.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    if unique.len() != training.workers.len()
+        || !(2..=MAX_WORKERS).contains(&unique.len())
+        || !(1..=MAX_ROUNDS).contains(&training.rounds)
+    {
+        return Err(AppError::invalid(
+            "Choose 2–8 different workers and 1–32 training rounds.",
+        ));
+    }
+    let spec = &mut training.spec;
+    if spec.objects.len() + training.workers.len() + 1 > nc_core::job::MAX_OBJECT_INPUTS {
+        return Err(AppError::invalid(
+            "Reduce the model inputs to leave space for all gradients and the previous checkpoint.",
+        ));
+    }
+    if spec.image != PYTORCH_CUDA_IMAGE
+        || !spec.requires_gpu()
+        || spec.plan.is_some()
+        || spec.network
+        || spec.project.as_ref().is_some_and(|p| p.snapshot.is_none())
+        || spec
+            .objects
+            .iter()
+            .any(|o| o.name == "training-state" || o.name.starts_with("gradient-"))
+    {
+        return Err(AppError::invalid(
+            "Training rounds require the NVIDIA PyTorch environment, saved inputs and no external job network.",
+        ));
+    }
+    spec.partitions = Some(training.workers.len() as u32);
+    spec.reduce = true;
+    spec.mode = ExecutionMode::Distributed;
+    spec.placement.pin_device = training.workers.first().copied();
+    spec.checkpoint.adapter = CheckpointAdapterKind::None;
+    spec.checkpoint.interval_seconds = None;
+    spec.validate().map_err(AppError::invalid)?;
+    let name = spec.name.trim().to_owned();
+    let mut tx = s.pool.begin().await?;
+    sqlx::query("SELECT id FROM rooms WHERE id=$1 FOR UPDATE")
+        .bind(room)
+        .execute(&mut *tx)
+        .await?;
+    let worker_ids: Vec<_> = unique.into_iter().map(|d| d.0).collect();
+    let valid: i64 = sqlx::query_scalar("SELECT count(*) FROM room_devices rd JOIN devices d ON d.id=rd.device_id WHERE rd.room_id=$1 AND d.id=ANY($2) AND d.revoked_at IS NULL")
+        .bind(room).bind(worker_ids).fetch_one(&mut *tx).await?;
+    if valid as usize != training.workers.len() {
+        return Err(AppError::invalid(
+            "All training computers must belong to this group.",
+        ));
+    }
+    // Use the same validation path as ordinary jobs, including room-scoped inputs.
+    crate::objects::validate_scopes(&mut tx, room, spec).await?;
+    crate::workspaces::prepare(&mut tx, room, JobId(request.id), spec, &JobFiles::default())
+        .await?;
+    let config = serde_json::to_value(training).map_err(anyhow::Error::from)?;
+    let current: i64 = sqlx::query_scalar("SELECT count(*) FROM automations WHERE room_id=$1")
+        .bind(room)
+        .fetch_one(&mut *tx)
+        .await?;
+    let existing: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT training FROM automations WHERE id=$1 AND room_id=$2 AND owner_id=$3 AND training IS NOT NULL")
+        .bind(request.id).bind(room).bind(user.account_id.0).fetch_optional(&mut *tx).await?;
+    if let Some(existing) = existing {
+        if existing != config {
+            return Err(AppError::conflict("This training ID is already in use."));
+        }
+    } else {
+        if current >= MAX_PER_ROOM {
+            return Err(AppError::conflict(
+                "This group can keep up to 24 schedules, workflows and training runs.",
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO automations(id,room_id,owner_id,device_id,name,templates,next_at,training)
+                     VALUES($1,$2,$3,$4,$5,'{}',now(),$6) ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(request.id)
+        .bind(room)
+        .bind(user.account_id.0)
+        .bind(request.device_id)
+        .bind(name)
+        .bind(config)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let sql =
+        format!("{SELECT} WHERE id=$1 AND room_id=$2 AND owner_id=$3 AND training IS NOT NULL");
+    let view = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(request.id)
+        .bind(room)
+        .bind(user.account_id.0)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::conflict("This training ID is already in use."))?;
+    tx.commit().await?;
+    Ok(Json(view))
+}
+
 pub async fn run_now(
     State(s): State<Arc<AppState>>,
     user: UserAuth,
@@ -169,6 +311,33 @@ pub async fn run_now(
     if result.rows_affected() == 0 {
         return Err(AppError::conflict(
             "Only the schedule owner can run an idle schedule.",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn resume_training(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+    Path((room, id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, AppError> {
+    if !room_role(&s, room, &user).await?.can_submit() {
+        return Err(AppError::forbidden("Viewers cannot resume training."));
+    }
+    let changed = sqlx::query(
+        "UPDATE automations SET status='starting',next_at=NULL,message=NULL,jobs[step+1]=$4
+         WHERE id=$1 AND room_id=$2 AND owner_id=$3 AND status='failed' AND training IS NOT NULL
+           AND step >= 0 AND step < cardinality(jobs)",
+    )
+    .bind(id)
+    .bind(room)
+    .bind(user.account_id.0)
+    .bind(JobId::new().0)
+    .execute(&s.pool)
+    .await?;
+    if changed.rows_affected() != 1 {
+        return Err(AppError::conflict(
+            "Only the owner can retry a failed training round.",
         ));
     }
     Ok(StatusCode::NO_CONTENT)
@@ -224,7 +393,7 @@ pub async fn run(s: Arc<AppState>) {
 async fn tick(s: &AppState) -> Result<(), AppError> {
     let mut tx = s.pool.begin().await?;
     let row = sqlx::query(
-        "SELECT id,room_id,owner_id,device_id,name,templates,repeat_minutes,next_at,status,step,jobs
+        "SELECT id,room_id,owner_id,device_id,name,templates,repeat_minutes,next_at,status,step,jobs,training
          FROM automations WHERE next_at <= now() OR status IN ('starting','running')
          ORDER BY checked_at LIMIT 1 FOR UPDATE SKIP LOCKED",
     ).fetch_optional(&mut *tx).await?;
@@ -233,6 +402,10 @@ async fn tick(s: &AppState) -> Result<(), AppError> {
     let status: String = row.get("status");
     let mut step: i32 = row.get("step");
     let templates: Vec<Uuid> = row.get("templates");
+    let training: Option<Training> = row
+        .get::<Option<sqlx::types::Json<Training>>, _>("training")
+        .map(|v| v.0);
+    let steps = training.as_ref().map_or(templates.len(), |run| run.rounds);
     let jobs: Vec<Uuid> = row.get("jobs");
     let due: Option<DateTime<Utc>> = row.get("next_at");
     let repeat: Option<i32> = row.get("repeat_minutes");
@@ -241,7 +414,11 @@ async fn tick(s: &AppState) -> Result<(), AppError> {
     let mut message = None;
     match status.as_str() {
         "starting" => {
-            let outcome = start_step(s, &row, step as usize, &templates, &jobs).await;
+            let outcome = if let Some(training) = training.as_ref() {
+                start_round(s, &row, step as usize, training, &jobs).await
+            } else {
+                start_step(s, &row, step as usize, &templates, &jobs).await
+            };
             match outcome {
                 Ok(()) => {
                     sqlx::query("UPDATE automations SET status='running' WHERE id=$1")
@@ -252,8 +429,11 @@ async fn tick(s: &AppState) -> Result<(), AppError> {
                 Err(err) => {
                     tracing::warn!(%id, ?err, "scheduled job submission failed");
                     finished = Some("failed");
-                    message =
-                        Some("Could not submit the job. Check group membership and saved inputs.");
+                    message = Some(if training.is_some() {
+                        "Could not start the round. Check the workers, inputs and previous checkpoint."
+                    } else {
+                        "Could not submit the job. Check group membership and saved inputs."
+                    });
                 }
             }
         }
@@ -263,9 +443,7 @@ async fn tick(s: &AppState) -> Result<(), AppError> {
                 .fetch_optional(&mut *tx)
                 .await?;
             match state.as_deref() {
-                Some("SUCCEEDED") if step as usize + 1 == templates.len() => {
-                    finished = Some("succeeded")
-                }
+                Some("SUCCEEDED") if step as usize + 1 == steps => finished = Some("succeeded"),
                 Some("SUCCEEDED") => {
                     step += 1;
                     sqlx::query("UPDATE automations SET status='starting',step=$2 WHERE id=$1")
@@ -276,17 +454,21 @@ async fn tick(s: &AppState) -> Result<(), AppError> {
                 }
                 None | Some("FAILED" | "CANCELLED") => {
                     finished = Some("failed");
-                    message = Some("A step failed or was cancelled.");
+                    message = Some(if training.is_some() {
+                        "A round failed or was cancelled. Retry it to keep the previous model."
+                    } else {
+                        "A step failed or was cancelled."
+                    });
                 }
                 _ => {}
             }
         }
-        _ if due.is_some_and(|at| now - at > Duration::minutes(2)) => {
+        _ if training.is_none() && due.is_some_and(|at| now - at > Duration::minutes(2)) => {
             finished = Some("missed");
             message = Some("The host missed this time. Use Run now to catch up.");
         }
         _ => {
-            let jobs: Vec<Uuid> = templates.iter().map(|_| JobId::new().0).collect();
+            let jobs: Vec<Uuid> = (0..steps).map(|_| JobId::new().0).collect();
             sqlx::query("UPDATE automations SET status='starting',step=0,jobs=$2,last_run_at=now(),message=NULL WHERE id=$1")
                 .bind(id).bind(jobs).execute(&mut *tx).await?;
         }
@@ -309,6 +491,60 @@ async fn tick(s: &AppState) -> Result<(), AppError> {
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    Ok(())
+}
+
+async fn start_round(
+    s: &AppState,
+    row: &sqlx::postgres::PgRow,
+    step: usize,
+    training: &Training,
+    jobs: &[Uuid],
+) -> Result<(), AppError> {
+    let room: Uuid = row.get("room_id");
+    let mut spec = training.spec.clone();
+    let suffix = format!(" · round {}/{}", step + 1, training.rounds);
+    let mut end = spec.name.len().min(120 - suffix.len());
+    while !spec.name.is_char_boundary(end) {
+        end -= 1;
+    }
+    spec.name.truncate(end);
+    spec.name.push_str(&suffix);
+    spec.env
+        .insert("NC_TRAINING_ROUND".into(), (step + 1).to_string());
+    if step > 0 {
+        let previous = jobs[step - 1];
+        let available: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM objects o JOIN jobs j ON j.id=o.producer_job
+             WHERE o.scope_job=$1 AND o.name='training-state' AND j.parent_id=$1
+               AND j.kind='reduce' AND j.state='SUCCEEDED' AND j.current_epoch=o.producer_epoch)",
+        )
+        .bind(previous)
+        .fetch_one(&s.pool)
+        .await?;
+        if !available {
+            return Err(AppError::invalid(
+                "The previous round did not publish its training state.",
+            ));
+        }
+        spec.objects.push(ObjectInput {
+            scope: JobId(previous),
+            name: "training-state".into(),
+        });
+    }
+    submit_with_workers(
+        s,
+        AccountId(row.get("owner_id")),
+        room,
+        SubmitJobRequest {
+            spec,
+            files: JobFiles::default(),
+            submitter_device: row.get::<Option<Uuid>, _>("device_id").map(DeviceId),
+            request_id: Some(JobId(jobs[step])),
+        },
+        &training.workers,
+    )
+    .await?;
     Ok(())
 }
 

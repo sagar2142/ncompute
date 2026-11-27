@@ -34,8 +34,12 @@ pub(crate) async fn insert_stage(
     group_spec: &JobSpec,
     kind: JobKind,
     partition: u32,
+    worker: Option<DeviceId>,
 ) -> Result<uuid::Uuid, AppError> {
-    let spec = group_spec.stage(kind, partition);
+    let mut spec = group_spec.stage(kind, partition);
+    if let Some(device) = worker {
+        spec.placement.pin_device = Some(device);
+    }
     insert_stage_spec(
         tx,
         parent,
@@ -344,7 +348,24 @@ async fn settle(s: &AppState, group: uuid::Uuid) -> Result<(), AppError> {
                 .await?;
             let mut stage = spec.stage(JobKind::Reduce, 0);
             // Objects the partitions published are the reduce stage's inputs too.
-            for o in crate::objects::of_group(&mut tx, group).await? {
+            let objects = crate::objects::of_group(&mut tx, group).await?;
+            if spec.env.contains_key("NC_TRAINING_ROUND")
+                && !(0..k).all(|i| {
+                    objects
+                        .iter()
+                        .any(|object| object.name == format!("gradient-{i}"))
+                })
+            {
+                fail(
+                    &mut tx,
+                    group,
+                    "A training worker did not publish its gradients.",
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(());
+            }
+            for o in objects {
                 if !stage.objects.iter().any(|x| x.name == o.name) {
                     stage.objects.push(o);
                 }
@@ -373,6 +394,21 @@ async fn settle(s: &AppState, group: uuid::Uuid) -> Result<(), AppError> {
             }
         }
         Outcome::Succeeded(result) => {
+            if spec.env.contains_key("NC_TRAINING_ROUND")
+                && !crate::objects::of_group(&mut tx, group)
+                    .await?
+                    .iter()
+                    .any(|o| o.name == "training-state")
+            {
+                fail(
+                    &mut tx,
+                    group,
+                    "The reducer did not publish the training state.",
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(());
+            }
             sqlx::query(
                 "UPDATE jobs SET state = $2, result = $3, finished_at = now(), updated_at = now(),
                         progress = jsonb_build_object('fraction', 1.0, 'step', NULL, 'message', 'done', 'at', now())

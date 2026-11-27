@@ -333,6 +333,20 @@ pub(crate) async fn load_candidates(
     spec: &JobSpec,
     data: Option<&DataSource>,
 ) -> anyhow::Result<Vec<Candidate>> {
+    let large_dataset = if let Some(snapshot) = spec.project.as_ref().and_then(|p| p.snapshot) {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM datasets d, jsonb_array_elements(d.files) f
+             WHERE d.id=$1 AND d.room_id=$2 AND d.published GROUP BY d.id
+             HAVING sum((f->>'bytes')::bigint) > $3)",
+        )
+        .bind(snapshot.0)
+        .bind(room)
+        .bind(nc_api::workspace::LEGACY_DATASET_BYTES as i64)
+        .fetch_one(&mut **tx)
+        .await?
+    } else {
+        false
+    };
     let rows = sqlx::query(
         "SELECT d.id, d.name, d.last_seen_at, sn.health, sn.health_confidence, sn.capacity, sn.summary, sp.policy
          FROM room_devices rd
@@ -458,7 +472,7 @@ pub(crate) async fn load_candidates(
             policy,
             capacity,
             sandbox_available: summary.sandbox_available,
-            job_workspaces: summary.job_workspaces,
+            job_workspaces: summary.job_workspaces && (!large_dataset || summary.dataset_streaming),
             image_cached: Some(summary.cached_images.iter().any(|i| i == &spec.image)),
             on_battery: summary.on_ac == Some(false),
             link: data.and_then(|d| best_link(&summary, &d.holders)),

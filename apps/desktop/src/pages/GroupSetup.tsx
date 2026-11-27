@@ -9,7 +9,7 @@ export type HostedGroup = { name: string; invite: JoinCodeResponse };
 
 export function GroupOption({ icon, title, children, onClick }: { icon: ReactNode; title: string; children: ReactNode; onClick: () => void }) {
   return (
-    <button type="button" onClick={onClick} className="flex w-full items-center gap-4 rounded-[var(--radius)] border border-line bg-surface p-4 text-left shadow-[var(--shadow)] transition-colors hover:border-accent hover:bg-surface-2">
+    <button type="button" onClick={onClick} className="panel flex w-full items-center gap-4 p-4 text-left transition-colors hover:bg-surface-2">
       <span className="flex size-9 shrink-0 items-center justify-center rounded-[6px] bg-accent-soft text-accent">{icon}</span>
       <span className="flex-1">
         <span className="block text-[14px] font-semibold text-ink">{title}</span>
@@ -71,7 +71,7 @@ export function GroupInvite({ group, done }: { group: HostedGroup; done: () => v
       <p className="text-[13px] leading-relaxed text-ink-2">
         To run jobs on this computer, turn on resource sharing from Home.
       </p>
-      <div className="flex flex-col gap-3 rounded-[var(--radius)] border border-line bg-surface p-5 shadow-[var(--shadow)]">
+      <div className="panel flex flex-col gap-3 p-5">
         <CopyField label="Join code" value={group.invite.join_code} />
         <p className="text-xs text-ink-3">Expires {new Date(group.invite.expires_at).toLocaleDateString()}. You can create another code from Groups.</p>
       </div>

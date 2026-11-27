@@ -97,7 +97,17 @@ pub(crate) async fn submit_for(
     s: &AppState,
     owner: AccountId,
     room: uuid::Uuid,
+    req: SubmitJobRequest,
+) -> Result<JobView, AppError> {
+    submit_with_workers(s, owner, room, req, &[]).await
+}
+
+pub(crate) async fn submit_with_workers(
+    s: &AppState,
+    owner: AccountId,
+    room: uuid::Uuid,
     mut req: SubmitJobRequest,
+    workers: &[DeviceId],
 ) -> Result<JobView, AppError> {
     if !room_role_for(s, room, owner).await?.can_submit() {
         return Err(AppError::forbidden("viewers cannot submit jobs"));
@@ -164,6 +174,7 @@ pub(crate) async fn submit_for(
                 &req.spec,
                 nc_core::job::JobKind::Partition,
                 i,
+                workers.get(i as usize).copied(),
             )
             .await?,
         );

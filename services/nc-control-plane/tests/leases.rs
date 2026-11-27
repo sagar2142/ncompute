@@ -8,6 +8,7 @@ mod common;
 
 use common::{TestDb, layers};
 use nc_control_plane::{AppState, Config, RetentionConfig, router, spawn_background};
+use nc_core::job::PYTORCH_CUDA_IMAGE;
 use nc_core::resources::CapacityView;
 use serde_json::json;
 use std::time::Duration;
@@ -20,6 +21,7 @@ struct Ctx {
     device_token: String,
     room: nc_core::RoomId,
     job_workspaces: bool,
+    dataset_streaming: bool,
     _dir: tempfile::TempDir,
 }
 
@@ -179,6 +181,7 @@ async fn setup_with_scheduler(pool: sqlx::PgPool, start_scheduler: bool) -> Ctx 
         device_token: tok.token,
         room: room.id,
         job_workspaces: false,
+        dataset_streaming: false,
         _dir: dir,
     };
     heartbeat(&ctx).await;
@@ -210,6 +213,7 @@ async fn heartbeat_with(c: &Ctx, dropped: Vec<String>) -> HeartbeatResponse {
         summary: TelemetrySummary {
             sandbox_available: true,
             job_workspaces: c.job_workspaces,
+            dataset_streaming: c.dataset_streaming,
             ..Default::default()
         },
         candidates: vec![],
@@ -292,6 +296,285 @@ async fn job(c: &Ctx, id: nc_core::JobId) -> JobView {
         .json()
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn large_dataset_upload_is_resumable_and_served_in_chunks() {
+    let Some(db) = TestDb::new("large_dataset").await else {
+        return;
+    };
+    let mut c = setup(db.pool.clone()).await;
+    c.job_workspaces = true;
+    heartbeat(&c).await;
+    let root = format!("{}/v1/rooms/{}", c.base, c.room);
+    let id = uuid::Uuid::now_v7();
+    let bytes = vec![19; nc_api::workspace::DATASET_CHUNK_BYTES];
+    let hash = hex::encode(ring::digest::digest(&ring::digest::SHA256, &bytes));
+    let content = json!({ "id": id, "name": "Training data", "files": [
+        { "path": "data.bin", "bytes": bytes.len() * 33, "chunks": vec![hash.clone(); 33] }
+    ] });
+    let prepare = || {
+        c.http
+            .post(format!("{root}/datasets"))
+            .bearer_auth(&c.user)
+            .json(&content)
+    };
+    assert_eq!(
+        prepare()
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Vec<String>>()
+            .await
+            .unwrap(),
+        vec![hash.clone()]
+    );
+    c.http
+        .post(format!("{root}/datasets/{id}/chunks/{hash}"))
+        .bearer_auth(&c.user)
+        .json(&json!({ "data": B64.encode(&bytes) }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(
+        prepare()
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Vec<String>>()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    c.http
+        .post(format!("{root}/datasets/{id}/publish"))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut request = job_spec("large dataset worker");
+    request["spec"]["project"] = json!({ "snapshot": id, "entry": null });
+    let submitted: JobView = c
+        .http
+        .post(format!("{root}/workspace-jobs"))
+        .bearer_auth(&c.user)
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(submitted.state, nc_core::job::JobState::Pending);
+    c.dataset_streaming = true;
+    heartbeat(&c).await;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while job(&c, submitted.id).await.state == nc_core::job::JobState::Pending {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let job_path = format!("{}/v1/jobs/{}", c.base, submitted.id);
+    let manifest: Vec<nc_api::workspace::DatasetFile> = c
+        .http
+        .get(format!("{job_path}/project-manifest"))
+        .bearer_auth(&c.device_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(manifest[0].bytes, 66 * 1024 * 1024);
+    let chunk = c
+        .http
+        .get(format!("{job_path}/project-chunks/0/32"))
+        .bearer_auth(&c.device_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(chunk.as_ref(), bytes);
+    let mut download = c
+        .http
+        .get(format!("{job_path}/project-download/0"))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(download.content_length(), Some(manifest[0].bytes as u64));
+    let legacy = c
+        .http
+        .get(format!("{job_path}/files/project/0"))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(
+        download
+            .chunk()
+            .await
+            .unwrap()
+            .unwrap()
+            .iter()
+            .all(|&byte| byte == 19)
+    );
+    drop(download);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn training_rounds_keep_the_completed_checkpoint_on_retry() {
+    let Some(db) = TestDb::new("training_rounds").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let second = common::register_device(&c.http, &c.base, &c.user, "second worker").await;
+    let root = format!("{}/v1/rooms/{}", c.base, c.room);
+    c.http
+        .post(format!("{root}/devices"))
+        .bearer_auth(&c.user)
+        .json(&AttachDeviceRequest {
+            device_id: second.id,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let id = uuid::Uuid::now_v7();
+    let mut req = job_spec("AI training");
+    req["id"] = json!(id);
+    req["rounds"] = json!(2);
+    req["workers"] = json!([c.device, second.id]);
+    req["spec"]["image"] = json!(PYTORCH_CUDA_IMAGE);
+    req["spec"]["resources"]["gpu"] = json!({ "vram_bytes": 512 * 1024 * 1024 });
+    c.http
+        .post(format!("{root}/training"))
+        .bearer_auth(&c.user)
+        .json(&req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let pool = &db.pool;
+    let wait_for = |step: i32, status: &'static str| async move {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                if let Some(jobs) = sqlx::query_scalar::<_, Vec<uuid::Uuid>>(
+                    "SELECT jobs FROM automations WHERE id=$1 AND step=$2 AND status=$3",
+                )
+                .bind(id)
+                .bind(step)
+                .bind(status)
+                .fetch_optional(pool)
+                .await
+                .unwrap()
+                {
+                    return jobs;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let jobs = wait_for(0, "running").await;
+    let workers: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+        "SELECT id,spec #>> '{placement,pin_device}' FROM jobs WHERE parent_id=$1 AND kind='partition' ORDER BY partition"
+    ).bind(jobs[0]).fetch_all(pool).await.unwrap();
+    assert_eq!(
+        workers
+            .iter()
+            .map(|worker| worker.1.clone())
+            .collect::<Vec<_>>(),
+        vec![c.device.to_string(), second.id.to_string()]
+    );
+
+    // The separate SDK test exercises the actual reducer. Here, record mock
+    // successful stages in PostgreSQL to test pinning, barriers and durable retry.
+    let publish = |producer: uuid::Uuid, name: String| async move {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("UPDATE jobs SET state='SUCCEEDED' WHERE id=$1")
+            .bind(producer)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO objects(id,scope_job,name,manifest_hash,size_bytes,producer_job,producer_epoch)
+                     SELECT $2,parent_id,$3,$4,1,id,current_epoch FROM jobs WHERE id=$1")
+            .bind(producer).bind(uuid::Uuid::now_v7()).bind(name).bind(vec![1u8;32]).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    for (index, (worker, _)) in workers.into_iter().enumerate() {
+        publish(worker, format!("gradient-{index}")).await;
+    }
+    let reduce = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if let Some(id) = sqlx::query_scalar::<_, uuid::Uuid>(
+                "SELECT id FROM jobs WHERE parent_id=$1 AND kind='reduce'",
+            )
+            .bind(jobs[0])
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+            {
+                break id;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    publish(reduce, "training-state".into()).await;
+    assert_eq!(wait_for(1, "running").await, jobs);
+    let linked = job(&c, nc_core::JobId(jobs[1])).await;
+    assert_eq!(linked.spec.objects[0].scope.0, jobs[0]);
+    assert_eq!(linked.spec.objects[0].name, "training-state");
+    c.http
+        .post(format!("{}/v1/jobs/{}/cancel", c.base, jobs[1]))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for(1, "failed").await;
+    c.http
+        .post(format!("{root}/training/{id}/resume"))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let retried = wait_for(1, "running").await;
+    assert_eq!(retried[0], jobs[0]);
+    assert_ne!(retried[1], jobs[1]);
+    let linked = job(&c, nc_core::JobId(retried[1])).await;
+    assert_eq!(linked.spec.objects[0].scope.0, jobs[0]);
+    db.drop().await;
 }
 
 #[tokio::test]

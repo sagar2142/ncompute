@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const DATASET_CHUNK_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_DATASET_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_DATASET_BYTES: usize = 2 * 1024 * 1024 * 1024;
+pub const LEGACY_DATASET_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatasetFile {

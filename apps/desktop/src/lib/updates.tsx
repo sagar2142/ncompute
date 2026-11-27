@@ -9,13 +9,17 @@ export interface UpdateInfo {
   source: "group host" | "online";
 }
 
+export type UpdateProgress =
+  | { phase: "downloading"; downloaded: number; total: number | null }
+  | { phase: "verifying" | "installing" };
+
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 const CHECK_EVERY_MS = 4 * 60 * 60 * 1000;
 
-async function invoke<T>(cmd: string): Promise<T> {
+async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const { invoke } = await import("@tauri-apps/api/core");
   try {
-    return await invoke<T>(cmd);
+    return await invoke<T>(cmd, args);
   } catch (e) {
     const err = e as { message?: string };
     throw new Error(err.message ?? String(e));
@@ -30,7 +34,7 @@ interface UpdateStore {
   lastChecked: Date | null;
   error: string | null;
   check: () => Promise<void>;
-  install: (onProgress: (downloaded: number, total: number | null) => void) => Promise<void>;
+  install: (version: string, onProgress: (progress: UpdateProgress) => void) => Promise<void>;
 }
 
 const Ctx = createContext<UpdateStore | null>(null);
@@ -57,12 +61,12 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const install = useCallback(async (onProgress: (downloaded: number, total: number | null) => void) => {
+  const install = useCallback(async (version: string, onProgress: (progress: UpdateProgress) => void) => {
     const { listen } = await import("@tauri-apps/api/event");
-    const stop = await listen<{ downloaded: number; total: number | null }>("update-progress", (e) => onProgress(e.payload.downloaded, e.payload.total));
+    const stop = await listen<UpdateProgress>("update-progress", (e) => onProgress(e.payload));
     try {
       // On success the app closes, the installer runs and the new version starts.
-      await invoke<void>("update_install");
+      await invoke<void>("update_install", { version });
     } finally {
       stop();
     }

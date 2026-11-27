@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Icon } from "../components/icons";
 import { Button, Card, KV, Modal, Notice, Page } from "../components/ui";
-import { AgentError, api } from "../lib/api";
+import { AgentError, api, isDesktop, PYTORCH_CUDA_IMAGE } from "../lib/api";
 import { bytes } from "../lib/format";
 import { usePoll } from "../lib/store";
 import { EngineChecklist, ImageList } from "./Onboarding";
@@ -12,7 +12,9 @@ export function Engine() {
   const e = engine.data;
   const [confirm, setConfirm] = useState(false);
   const [msg, setMsg] = useState<{ tone: "info" | "error"; text: string } | null>(null);
+  const [importing, setImporting] = useState(false);
   const managed = e?.kind === "ncompute";
+  const cuda = e?.images.find(image => image.reference === PYTORCH_CUDA_IMAGE);
 
   const run = async (f: () => Promise<unknown>, ok: string) => {
     setMsg(null);
@@ -47,7 +49,17 @@ export function Engine() {
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.3fr_1fr]">
         <div className="flex flex-col gap-4">
           <EngineChecklist engine={e} />
-          <Card title="Job environments" aside={e?.image_lock ? "pinned by fingerprint" : undefined} pad={!(e && e.images.length > 0)}>
+          <Card title="Job environments" aside={isDesktop && cuda && cuda.state !== "ready" ? <Button disabled={importing || !e?.available || cuda.state === "loading"} onClick={async () => {
+            setImporting(true); setMsg(null);
+            try {
+              if (await api.importCuda()) {
+                setMsg({ tone: "info", text: "The engine is verifying and importing the PyTorch archive." });
+                await engine.refresh();
+              }
+            } catch (error) {
+              setMsg({ tone: "error", text: error instanceof Error ? error.message : String(error) });
+            } finally { setImporting(false); }
+          }} title="Select the .tar file or the .tar.001 part">Import PyTorch archive</Button> : undefined} pad={!(e && e.images.length > 0)}>
             {e && e.images.length > 0 ? (
               <ImageList images={e.images} flush />
             ) : (

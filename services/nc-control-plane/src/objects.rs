@@ -50,7 +50,7 @@ pub async fn register(
         .ok_or_else(|| AppError::invalid("manifest_hash must be 32 bytes of hex"))?;
     let mut tx = s.pool.begin().await?;
     let Some(row) = sqlx::query(
-        "SELECT kind, parent_id FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
+        "SELECT kind, parent_id, partition, spec #>> '{env,NC_TRAINING_ROUND}' FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
            AND lease_expires_at > clock_timestamp() - $4::interval
            AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING') AND EXISTS (SELECT 1 FROM room_devices rd WHERE rd.room_id = jobs.room_id AND rd.device_id = $3) FOR UPDATE",
     )
@@ -67,6 +67,19 @@ pub async fn register(
             "execution is no longer current (fenced)",
         ));
     };
+    if row.get::<Option<String>, _>(3).is_some() && row.get::<Option<uuid::Uuid>, _>(1).is_some() {
+        let kind: String = row.get(0);
+        let expected = match kind.as_str() {
+            "partition" => format!("gradient-{}", row.get::<i32, _>(2)),
+            "reduce" => "training-state".into(),
+            _ => return Err(AppError::invalid("Invalid training stage.")),
+        };
+        if req.name != expected {
+            return Err(AppError::invalid(format!(
+                "This training stage can publish only {expected}."
+            )));
+        }
+    }
     // Stages publish into their group, so siblings and the reduce stage find them.
     let scope: uuid::Uuid = row.get::<Option<uuid::Uuid>, _>(1).unwrap_or(p.job);
     // A retried execution may publish different bytes under the same name: latest wins, and
@@ -245,7 +258,8 @@ pub(crate) async fn of_group(
     group: uuid::Uuid,
 ) -> Result<Vec<ObjectInput>, AppError> {
     Ok(
-        sqlx::query("SELECT name FROM objects WHERE scope_job = $1 ORDER BY name")
+        sqlx::query("SELECT o.name FROM objects o JOIN jobs j ON j.id=o.producer_job
+                     WHERE o.scope_job=$1 AND j.state='SUCCEEDED' AND j.current_epoch=o.producer_epoch ORDER BY o.name")
             .bind(group)
             .fetch_all(&mut **tx)
             .await?

@@ -65,6 +65,7 @@ pub struct AppState {
     pub live: RwLock<Option<Live>>,
     pub history: RwLock<VecDeque<TelemetrySample>>,
     pub policy: RwLock<SharingPolicy>,
+    pub policy_update: tokio::sync::Mutex<()>,
     pub ledger: Mutex<ResourceLedger>,
     pub utilization: RwLock<Utilization>,
     pub notifications: RwLock<VecDeque<Notification>>,
@@ -79,6 +80,8 @@ pub struct AppState {
     pub executor: crate::executor::Executor,
     /// Content-addressed store for checkpoints and artifacts.
     pub cas: Arc<nc_cas::Cas>,
+    /// Maps the dataset transport's SHA-256 checksums to local CAS chunk identities.
+    pub dataset_chunks: Mutex<std::collections::HashMap<String, nc_core::Hash32>>,
     /// Owner's upload cap, shared by everything the transfer server sends.
     pub upload: Arc<nc_transfer::UploadLimiter>,
     /// Checkpoint store housekeeping: retention list, drops to report, last pass.

@@ -32,6 +32,11 @@ Set-ExecutionPolicy -Scope Process Bypass -Force
 - When it prints **"Released 0.1.5 online"**, it is live: installed apps update within 4 hours.
 - `-NoGitHub` releases to your group host only; `-NoPublish` only builds.
 
+For an optional NVIDIA runtime release, run `scripts/build-ai-runtime.ps1 -ReleaseParts`
+before packaging the installer so its image lock contains the matching checksum. Attach all
+numbered `.tar.001`, `.tar.002`, and subsequent parts to the same release. Users download them
+to one folder and select the first part under **Engine → Import PyTorch archive**.
+
 What users see: an **Update to 0.1.5** button in the top bar. One click: the app downloads the
 update, checks your signature, moves running jobs to other computers, installs and reopens
 (about a minute). Problems are written to `logs\update.log` in the app's data folder

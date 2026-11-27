@@ -133,7 +133,7 @@ export function Workloads({ go }: { go: (p: string) => void }) {
         {canSubmit && activeTool === "recipes" && <JobRecipes key={room.id} room={room} onSubmitted={openJob} />}
         {canSubmit && activeTool === "custom" && <div id="job-composer"><JobComposer key={`${room.id}/${composerKey}`} room={room} replay={replay} dataset={dataset}
           onCancel={() => { setReplay(null); setDataset(null); setComposerKey(k => k + 1); }}
-          onSubmitted={openJob} /></div>}
+          onSubmitted={openJob} onTrainingSubmitted={() => setTool("schedules")} /></div>}
         {room && activeTool === "datasets" && <DatasetLibrary key={room.id} room={room} onUse={value => { setDataset(value); setReplay(null); setComposerKey(k => k + 1); setTool("custom"); }} />}
         {room && activeTool === "schedules" && <Schedules key={room.id} room={room} history={entries} onJob={openJob} />}
         <Card title="Running on this computer" aside={<span>{local.data?.length ?? 0} active</span>}>
@@ -203,7 +203,7 @@ export function Workloads({ go }: { go: (p: string) => void }) {
       {parent && <div><Button variant="ghost" onClick={() => { setSelected(parent); setParent(null); }}>Back to group result</Button></div>}
       {sel && <JobDetail key={sel.id} job={sel}
         onChanged={() => { jobs.refresh(); detail.refresh(); }}
-        onRerun={canSubmit ? () => { setReplay(sel); setDataset(null); setTool("custom"); setComposerKey(k => k + 1); requestAnimationFrame(() => document.getElementById("job-composer")?.scrollIntoView({ block: "start" })); } : undefined}
+        onRerun={canSubmit && !sel.spec.env.NC_TRAINING_ROUND ? () => { setReplay(sel); setDataset(null); setTool("custom"); setComposerKey(k => k + 1); requestAnimationFrame(() => document.getElementById("job-composer")?.scrollIntoView({ block: "start" })); } : undefined}
         onStage={id => { setSelected(id); setParent(sel.id); }} />}
     </Page>
   );
@@ -302,7 +302,7 @@ function JobDetail({ job, onChanged, onRerun, onStage }: { job: JobView; onChang
         </div>
       </Card>
       {job.spec.plan && <PlanResults job={job} onStage={onStage} />}
-      <JobFilesPanel job={job} />
+      <JobFilesPanel key={job.id} job={job} />
       <Card title="Scheduler decision">
         {!d ? (
           <p className="text-xs text-ink-2">No decision recorded yet.</p>
