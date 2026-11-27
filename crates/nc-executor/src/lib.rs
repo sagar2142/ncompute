@@ -38,6 +38,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 pub const LABEL_MANAGED: &str = "com.ncompute.managed";
@@ -51,6 +52,8 @@ pub const SANDBOX_USER: &str = "65534:65534";
 /// Image label: the bundled SDK waits in `restore()` when started as a pre-warmed migration
 /// destination (`NC_RESTORE_WAIT`). Images without it are migrated cold.
 pub const LABEL_PREWARM: &str = "com.ncompute.prewarm";
+/// Multi-gigabyte runtime archives can take several minutes to open or extract.
+const IMAGE_ARCHIVE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
@@ -600,7 +603,8 @@ impl Sandbox {
     pub async fn export_image(&self, image: &str, dest: &Path) -> Result<u64, ExecError> {
         use tokio::io::AsyncWriteExt;
         let mut f = tokio::fs::File::create(dest).await?;
-        let mut s = self.docker.export_image(image);
+        let docker = self.docker.clone().with_timeout(IMAGE_ARCHIVE_TIMEOUT);
+        let mut s = docker.export_image(image);
         let mut n = 0u64;
         while let Some(chunk) = s.next().await {
             let chunk = chunk?;
@@ -617,9 +621,8 @@ impl Sandbox {
         let f = tokio::fs::File::open(src).await?;
         let body = tokio_util::io::ReaderStream::with_capacity(f, 1 << 20)
             .filter_map(|r| async move { r.ok() });
-        let mut s = self
-            .docker
-            .import_image_stream(ImportImageOptions { quiet: true }, body, None);
+        let docker = self.docker.clone().with_timeout(IMAGE_ARCHIVE_TIMEOUT);
+        let mut s = docker.import_image_stream(ImportImageOptions { quiet: true }, body, None);
         while let Some(r) = s.next().await {
             let info = r?;
             if let Some(e) = info.error {

@@ -375,16 +375,18 @@ async fn sync_once(s: &Shared) -> anyhow::Result<()> {
         if sb.image_id(&i.reference).await.as_deref() == Some(i.id.as_str()) {
             s.images.set(&i.reference, ImageState::Ready);
             s.executor.mark_image(&i.reference);
-        } else if !needed(s, i) {
-            s.images.set(&i.reference, ImageState::NotNeeded);
         } else if s
             .images
             .failed_at
             .lock()
             .get(&i.reference)
-            .is_none_or(|t| t.elapsed() >= RETRY_AFTER)
+            .is_some_and(|t| t.elapsed() < RETRY_AFTER)
         {
+            continue;
+        } else if needed(s, i) {
             missing.push(i.clone());
+        } else {
+            s.images.set(&i.reference, ImageState::NotNeeded);
         }
     }
     let mut needs_peer = Vec::new();
@@ -643,6 +645,7 @@ pub async fn import_cuda(
         match result {
             Ok(()) => image_loaded(&s, &img),
             Err(error) => {
+                tracing::warn!(image = %img.reference, %error, "runtime archive import failed");
                 s.images
                     .failed_at
                     .lock()
