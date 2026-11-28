@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+kit=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+data=${NC_AGENT_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/ncompute-worker}
+agent=$kit/bin/nc-agent
+lock=$kit/images/images.lock.json
+
+usage() {
+    cat <<'EOF'
+Usage:
+  ./ncompute-worker run
+  ./ncompute-worker join --name "Your name"
+  ./ncompute-worker status
+  ./ncompute-worker pause
+  ./ncompute-worker resume
+
+Run the worker first. Join reads a group code from your terminal or standard input.
+EOF
+}
+
+case $data in
+    /*) ;;
+    *) echo "Use an absolute path for NC_AGENT_DATA_DIR." >&2; exit 1 ;;
+esac
+
+case ${1:-help} in
+    run)
+        shift
+        if (( $# != 0 )); then usage >&2; exit 2; fi
+        export DOCKER_HOST=${DOCKER_HOST:-unix:///var/run/docker.sock}
+        if [[ $DOCKER_HOST != unix:///* ]]; then
+            echo "Use a local Docker Unix socket for the worker." >&2
+            exit 1
+        fi
+        engine_format='{{if and .MemoryLimit .CPUCfsQuota .PidsLimit}}ready {{end}}{{json .DriverStatus}}'
+        if ! engine=$(docker --host "$DOCKER_HOST" info --format "$engine_format"); then
+            echo "Start Docker Engine and ensure this user can access its socket." >&2
+            exit 1
+        fi
+        if [[ $engine != "ready "* ]]; then
+            echo "Docker must support CPU quotas, memory limits, and process limits." >&2
+            exit 1
+        fi
+        if [[ $engine != *io.containerd.snapshotter.v1* ]]; then
+            echo "The worker kit needs Docker Engine's containerd image store." >&2
+            exit 1
+        fi
+        if [[ ! -e $data ]]; then
+            mkdir -p -- "$(dirname -- "$data")"
+            mkdir -m 0700 -- "$data"
+        fi
+        if [[ ! -d $data || ! -O $data || -L $data ]]; then
+            echo "Choose a worker data directory owned by this user." >&2
+            exit 1
+        fi
+        permissions=$(stat -c '%a' -- "$data")
+        if (( (8#$permissions & 8#077) != 0 )); then
+            echo "The worker data directory must be private to its owner (mode 700)." >&2
+            exit 1
+        fi
+        # The private worker directory protects the agent files. Docker jobs also
+        # need to read their individual read-only input mounts as an unprivileged UID.
+        umask 022
+        exec flock --nonblock --no-fork "$data/worker.lock" "$agent" \
+            --data-dir "$data" --device-name "${NC_AGENT_DEVICE_NAME:-$(hostname)}" \
+            --api-port 0 --cpu-worker --image-lock "$lock"
+        ;;
+    join)
+        shift
+        if [[ -t 0 ]]; then
+            printf 'Group join code: ' >&2
+            IFS= read -rs code || exit 1
+            printf '\n' >&2
+            printf '%s\n' "$code" | "$agent" --data-dir "$data" join "$@"
+        else
+            exec "$agent" --data-dir "$data" join "$@"
+        fi
+        ;;
+    status|pause|resume)
+        exec "$agent" --data-dir "$data" "$@"
+        ;;
+    help|-h|--help)
+        usage
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

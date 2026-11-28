@@ -121,15 +121,15 @@ export function Devices({ go }: { go: (p: string) => void }) {
   const gpus = online.reduce((n, d) => n + (d.capacity?.gpus.filter((g) => g.shared).length ?? 0), 0);
 
   return (
-    <Page title="Computers" subtitle="Every computer in your groups, with its live conditions." actions={<Button onClick={() => go("rooms")}><Icon.Link size={15} /> Invite a computer</Button>}>
+    <Page title="Devices" subtitle="Computers and headless workers in your groups, with their live conditions." actions={<Button onClick={() => go("rooms")}><Icon.Link size={15} /> Invite a device</Button>}>
       {!signedIn ? (
-        <Empty title="Sign in to see your group's computers" />
+        <Empty title="Sign in to see your group's devices" />
       ) : devices.error ? (
         <Notice tone="error">{devices.error.message}</Notice>
       ) : (
         <>
           <Grid cols={4}>
-            <Stat label="Online" icon={<Icon.Devices size={14} />} value={`${online.length} of ${list.length}`} sub="computers in your groups" />
+            <Stat label="Online" icon={<Icon.Devices size={14} />} value={`${online.length} of ${list.length}`} sub="devices in your groups" />
             <Stat label="Shared processors" icon={<Icon.Chip size={14} />} value={`${cores(sharedCores)} cores`} sub="free for jobs now" />
             <Stat label="Shared memory" icon={<Icon.Memory size={14} />} value={bytes(sharedMem)} sub="free for jobs now" />
             <Stat label="Graphics cards" icon={<Icon.Gpu size={14} />} value={gpus} sub={gpus === 1 ? "shared for GPU jobs" : "shared for GPU jobs"} />
@@ -139,14 +139,17 @@ export function Devices({ go }: { go: (p: string) => void }) {
               <ComputerCard key={d.id} d={d} me={me} open={() => setSelected(d.id)} />
             ))}
           </div>
-          {list.length === 0 && !devices.loading && <Empty title="No computers yet">Invite a computer with a join code from the Groups page.</Empty>}
+          {list.length === 0 && !devices.loading && <Empty title="No devices yet">Invite a device with a join code from the Groups page.</Empty>}
         </>
       )}
     </Page>
   );
 }
 
+const architectureNames: Record<string, string> = { aarch64: "ARM64", arm64: "ARM64", x86_64: "x64", amd64: "x64" };
+
 function Head({ d, me }: { d: DeviceView; me: string | null | undefined }) {
+  const arch = architectureNames[d.arch] ?? d.arch;
   return (
     <div className="flex items-start gap-3">
       <span className={cx("flex size-10 shrink-0 items-center justify-center rounded-[6px]", d.online ? "bg-accent-soft text-accent" : "bg-surface-3 text-ink-3")}>
@@ -157,7 +160,7 @@ function Head({ d, me }: { d: DeviceView; me: string | null | undefined }) {
           <span className="truncate text-[14px] font-semibold text-ink">{d.name}</span>
           {d.id === me && <Tag tone="accent">This computer</Tag>}
         </div>
-        <div className="mt-0.5 truncate text-xs text-ink-2">{owner(d)}</div>
+        <div className="mt-0.5 truncate text-xs text-ink-2">{[d.os, arch, owner(d)].filter(Boolean).join(" · ")}</div>
       </div>
       <div className="shrink-0">{d.revoked ? <Tag tone="warn">Removed</Tag> : d.online ? <StatusBadge state={d.health} /> : <Tag>Offline · {ago(d.last_seen_at)}</Tag>}</div>
     </div>

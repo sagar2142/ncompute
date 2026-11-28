@@ -1027,7 +1027,8 @@ fn summarize(s: &Shared) -> Option<DeviceHeartbeat> {
             on_ac: sm.power.on_ac,
             battery_pct: sm.power.battery_pct,
             simulated: !sm.simulated_fields.is_empty(),
-            sandbox_available: s.executor.available(),
+            sandbox_available: s.executor.available()
+                && (!s.cpu_worker || s.images.is_ready(crate::worker_cli::CPU_IMAGE)),
             job_workspaces: true,
             dataset_streaming: true,
             utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,

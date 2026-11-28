@@ -1,6 +1,7 @@
 //! Linux signals via sysfs/procfs.
 //!
 //! - hwmon `coretemp` / `k10temp` / `zenpower`: die temperatures with hardware `crit`/`max`
+//! - CPU and SoC thermal zones for Linux boards that do not expose hwmon
 //! - `/sys/devices/system/cpu/cpu*/thermal_throttle/*_throttle_count`: throttle events
 //! - cpufreq `scaling_cur_freq`: effective frequency
 //! - RAPL `intel-rapl:0/energy_uj`: package power (often root-only → reported unavailable)
@@ -19,6 +20,7 @@ const CPU_HWMON: &[&str] = &[
     "cpu_thermal",
     "soc_thermal",
 ];
+const CPU_THERMAL_ZONES: &[&str] = &["cpu-thermal", "cpu_thermal", "soc-thermal", "soc_thermal"];
 
 fn read_trim(p: &Path) -> Option<String> {
     fs::read_to_string(p).ok().map(|s| s.trim().to_string())
@@ -60,7 +62,7 @@ impl LinuxSource {
     }
 
     /// Highest temperature among the CPU hwmon's inputs, with its `crit` (or `max`).
-    fn temperature(&self) -> Option<(f32, Option<f32>, String)> {
+    fn hwmon_temperature(&self) -> Option<(f32, Option<f32>, String)> {
         let dir = self.hwmon.as_ref()?;
         let mut best: Option<(f32, Option<f32>, String)> = None;
         for e in fs::read_dir(dir).ok()?.flatten() {
@@ -76,15 +78,22 @@ impl LinuxSource {
             };
             let t = milli as f32 / 1000.0;
             let crit = read_u64(&dir.join(format!("{prefix}_crit")))
+                .or_else(|| read_u64(&dir.join(format!("{prefix}_critical"))))
                 .or_else(|| read_u64(&dir.join(format!("{prefix}_max"))))
                 .map(|m| m as f32 / 1000.0);
             let label = read_trim(&dir.join(format!("{prefix}_label")))
                 .unwrap_or_else(|| prefix.to_string());
             if best.as_ref().is_none_or(|(bt, _, _)| t > *bt) {
-                best = Some((t, crit, label));
+                let name = self.hwmon_name.as_deref().unwrap_or("?");
+                best = Some((t, crit, format!("hwmon:{name}:{label}")));
             }
         }
         best
+    }
+
+    fn temperature(&self) -> Option<(f32, Option<f32>, String)> {
+        self.hwmon_temperature()
+            .or_else(|| thermal_zone_temperature(Path::new("/sys/class/thermal")))
     }
 
     fn throttle_events() -> Option<u64> {
@@ -139,14 +148,8 @@ impl LinuxSource {
             effective_mhz: Self::effective_mhz(),
             performance_limit_pct: None,
             temperature_c: temp.as_ref().map(|t| t.0),
-            temperature_source: temp.as_ref().map(|t| {
-                format!(
-                    "hwmon:{}:{}",
-                    self.hwmon_name.as_deref().unwrap_or("?"),
-                    t.2
-                )
-            }),
             temperature_crit_c: temp.as_ref().and_then(|t| t.1),
+            temperature_source: temp.map(|t| t.2),
             power_w: self.power_w(),
             throttle_events: Self::throttle_events(),
             load_avg_1m: load,
@@ -165,9 +168,9 @@ impl LinuxSource {
         } else {
             SensorStatus::unavailable("thermal_throttle counters not exposed")
         };
-        s.cpu_temperature = match &self.hwmon_name {
-            Some(n) => SensorStatus::available(format!("hwmon:{n}")),
-            None => SensorStatus::unavailable("no CPU hwmon driver (coretemp/k10temp) loaded"),
+        s.cpu_temperature = match self.temperature() {
+            Some((_, _, source)) => SensorStatus::available(source),
+            None => SensorStatus::unavailable("no readable CPU hwmon sensor or CPU thermal zone"),
         };
         s.cpu_power = if self.rapl.is_some() {
             SensorStatus::available("powercap:intel-rapl:0")
@@ -178,6 +181,49 @@ impl LinuxSource {
         };
         s.battery = SensorStatus::available("sysfs:power_supply");
     }
+}
+
+fn thermal_zone_temperature(root: &Path) -> Option<(f32, Option<f32>, String)> {
+    fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter(|zone| {
+            zone.file_name()
+                .to_string_lossy()
+                .starts_with("thermal_zone")
+        })
+        .filter_map(|zone| {
+            let path = zone.path();
+            let kind = read_trim(&path.join("type"))?;
+            if !CPU_THERMAL_ZONES.contains(&kind.as_str()) {
+                return None;
+            }
+            let milli = read_u64(&path.join("temp"))?;
+            Some((
+                milli as f32 / 1000.0,
+                critical_trip(&path),
+                format!("thermal:{kind}"),
+            ))
+        })
+        .max_by(|left, right| left.0.total_cmp(&right.0))
+}
+
+fn critical_trip(path: &Path) -> Option<f32> {
+    fs::read_dir(path)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let file_name = entry.file_name();
+            let trip = file_name.to_str()?.strip_suffix("_type")?;
+            if !trip.starts_with("trip_point_")
+                || read_trim(&entry.path()).as_deref() != Some("critical")
+            {
+                return None;
+            }
+            read_u64(&path.join(format!("{trip}_temp")))
+        })
+        .min()
+        .map(|m| m as f32 / 1000.0)
 }
 
 pub(crate) fn base_mhz() -> Option<u32> {

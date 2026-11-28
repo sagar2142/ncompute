@@ -30,7 +30,7 @@ const NAV: { id: PageId; label: string; icon: (size: number) => ReactNode; group
   { id: "sharing", label: "Resource sharing", icon: (s) => <Icon.Sliders size={s} />, group: "This computer" },
   { id: "engine", label: "Engine", icon: (s) => <Icon.Engine size={s} />, group: "This computer" },
   { id: "rooms", label: "Groups", icon: (s) => <Icon.Group size={s} />, group: "Group" },
-  { id: "devices", label: "Computers", icon: (s) => <Icon.Devices size={s} />, group: "Group" },
+  { id: "devices", label: "Devices", icon: (s) => <Icon.Devices size={s} />, group: "Group" },
   { id: "capacity", label: "Capacity", icon: (s) => <Icon.Chart size={s} />, group: "Group" },
   { id: "workloads", label: "Jobs", icon: (s) => <Icon.Jobs size={s} />, group: "Work" },
   { id: "migration", label: "Migration", icon: (s) => <Icon.Move size={s} />, group: "Work" },

@@ -33,6 +33,10 @@ The Windows installer includes the control plane and PostgreSQL runtime. The hos
 
 The installer includes the Python environment for CPU jobs and the egress proxy used when an owner enables workload networking. To run a first job on the host, turn on sharing from **Home**, then open **Jobs** and submit the example Python job. Additional environments can arrive from group members.
 
+### Connect Linux devices
+
+Use the [Linux worker kit](docs/runbooks/linux-worker.md) to add CPU cores and RAM from 64-bit ARM or x86 Linux devices, including headless servers and Raspberry Pi boards. In the desktop app choose **Groups → Invite a device → Linux worker**, then paste the join code on the Linux device. The device can stay online as a user service.
+
 ## Run and revisit jobs
 
 - **Project folder**. Choose or drop a folder, review the files to share with your group, and pick a Python entry script. Read project files from `/nc/in/project` or relative to your script's `__file__`.

@@ -137,7 +137,7 @@ export function Home({ go }: { go: (p: string) => void }) {
           aside={
             room && (room.my_role === "owner" || room.my_role === "admin") ? (
               <Button variant="primary" onClick={() => setInviteFor(room)}>
-                <Icon.Link size={15} /> Invite a computer
+                <Icon.Link size={15} /> Invite a device
               </Button>
             ) : undefined
           }
@@ -323,6 +323,7 @@ function Activity({ n }: { n: Notification }) {
 }
 
 export function InviteDialog({ room, onClose }: { room: RoomView; onClose: () => void }) {
+  const [worker, setWorker] = useState(false);
   const [code, setCode] = useState<JoinCodeResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -339,7 +340,7 @@ export function InviteDialog({ room, onClose }: { room: RoomView; onClose: () =>
   };
   return (
     <Modal
-      title={`Invite a computer to ${room.name}`}
+      title={`Invite a device to ${room.name}`}
       onClose={onClose}
       footer={
         <Button variant={code ? "secondary" : "primary"} onClick={code ? onClose : make} disabled={busy}>
@@ -347,14 +348,25 @@ export function InviteDialog({ room, onClose }: { room: RoomView; onClose: () =>
         </Button>
       }
     >
-      <p className="text-[13px] leading-relaxed text-ink-2">
-        The other person installs Ncompute and pastes this code. It contains this group's address and the fingerprint of its key, so their
-        computer connects only to this host, encrypted, even on a shared network.
-      </p>
+      <div className="mb-3 flex gap-1" aria-label="Device type">
+        <Button variant={worker ? "ghost" : "primary"} aria-pressed={!worker} onClick={() => setWorker(false)}>Windows app</Button>
+        <Button variant={worker ? "primary" : "ghost"} aria-pressed={worker} onClick={() => setWorker(true)}>Linux worker</Button>
+      </div>
+      {worker ? (
+        <div className="space-y-2 text-[13px] leading-relaxed text-ink-2">
+          <p>Use the Linux worker kit for your device. Choose arm64 for a 64-bit Raspberry Pi or amd64 for an x86 Linux server.</p>
+          <p>On the device, run <code>./ncompute-worker run</code>. In another terminal, run <code>./ncompute-worker join --name "Your name"</code> and paste the join code.</p>
+          <p>When the worker is online, check its resources under <b>Devices</b>.</p>
+        </div>
+      ) : (
+        <p className="text-[13px] leading-relaxed text-ink-2">
+          Open Ncompute on the device, choose <b>Join a group</b>, and paste the code. The code includes the information the app needs to verify the group host.
+        </p>
+      )}
       {code && (
         <div className="mt-4 flex flex-col gap-2">
           <CopyField value={code.join_code} label="Join code" />
-          <p className="text-[11px] text-ink-3">Valid for 7 days, up to 10 computers. Send it privately (a message, not a public post).</p>
+          <p className="text-[11px] text-ink-3">Valid for 7 days, up to 10 devices. Send the code privately.</p>
         </div>
       )}
       {error && (

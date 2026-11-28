@@ -357,6 +357,9 @@ async fn apply_policy(s: &Shared, mut p: SharingPolicy) -> Result<SharingPolicy,
             "Sharing settings changed. Reload them before saving.",
         ));
     }
+    if s.cpu_worker {
+        crate::worker_cli::limit_policy(&mut p);
+    }
     p.validate(&s.inventory.read())
         .map_err(|e| AppError::invalid(e.to_string()))?;
     p.version = current.version + 1;

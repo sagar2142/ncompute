@@ -65,6 +65,7 @@ pub struct AppState {
     pub live: RwLock<Option<Live>>,
     pub history: RwLock<VecDeque<TelemetrySample>>,
     pub policy: RwLock<SharingPolicy>,
+    pub cpu_worker: bool,
     pub policy_update: tokio::sync::Mutex<()>,
     pub ledger: Mutex<ResourceLedger>,
     pub utilization: RwLock<Utilization>,

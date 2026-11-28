@@ -1,0 +1,11 @@
+[Unit]
+Description=Ncompute Linux worker
+
+[Service]
+ExecStart=%h/.local/lib/ncompute-worker/ncompute-worker run
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target

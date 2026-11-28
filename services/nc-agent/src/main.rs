@@ -17,6 +17,7 @@ mod storage;
 mod telemetry_loop;
 mod trust;
 mod updates;
+mod worker_cli;
 mod workspaces;
 
 use anyhow::Context;
@@ -38,6 +39,8 @@ enum EngineKind {
 #[derive(Parser, Debug)]
 #[command(name = "nc-agent", version, about = "Ncompute node agent")]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<worker_cli::Command>,
     /// Data directory (identity, database, CAS). Use distinct dirs to run several agents
     /// on one machine for testing.
     #[arg(long, env = "NC_AGENT_DATA_DIR")]
@@ -76,6 +79,9 @@ struct Cli {
     /// Bundled image archives alongside it seed the first group without a peer.
     #[arg(long, env = "NC_AGENT_IMAGE_LOCK")]
     image_lock: Option<PathBuf>,
+    /// Run only the bundled CPU job environment on a headless worker.
+    #[arg(long, requires = "image_lock", conflicts_with = "host_postgres_bin")]
+    cpu_worker: bool,
     /// Directory containing the PostgreSQL binaries used for desktop LAN hosting.
     #[arg(long, env = "NC_HOST_POSTGRES_BIN")]
     host_postgres_bin: Option<PathBuf>,
@@ -87,9 +93,16 @@ struct Cli {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let data_dir = cli.data_dir.unwrap_or_else(config::default_data_dir);
+    if let Some(command) = cli.command {
+        return worker_cli::run(&data_dir, command).await;
+    }
     init_tracing(cli.json_logs);
 
-    let data_dir = cli.data_dir.unwrap_or_else(config::default_data_dir);
+    anyhow::ensure!(
+        !cli.cpu_worker || cli.engine == EngineKind::Docker,
+        "--cpu-worker needs the local Docker engine"
+    );
     std::fs::create_dir_all(&data_dir)
         .with_context(|| format!("creating {}", data_dir.display()))?;
     let mut cfg = config::AgentConfig::load(&data_dir)?;
@@ -147,7 +160,17 @@ async fn main() -> anyhow::Result<()> {
         ),
         None => None,
     };
-    let policy = db.load_policy().await?.unwrap_or_default();
+    let mut policy = db.load_policy().await?.unwrap_or_default();
+    if cli.cpu_worker {
+        anyhow::ensure!(
+            image_lock.as_ref().is_some_and(|lock| lock
+                .images
+                .iter()
+                .any(|image| { image.reference == worker_cli::CPU_IMAGE && !image.gpu })),
+            "the worker kit needs a pinned Python CPU environment"
+        );
+        worker_cli::limit_policy(&mut policy);
+    }
     let known_peers = db.load_known_peers().await.context("known peers")?;
     let upload = Arc::new(nc_transfer::UploadLimiter::unlimited());
     upload.set_mbps(policy.network.max_upload_mbps);
@@ -183,6 +206,7 @@ async fn main() -> anyhow::Result<()> {
         live: parking_lot::RwLock::new(None),
         history: parking_lot::RwLock::new(Default::default()),
         policy: parking_lot::RwLock::new(policy),
+        cpu_worker: cli.cpu_worker,
         policy_update: tokio::sync::Mutex::new(()),
         ledger: parking_lot::Mutex::new(nc_resources::ResourceLedger::new()),
         utilization: parking_lot::RwLock::new(Default::default()),

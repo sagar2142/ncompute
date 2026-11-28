@@ -72,7 +72,7 @@ export function Rooms({ go }: { go: (p: string) => void }) {
                 {(r.my_role === "owner" || r.my_role === "admin") && (
                   <>
                     <Button variant="primary" onClick={() => setJoinCodeFor(r)}>
-                      <Icon.Link size={15} /> Invite a computer
+                      <Icon.Link size={15} /> Invite a device
                     </Button>
                     <Button onClick={() => api.invite(r.id).then((i) => setInvites((m) => ({ ...m, [r.id]: i.code })))}>Invite an account</Button>
                   </>
