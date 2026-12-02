@@ -1,4 +1,5 @@
 import type { EstimateResponse } from "./estimate";
+import type { Nearby } from "../components/NearbyGroups";
 import type { AccountAuthRequest, AccountAuthResponse, AuditEntry, ConnectedAccount, DeviceView, EngineView, ImageView, JoinCodeResponse, HardwareInventory, JobSpec, JobView, LocalTask, MigrationView, Notification, PeersResponse, PeerTrustResponse, RebalanceDecisionView, RoomView, SharingPolicy, StatusResponse, StoreStatus, TelemetryLatest, TelemetrySample } from "./types";
 import type { JobFileKind, JobHistoryItem, WorkspaceFiles } from "./types";
 
@@ -71,7 +72,11 @@ export const api = {
   importCuda: () => desktopFile("import_cuda_runtime"),
   saveJobFile: (job: string, object: string | null, index: number, name: string) => desktopFile("save_job_file", { job, object, index, name }),
   artifactFiles: (job: string, name: string) => call<import("./types").JobFileInfo[]>("GET", `/v1/jobs/${job}/artifacts/${name}/files`),
-  checkGroup: (join_code: string) => call<{ host_reachable: boolean; engine_ready: boolean }>("POST", "/v1/onboard/check", { join_code }),
+  checkGroup: (join_code: string) => call<{ host_reachable: boolean; engine_ready: boolean; found_on_network?: boolean }>("POST", "/v1/onboard/check", { join_code }),
+  /** Group hosts announcing themselves on the local network (takes about 2.5 s). */
+  nearbyGroups: () => call<Nearby[]>("GET", "/v1/discovery/nearby"),
+  discovery: () => call<{ announce: boolean; announcing: boolean }>("GET", "/v1/discovery"),
+  setDiscovery: (announce: boolean) => call<{ announce: boolean; announcing: boolean }>("PUT", "/v1/discovery", { announce }),
   backupGroup: (passphrase: string) => call<{ archive: string }>("POST", "/v1/onboard/backup", { passphrase }),
   restoreGroup: (passphrase: string, archive: string) => call<void>("POST", "/v1/onboard/restore", { passphrase, archive }),
   datasets: (room: string) => call<import("./types").Dataset[]>("GET", `/v1/rooms/${room}/datasets`),

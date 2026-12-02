@@ -93,6 +93,10 @@ pub struct AppState {
     pub runtime: tokio::runtime::Handle,
     /// Send a heartbeat now (e.g. a temperature trend predicts a critical state).
     pub heartbeat_now: tokio::sync::Notify,
+    /// LAN discovery of group hosts (ADR-0025).
+    pub discovery: crate::discovery::Discovery,
+    /// Wakes the discovery loop after the owner changes the announcement setting.
+    pub discovery_changed: tokio::sync::Notify,
     /// Test only: peers are reached exclusively through the relay.
     pub force_relay: bool,
     /// NAT traversal state: server-reflexive address, per-peer outage and relay attempts.

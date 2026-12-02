@@ -79,6 +79,7 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Job images pinned by image id and verified before and after loading | ✅ the installer includes CPU Python for new groups and peers supply additional environments |
 | HTTPS control plane with its own key, pinned by join code; one-step join | ✅ (impostor key refused in tests) |
 | First-run onboarding, Home, Engine page, sharing switch and Stop everything in the top bar | ✅ |
+| Task-first navigation (5 sections with tabs), plain-language waiting reasons, estimate before submitting, notification when your job finishes | ✅ |
 | Accounts: sign in / create account in the app, password change, sign-out (pauses sharing), session expiry handling, claiming device accounts (ADR-0019) | ✅ control plane integration-tested |
 | Sign-in guessing limits (per account and per address), password rules | ✅ tested |
 | Live conditions of every computer in the group (Computers page, detail charts while the app is open) | ✅ |
@@ -97,6 +98,7 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Prioritized channels (control 100 … checkpoint 5), heartbeat datagrams | ✅ |
 | Length-delimited Protobuf framing with a pre-allocation size limit | ✅ |
 | Direct connection to advertised candidates (LAN / reachable addresses) | ✅ |
+| LAN discovery of group hosts (mDNS, information only; finds a host whose address changed, verified by the join code's pin; ADR-0025) | ✅ |
 | STUN server-reflexive candidates (from the QUIC socket itself) | ✅ (RFC 5769 test vector; live agents against `nc-relay`) |
 | Hole punching (dialer sends Initials, the other side punches) | 🧪 implemented; **not yet verified across real NATs** (needs two networks) |
 | Ciphertext relay fallback (`nc-relay`, signed per-pair tickets, end-to-end pinned TLS, per-session rate cap) | ✅ (live agents relay-only: migration bitwise identical) |

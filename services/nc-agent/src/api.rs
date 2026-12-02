@@ -12,7 +12,7 @@ use chrono::Utc;
 use nc_api::local::*;
 use nc_api::{ApiError, codes};
 use nc_core::policy::SharingPolicy;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 pub struct AppError(StatusCode, ApiError);
@@ -101,6 +101,8 @@ pub fn router(state: Shared, port: u16) -> Router {
         .route("/v1/rooms/{room_id}/join-code", post(room_join_code))
         .route("/v1/onboard/join", post(onboard_join))
         .route("/v1/onboard/check", post(check_group))
+        .route("/v1/discovery", get(get_discovery).put(put_discovery))
+        .route("/v1/discovery/nearby", get(nearby_groups))
         .route("/v1/onboard/backup", post(crate::backup::export))
         .route(
             "/v1/onboard/restore",
@@ -483,7 +485,8 @@ async fn check_group(
     State(s): State<Shared>,
     Json(req): Json<CheckGroup>,
 ) -> ApiResult<serde_json::Value> {
-    let code = decode_code(&req.join_code)?;
+    let given = decode_code(&req.join_code)?;
+    let code = reachable_code(&s, given.clone()).await;
     let pin = code.pin.as_ref().map(|pin| pin.as_slice());
     let response = control::client_with_pin(&s, pin)
         .get(format!("{}/healthz", code.url()))
@@ -497,9 +500,86 @@ async fn check_group(
     if !response.status().is_success() {
         return Err(AppError::unavailable("The group host isn't ready."));
     }
-    Ok(Json(
-        serde_json::json!({ "host_reachable": true, "engine_ready": s.executor.available() }),
-    ))
+    Ok(Json(serde_json::json!({
+        "host_reachable": true,
+        "engine_ready": s.executor.available(),
+        "found_on_network": code != given,
+    })))
+}
+
+/// Does the code's control plane answer, with the code's pinned key?
+async fn host_answers(s: &Shared, code: &crate::joincode::JoinCode) -> bool {
+    control::client_with_pin(s, code.pin.as_ref().map(|p| p.as_slice()))
+        .get(format!("{}/healthz", code.url()))
+        .timeout(std::time::Duration::from_secs(4))
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+}
+
+/// The join code to use: as given, or, when its host does not answer and a computer on the
+/// local network announces the same pinned control plane at another address (the host's
+/// address changed), that address. The TLS pin from the code still decides whom we talk to,
+/// so a false announcement cannot redirect the join (ADR-0025).
+async fn reachable_code(s: &Shared, code: crate::joincode::JoinCode) -> crate::joincode::JoinCode {
+    if code.pin.is_none() || host_answers(s, &code).await {
+        return code;
+    }
+    let d = s.clone();
+    let nearby =
+        tokio::task::spawn_blocking(move || d.discovery.browse(std::time::Duration::from_secs(3)))
+            .await
+            .unwrap_or_default();
+    match crate::discovery::relocated(&nearby, &code) {
+        Some(moved) if host_answers(s, &moved).await => {
+            tracing::info!(to = %moved.url(), "group host found at a new address on the local network");
+            moved
+        }
+        _ => code,
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct DiscoverySettings {
+    /// Announce this computer's group host on the local network while it hosts one.
+    announce: bool,
+    #[serde(default)]
+    announcing: bool,
+}
+
+async fn get_discovery(State(s): State<Shared>) -> ApiResult<DiscoverySettings> {
+    Ok(Json(DiscoverySettings {
+        announce: crate::discovery::enabled(&s).await,
+        announcing: s.discovery.is_announcing(),
+    }))
+}
+
+async fn put_discovery(
+    State(s): State<Shared>,
+    Json(r): Json<DiscoverySettings>,
+) -> ApiResult<DiscoverySettings> {
+    s.db.set_setting(
+        crate::discovery::SETTING,
+        if r.announce { "on" } else { "off" },
+    )
+    .await?;
+    s.discovery_changed.notify_one();
+    get_discovery(State(s)).await
+}
+
+/// Group hosts announcing themselves on the local network (about 2.5 s to collect).
+async fn nearby_groups(State(s): State<Shared>) -> ApiResult<Vec<crate::discovery::Nearby>> {
+    let d = s.clone();
+    let mut found = tokio::task::spawn_blocking(move || {
+        d.discovery.browse(std::time::Duration::from_millis(2500))
+    })
+    .await
+    .unwrap_or_default();
+    // This computer's own announcement is not a group to join.
+    if let Some(own) = s.host.running_pin().await {
+        found.retain(|n| !own.starts_with(&n.pin));
+    }
+    Ok(Json(found))
 }
 
 async fn room_tools(
@@ -580,7 +660,7 @@ async fn onboard_join(
     State(s): State<Shared>,
     Json(r): Json<OnboardJoin>,
 ) -> ApiResult<serde_json::Value> {
-    let code = decode_code(&r.join_code)?;
+    let code = reachable_code(&s, decode_code(&r.join_code)?).await;
     if let Some(n) = &r.display_name
         && n.trim().chars().count() > 60
     {
@@ -687,7 +767,7 @@ async fn account_auth(
     Json(r): Json<AccountAuthRequest>,
 ) -> ApiResult<AccountAuthResponse> {
     let code = match r.join_code.as_deref().map(str::trim) {
-        Some(t) if !t.is_empty() => Some(decode_code(t)?),
+        Some(t) if !t.is_empty() => Some(reachable_code(&s, decode_code(t)?).await),
         _ => None,
     };
     if r.email.trim().is_empty() || r.password.is_empty() {

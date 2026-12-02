@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-const PORT: u16 = 47700;
+pub const PORT: u16 = 47700;
 pub const URL: &str = "https://127.0.0.1:47700";
 pub const OWNER: &str = "host.owner";
 const DATABASE_PASSWORD: &str = "host.database_password";
@@ -148,6 +148,15 @@ impl Host {
                 Err(e)
             }
         }
+    }
+
+    /// The control plane's key fingerprint (hex) while this computer's group host runs.
+    pub async fn running_pin(&self) -> Option<String> {
+        let mut running = self.running.lock().await;
+        let r = running.as_mut()?;
+        let alive =
+            matches!(r.postgres.try_wait(), Ok(None)) && matches!(r.server.try_wait(), Ok(None));
+        alive.then(|| r.pin.clone())
     }
 
     pub async fn stop(&self) {

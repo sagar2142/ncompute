@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { NearbyGroups } from "../components/NearbyGroups";
 import { Icon } from "../components/icons";
 import { Button, cx, Field, inputClass, Notice } from "../components/ui";
 import { AgentError, api } from "../lib/api";
@@ -69,6 +70,7 @@ export function JoinForm({ onDone, onBack }: { onDone: () => void; onBack?: () =
 
   return (
     <form onSubmit={submit} className="flex flex-col gap-4">
+      <NearbyGroups />
       <Field label="Join code" hint="From the person who runs your group. It tells this computer exactly which host to trust.">
         <textarea
           className={cx(inputClass, "h-auto resize-none py-2 font-mono text-[13px] uppercase leading-relaxed tracking-wider")}
@@ -112,9 +114,10 @@ export function JoinForm({ onDone, onBack }: { onDone: () => void; onBack?: () =
         setChecking(true); setError(null); setCheckResult(null);
         try {
           const checks = await api.checkGroup(code.trim());
+          const where = checks.found_on_network ? "Host verified at its new address on this network." : "Host verified.";
           setCheckResult(checks.engine_ready
-            ? "Host verified. This computer's job engine is ready."
-            : "Host verified. Finish engine setup before running jobs on this computer.");
+            ? `${where} This computer's job engine is ready.`
+            : `${where} Finish engine setup before running jobs on this computer.`);
         } catch (err) {
           setError(err instanceof Error ? err.message : String(err));
         } finally { setChecking(false); }

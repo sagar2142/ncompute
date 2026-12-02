@@ -21,6 +21,7 @@ fault-injection = []
 nc-core.workspace = true
 nc-api.workspace = true
 nc-telemetry.workspace = true
+mdns-sd.workspace = true
 nc-health.workspace = true
 nc-resources.workspace = true
 nc-identity.workspace = true

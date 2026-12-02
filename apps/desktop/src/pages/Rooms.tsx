@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { AnnounceSwitch } from "../components/NearbyGroups";
 import { Button, Card, Dot, Empty, Field, Grid, inputClass, Modal, Notice, Page, StatusBadge } from "../components/ui";
 import { api, AgentError } from "../lib/api";
 import { useAgent, usePoll } from "../lib/store";
@@ -44,6 +45,7 @@ export function Rooms({ go }: { go: (p: string) => void }) {
     <Page title="Groups & invites" subtitle="Private groups of computers. Members submit work; owners decide which of their computers each group may use.">
       {msg && <Notice tone={msg.tone === "error" ? "error" : "info"}>{msg.text}</Notice>}
       <Grid cols={2}><GroupHealth rooms={rooms.data ?? []} onEngine={() => go("engine")} />{status?.control_plane.local_host && <GroupBackup />}</Grid>
+      {status?.control_plane.local_host && <Card title="On this network"><AnnounceSwitch /></Card>}
       <Grid cols={2}>
         <Card title="Create a group">
           <form className="flex items-end gap-2" onSubmit={(e) => { e.preventDefault(); run(() => api.createRoom(name), `Group “${name}” created`).then(() => setName("")); }}>
