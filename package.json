@@ -12,5 +12,8 @@
     "desktop:dev": "npm run -w apps/desktop dev",
     "desktop:build": "npm run -w apps/desktop build",
     "desktop:typecheck": "npm run -w apps/desktop typecheck"
+  },
+  "overrides": {
+    "tar": "^8.0.5"
   }
 }
