@@ -58,7 +58,7 @@ your account** once after the update: email, name and password; its group and se
 Later sessions only need email and password (the host is remembered). Signing out pauses
 sharing on that laptop.
 
-Compare the **safety codes** on both laptops (Security → Peer keys) to verify the peer key
+Compare the **safety codes** on both laptops (Settings → Security → Peer keys) to verify the peer key
 out of band.
 
 ## 4. Device A: run the scenarios

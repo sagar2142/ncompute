@@ -6,12 +6,20 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 ## [Unreleased]
 
 ### Added
+- Find your way in five sections: Home, Run jobs, My group, This PC and Settings, with each section's pages as tabs.
+- See in plain language why a job is waiting, computer by computer, and who can change it.
+- Game mode: no new shared work starts while a game or other full-screen app is open, and running shared work moves
+  to another computer. Optionally share only while you are away from the computer.
+- Get a desktop notification when a job you submitted finishes, fails or is cancelled.
+- See where a job would run and about how long it takes before you submit it.
+- See group hosts on your local network, and join a host whose address changed with your existing join code.
 - Run reviewed Python project folders. Each run keeps a group-scoped snapshot and downloadable outputs.
 - Run image or CSV batches with independent retries. Compare experiment sweep results by parameter combination.
 - Browse job history, download files and log tails, and rerun with editable settings and saved inputs.
 - Keep a group online from the Windows system tray and use the tray to invite computers or pause sharing.
 
 ### Fixed
+- Development dependencies: vitest 5 and tar 8 (npm audit reports no vulnerabilities).
 - Require live job assignments for worker inputs and reject cross-group object references and expired execution leases.
 - Keep checkpoint and output access inside the worker workspace, and cap workload logs in memory and on disk.
 - Protect the browser development bridge with a preview token and reject redirects or invalid TLS pins on control-plane connections.

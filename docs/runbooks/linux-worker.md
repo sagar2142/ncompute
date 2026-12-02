@@ -6,8 +6,8 @@ Use 64-bit Debian 12 or newer, Raspberry Pi OS based on Debian 12 or newer, or U
 
 1. Pick the Linux worker kit matching `uname -m`. Use `linux-arm64` for `aarch64` and `linux-amd64` for `x86_64`. Check the supplied SHA-256 and extract the kit.
 2. In a terminal in the extracted `ncompute-worker` folder, run `./ncompute-worker run`. Leave that terminal open. The first start loads the supplied Python CPU environment.
-3. In the Windows app open **Groups → Invite a device → Linux worker** and create a join code. In Ncompute 0.3.0 this button is called **Invite a computer**.
-4. In a second terminal on the Linux device, run `./ncompute-worker join --name "Your name"` and paste the code at the prompt. Joining turns on CPU sharing with conservative limits. The worker appears under **Devices** with its operating system and architecture.
+3. In the Windows app open **My group → Groups & invites → Invite a device → Linux worker** and create a join code. In Ncompute 0.3.0 this button is called **Invite a computer**.
+4. In a second terminal on the Linux device, run `./ncompute-worker join --name "Your name"` and paste the code at the prompt. Joining turns on CPU sharing with conservative limits. The worker appears under **My group → Computers** with its operating system and architecture.
 5. Run `./ncompute-worker status`. When the Python runtime is ready, open **Jobs** in the desktop app and run the example Python job. Pick the Linux device under **Placement** to make sure it receives the work.
 
 The worker reads CPU temperatures from Linux hwmon sensors or CPU and SoC thermal zones. When the kernel exposes no thermal signals, Ncompute limits how much the device can share and accepts only jobs with checkpoint support. This can occur in virtual machines. `./ncompute-worker status` reports any health restrictions on new jobs.
