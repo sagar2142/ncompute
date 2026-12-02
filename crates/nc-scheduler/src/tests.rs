@@ -119,7 +119,7 @@ fn filters_explain_every_rejection() {
 #[test]
 fn game_mode_holds_back_new_work() {
     let mut gaming = candidate("gaming");
-    gaming.owner_busy = Some(nc_core::policy::OWNER_FULLSCREEN.into());
+    gaming.owner_busy = Some(nc_core::policy::OWNER_ACTIVE.into());
     let ok = candidate("ok");
     let s = spec();
     let d = place(&req(&s), &[gaming.clone(), ok.clone()]);
@@ -128,12 +128,12 @@ fn game_mode_holds_back_new_work() {
     assert!(!rejected.eligible);
     assert_eq!(
         rejected.rejections,
-        vec![nc_core::policy::OWNER_FULLSCREEN.to_string()]
+        vec![nc_core::policy::OWNER_ACTIVE.to_string()]
     );
 
     let d = place(&req(&s), &[gaming]);
     assert_eq!(d.chosen, None);
-    assert!(d.summary.contains("game mode"), "{}", d.summary);
+    assert!(d.summary.contains("owner is using"), "{}", d.summary);
 }
 
 #[test]

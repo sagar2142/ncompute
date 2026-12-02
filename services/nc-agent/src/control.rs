@@ -1045,7 +1045,9 @@ fn summarize(s: &Shared) -> Option<DeviceHeartbeat> {
             subsystems: l.health.subsystems.iter().map(Into::into).collect(),
             cpu_perf_factor: cpu_perf_factor(sm),
             links: crate::peers::link_reports(s),
-            owner_busy: owner_busy(s).map(Into::into),
+            // Privacy: the group learns only that the owner is using the computer, never
+            // whether it is a game, a presentation or typing. Detail stays in local status.
+            owner_busy: owner_busy(s).map(|_| nc_core::policy::OWNER_ACTIVE.into()),
         },
         candidates: crate::peers::candidates(s),
         dropped_checkpoints: s.store.lock().dropped.iter().cloned().collect(),

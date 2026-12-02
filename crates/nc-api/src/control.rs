@@ -158,8 +158,9 @@ pub struct TelemetrySummary {
     #[serde(default)]
     pub links: Vec<LinkReport>,
     /// Set while the owner's own use of the computer holds back shared work (game mode or
-    /// share-only-while-away): the reason, e.g. [`nc_core::policy::OWNER_FULLSCREEN`].
-    /// Older agents omit it, which never blocks placement.
+    /// share-only-while-away). Agents send [`nc_core::policy::OWNER_ACTIVE`] whatever the cause,
+    /// and the control plane treats any value as that constant, so a device cannot put its own
+    /// text in other members' views. Older agents omit it, which never blocks placement.
     #[serde(default)]
     pub owner_busy: Option<String>,
 }

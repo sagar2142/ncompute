@@ -16,8 +16,13 @@ in games. Availability windows (fixed weekly hours) do not capture "I am playing
 - The sharing policy gains `availability.pause_while_fullscreen` (on by default, including for
   policies saved before it existed) and `availability.idle_minutes` (share only after that many
   minutes away; off by default).
-- While either holds, the agent refuses new leases locally and reports the reason as
-  `owner_busy` in its heartbeat. The scheduler treats it as a hard filter with that reason.
+- While either holds, the agent refuses new leases locally and reports `owner_busy` in its
+  heartbeat. The scheduler treats it as a hard filter.
+- Privacy: the heartbeat carries only the generic "owner is using this computer", never whether
+  the cause is a game, a presentation or typing; that detail stays in the agent's local status.
+  The control plane maps any reported value to that fixed text, so a device cannot place its own
+  words in other members' waiting reasons. Raw activity (idle seconds, full-screen state) never
+  leaves the computer.
 - The rebalancer gains the `owner_busy` trigger. It skips the benefit model, the per-job cooldown
   and the hourly budget (the owner's use outranks speed), but needs `CONFIRMATIONS` consecutive
   evaluations so a brief switch to a full-screen window moves nothing.
