@@ -193,6 +193,14 @@ async fn heartbeat(c: &Ctx) {
 }
 
 async fn heartbeat_with(c: &Ctx, dropped: Vec<String>) -> HeartbeatResponse {
+    heartbeat_full(c, dropped, None).await
+}
+
+async fn heartbeat_full(
+    c: &Ctx,
+    dropped: Vec<String>,
+    owner_busy: Option<&str>,
+) -> HeartbeatResponse {
     let policy = nc_core::policy::SharingPolicy {
         enabled: true,
         version: 1,
@@ -214,6 +222,7 @@ async fn heartbeat_with(c: &Ctx, dropped: Vec<String>) -> HeartbeatResponse {
             sandbox_available: true,
             job_workspaces: c.job_workspaces,
             dataset_streaming: c.dataset_streaming,
+            owner_busy: owner_busy.map(Into::into),
             ..Default::default()
         },
         candidates: vec![],
@@ -1472,4 +1481,60 @@ async fn a_device_removed_from_the_room_loses_its_executions() {
     assert!(left(&v), "{:?} epoch {}", v.state, v.epoch.0);
     assert_ne!(v.state, JobState::Succeeded);
     db.drop().await;
+}
+
+#[tokio::test]
+async fn estimate_is_a_read_only_dry_run_for_members() {
+    let Some(db) = TestDb::new("estimate").await else {
+        return;
+    };
+    let c = setup_with_scheduler(db.pool.clone(), false).await;
+    let estimate = |token: String| {
+        c.http
+            .post(format!("{}/v1/rooms/{}/jobs/estimate", c.base, c.room))
+            .bearer_auth(token)
+            .json(&job_spec("estimate me"))
+            .send()
+    };
+
+    let r = estimate(c.user.clone()).await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["decision"]["chosen"], json!(c.device.to_string()));
+    assert_eq!(body["runtime_known"], json!(true));
+    assert!(
+        body["decision"]["candidates"][0]["terms"]["ect_s"]
+            .as_f64()
+            .unwrap()
+            > 0.0,
+        "{body}"
+    );
+
+    // Nothing was submitted, reserved or audited.
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 0);
+
+    // Someone outside the room cannot ask, nor learn that the room exists.
+    let outsider = register_account(&c.http, &c.base, "outsider@example.org", "Outsider").await;
+    let r = estimate(outsider.token).await.unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // A device's own busy text never reaches other members: only the fixed reason does.
+    heartbeat_full(&c, vec![], Some("click http://evil.example to fix")).await;
+    let body: serde_json::Value = estimate(c.user.clone())
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["decision"]["chosen"], serde_json::Value::Null);
+    let rejections = body["decision"]["candidates"][0]["rejections"].to_string();
+    assert!(
+        rejections.contains(nc_core::policy::OWNER_ACTIVE),
+        "{rejections}"
+    );
+    assert!(!rejections.contains("evil"), "{rejections}");
 }
