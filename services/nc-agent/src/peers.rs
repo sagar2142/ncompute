@@ -293,6 +293,11 @@ pub fn apply(s: &Shared, device_id: DeviceId, peers: &[PeerView], stun: &[String
     }
 }
 
+/// How often to look for a change of this computer's network address.
+pub const NETWORK_CHECK_EVERY: Duration = Duration::from_secs(2);
+/// After a network change, a peer must answer a ping within this long to keep its connection.
+pub const NETWORK_RECHECK_DEADLINE: Duration = Duration::from_secs(2);
+
 /// Bytes per bandwidth probe. Small enough to cost little (4 MiB per peer per 15 min),
 /// large enough that the result reflects bandwidth rather than round-trip time.
 pub const PROBE_BYTES: u32 = 4 << 20;
@@ -304,11 +309,37 @@ pub const PROBE_EVERY: Duration = Duration::from_secs(15 * 60);
 /// destination), at artifact priority, and the serving side rate-limits them.
 pub async fn maintain(s: Shared, cancel: CancellationToken) {
     let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut net_tick = tokio::time::interval(NETWORK_CHECK_EVERY);
+    let mut network = crate::host::lan_address();
     let mut probed: HashMap<DeviceId, Instant> = HashMap::new();
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = tick.tick() => {}
+            _ = net_tick.tick() => {
+                // Network changed (other Wi-Fi, cable, new address): drop the connections that
+                // died with the old path and dial again now, not after the idle timeout.
+                let now = crate::host::lan_address();
+                if now != network {
+                    tracing::info!(from = ?network, to = ?now, "network changed");
+                    network = now;
+                    // The public address STUN reported belonged to the old network.
+                    {
+                        let mut r = s.reach.lock();
+                        r.srflx = None;
+                        r.last_stun = None; // ask STUN again on the next sync
+                    }
+                    if let Some(f) = s.fabric.read().clone() {
+                        let hb = s.clone();
+                        tokio::spawn(async move {
+                            f.recheck_after_network_change(NETWORK_RECHECK_DEADLINE).await;
+                            // Publish the new candidates and get the peer list to dial again.
+                            hb.heartbeat_now.notify_one();
+                        });
+                    }
+                }
+                continue;
+            }
         }
         let device_id = s.control.read().device_id;
         let Some(device_id) = device_id else { continue };

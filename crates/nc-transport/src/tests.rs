@@ -494,3 +494,32 @@ fn key_exchange_is_post_quantum_hybrid_with_a_classical_fallback() {
     let group = handshake(tls::pinned_https_client(&fp.0).unwrap(), old_server).unwrap();
     assert_eq!(group, Some(NamedGroup::X25519));
 }
+
+#[tokio::test]
+async fn network_change_closes_only_connections_that_stopped_answering() {
+    let (a, b) = pair();
+    a.fabric.set_peers(std::slice::from_ref(&b.info));
+    b.fabric.set_peers(std::slice::from_ref(&a.info));
+    a.fabric.spawn_accept(Arc::new(RefuseHandler));
+    b.fabric.spawn_accept(Arc::new(RefuseHandler));
+    a.fabric.connect(&b.info).await.unwrap();
+    let peer = b.info.device_id;
+
+    // The peer still answers: the connection is kept.
+    let closed = a
+        .fabric
+        .recheck_after_network_change(Duration::from_secs(2))
+        .await;
+    assert!(closed.is_empty());
+    assert!(a.fabric.is_connected(peer));
+
+    // No answer within the deadline (a path that died with the old network): closed now,
+    // instead of after the 30 s idle timeout, so the next sync dials again.
+    let closed = a.fabric.recheck_after_network_change(Duration::ZERO).await;
+    assert_eq!(closed, vec![peer]);
+    assert!(!a.fabric.is_connected(peer));
+
+    // Dialing again works straight away.
+    a.fabric.connect(&b.info).await.unwrap();
+    a.fabric.ping(peer).await.unwrap();
+}

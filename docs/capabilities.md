@@ -105,6 +105,7 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Ciphertext relay fallback (`nc-relay`, signed per-pair tickets, end-to-end pinned TLS, per-session rate cap) | ✅ (live agents relay-only: migration bitwise identical) |
 | Relay anti-reflection: per-source-IP and global reply limits on the STUN/allocation port | ✅ (threat T13b) |
 | Relayed connection upgraded to a direct path when one appears (retried every 60 s; old path closed after 20 s) | ✅ loopback-verified; across real NATs needs Device B |
+| Fast recovery after a network change (other Wi-Fi, cable, new address): detected within 2 s, peers pinged with a 2 s deadline, only dead connections closed and dialed again, STUN re-queried | ✅ loopback-verified (closing and redial); a real Wi-Fi↔Ethernet switch not yet measured |
 | Network monitor: heartbeat RTT (EWMA, p50/p95/p99), RFC 3550 jitter, QUIC path RTT/loss/cwnd, transfer throughput, reconnects | ✅ |
 | Relay overhead measurement | ✅ loopback: RTT 1.3 → 2.0 ms, throughput −15–25% (debug builds); WAN not yet measured |
 | Sandboxed CPU workloads (Docker; WSL2 VM boundary on Windows): non-root, read-only root, cap-drop ALL, no-new-privileges, no network by default, workspace-only mounts | ✅ (verified from inside the container) |

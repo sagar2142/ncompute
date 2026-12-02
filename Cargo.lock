@@ -3720,6 +3720,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "futures",
  "nc-core",
  "nc-identity",
  "nc-proto",

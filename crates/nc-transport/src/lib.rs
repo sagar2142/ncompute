@@ -554,6 +554,46 @@ impl Fabric {
         }
     }
 
+    /// After this computer's network changed (another Wi-Fi, a cable plugged in, a new
+    /// address): ping every connected peer with a short deadline and close the connections
+    /// that no longer answer, so they are dialed again at once instead of after the idle
+    /// timeout. Connections that still answer keep running, transfers included.
+    /// Returns the peers whose connection was closed.
+    pub async fn recheck_after_network_change(&self, deadline: Duration) -> Vec<DeviceId> {
+        let live: Vec<(DeviceId, quinn::Connection)> = self
+            .peers
+            .read()
+            .iter()
+            .filter_map(|(id, p)| {
+                p.conn
+                    .as_ref()
+                    .filter(|c| c.close_reason().is_none())
+                    .map(|c| (*id, c.clone()))
+            })
+            .collect();
+        let checks = live.into_iter().map(|(id, conn)| async move {
+            let ok = matches!(
+                tokio::time::timeout(deadline, self.ping(id)).await,
+                Ok(Ok(_))
+            );
+            (id, conn, ok)
+        });
+        let mut closed = Vec::new();
+        for (id, conn, ok) in futures::future::join_all(checks).await {
+            if !ok {
+                conn.close(quinn::VarInt::from_u32(0), b"network changed");
+                closed.push(id);
+            }
+        }
+        if !closed.is_empty() {
+            tracing::info!(
+                peers = closed.len(),
+                "closed peer connections that stopped answering after a network change"
+            );
+        }
+        closed
+    }
+
     /// Record a completed transfer for throughput estimation.
     pub fn record_transfer(&self, peer: DeviceId, bytes: u64, elapsed: Duration) {
         if let Some(p) = self.peers.write().get_mut(&peer) {
