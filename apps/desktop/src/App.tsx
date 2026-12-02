@@ -24,21 +24,33 @@ import { Workloads } from "./pages/Workloads";
 
 type PageId = "home" | "hardware" | "sharing" | "engine" | "rooms" | "devices" | "capacity" | "workloads" | "migration" | "performance" | "account" | "security" | "about";
 
-const NAV: { id: PageId; label: string; icon: (size: number) => ReactNode; group: string }[] = [
-  { id: "home", label: "Home", icon: (s) => <Icon.Home size={s} />, group: "" },
-  { id: "hardware", label: "Hardware", icon: (s) => <Icon.Chip size={s} />, group: "This computer" },
-  { id: "sharing", label: "Resource sharing", icon: (s) => <Icon.Sliders size={s} />, group: "This computer" },
-  { id: "engine", label: "Engine", icon: (s) => <Icon.Engine size={s} />, group: "This computer" },
-  { id: "rooms", label: "Groups", icon: (s) => <Icon.Group size={s} />, group: "Group" },
-  { id: "devices", label: "Devices", icon: (s) => <Icon.Devices size={s} />, group: "Group" },
-  { id: "capacity", label: "Capacity", icon: (s) => <Icon.Chart size={s} />, group: "Group" },
-  { id: "workloads", label: "Jobs", icon: (s) => <Icon.Jobs size={s} />, group: "Work" },
-  { id: "migration", label: "Migration", icon: (s) => <Icon.Move size={s} />, group: "Work" },
-  { id: "performance", label: "Performance", icon: (s) => <Icon.Bolt size={s} />, group: "Insights" },
-  { id: "account", label: "Account", icon: (s) => <Icon.User size={s} />, group: "Settings" },
-  { id: "security", label: "Security", icon: (s) => <Icon.Shield size={s} />, group: "Settings" },
-  { id: "about", label: "About & updates", icon: (s) => <Icon.Info size={s} />, group: "Settings" },
+type SectionId = "home" | "run" | "group" | "pc" | "settings";
+
+/**
+ * Task-first navigation (ADR-0010, update 2026-12-02): five sections in the sidebar, each with its pages as tabs.
+ * Page ids stay the routing unit, so `go("devices/<id>")` and stored hashes keep working.
+ */
+const SECTIONS: { id: SectionId; label: string; hint: string; icon: (size: number) => ReactNode; pages: { id: PageId; label: string }[] }[] = [
+  { id: "home", label: "Home", hint: "What is happening now", icon: (s) => <Icon.Home size={s} />, pages: [{ id: "home", label: "Overview" }] },
+  {
+    id: "run", label: "Run jobs", hint: "Start, follow and revisit work", icon: (s) => <Icon.Play size={s} />,
+    pages: [{ id: "workloads", label: "Jobs" }, { id: "migration", label: "Move a job" }],
+  },
+  {
+    id: "group", label: "My group", hint: "Computers and people you share with", icon: (s) => <Icon.Group size={s} />,
+    pages: [{ id: "devices", label: "Computers" }, { id: "rooms", label: "Groups & invites" }, { id: "capacity", label: "Capacity" }],
+  },
+  {
+    id: "pc", label: "This PC", hint: "What this computer shares and how it is doing", icon: (s) => <Icon.Monitor size={s} />,
+    pages: [{ id: "sharing", label: "Sharing" }, { id: "hardware", label: "Hardware" }, { id: "engine", label: "Engine" }, { id: "performance", label: "Performance" }],
+  },
+  {
+    id: "settings", label: "Settings", hint: "Account, security and updates", icon: (s) => <Icon.Settings size={s} />,
+    pages: [{ id: "account", label: "Account" }, { id: "security", label: "Security" }, { id: "about", label: "About & updates" }],
+  },
 ];
+const sectionOf = (p: PageId) => SECTIONS.find((s) => s.pages.some((x) => x.id === p))!;
+const ALL_PAGES = SECTIONS.flatMap((s) => s.pages.map((p) => p.id));
 const LEGACY: Record<string, PageId> = { dashboard: "capacity" };
 
 function Logo({ compact }: { compact?: boolean }) {
@@ -96,7 +108,7 @@ function initialPage(): PageId {
     if (!v) return null;
     const head = v.split("/")[0]!;
     const p = (LEGACY[head] ?? head) as PageId;
-    return NAV.some((n) => n.id === p) ? p : null;
+    return ALL_PAGES.includes(p) ? p : null;
   };
   try {
     return pick(window.location.hash.slice(1)) ?? pick(localStorage.getItem("nc-page")) ?? "home";
@@ -107,6 +119,15 @@ function initialPage(): PageId {
 
 function Shell() {
   const [page, setPage] = useState<PageId>(initialPage);
+  // Each section reopens on the tab last used in it.
+  const [lastIn, setLastIn] = useState<Partial<Record<SectionId, PageId>>>(() => {
+    try {
+      const v = JSON.parse(localStorage.getItem("nc-last-tab") ?? "{}") as Partial<Record<SectionId, PageId>>;
+      return Object.fromEntries(Object.entries(v).filter(([, p]) => ALL_PAGES.includes(p as PageId)));
+    } catch {
+      return {};
+    }
+  });
   // Bumped on every navigation so a page opened again (e.g. another computer) remounts.
   const [visit, setVisit] = useState(0);
   const [theme, setTheme] = useTheme();
@@ -134,6 +155,15 @@ function Shell() {
     window.history.replaceState(null, "", detail ? `#${id}/${detail}` : `#${id}`);
     setPage(id);
     setVisit((v) => v + 1);
+    setLastIn((prev) => {
+      const next = { ...prev, [sectionOf(id).id]: id };
+      try {
+        localStorage.setItem("nc-last-tab", JSON.stringify(next));
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
     if (narrow) setPinnedOpen(false);
     try {
       localStorage.setItem("nc-page", id);
@@ -167,7 +197,7 @@ function Shell() {
   );
   if (!cp.signed_in_as) return <><ReconnectScreen onDone={() => go("home")} onHost={() => setHosting(true)} />{trayFeedback}</>;
 
-  let groupShown: string | null = null;
+  const section = sectionOf(page);
   return (
     <div className="grid h-full grid-cols-[auto_minmax(0,1fr)] overflow-hidden">
       <aside className={cx("flex h-full min-h-0 flex-col bg-side text-side-ink transition-[width] duration-200", collapsed ? "w-[64px]" : "w-[236px]")}>
@@ -179,30 +209,39 @@ function Shell() {
             </button>
           )}
         </div>
-        <nav className={cx("min-h-0 flex-1 overflow-y-auto overflow-x-hidden pb-3", collapsed ? "px-2" : "px-3")}>
-          {NAV.map((n) => {
-            const header = n.group !== groupShown ? n.group : null;
-            groupShown = n.group;
-            const active = page === n.id;
+        <div className={cx("shrink-0 pb-2 pt-1", collapsed ? "px-2" : "px-3")}>
+          <button
+            onClick={() => go("workloads")}
+            title={collapsed ? "Run a job" : undefined}
+            className={cx(
+              "flex w-full items-center justify-center rounded-[6px] bg-accent text-[13px] font-medium text-accent-fg transition-colors hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]",
+              collapsed ? "h-10" : "h-9 gap-2",
+            )}
+          >
+            <Icon.Play size={collapsed ? 16 : 13} />
+            {!collapsed && "Run a job"}
+          </button>
+        </div>
+        <nav aria-label="Sections" className={cx("min-h-0 flex-1 overflow-y-auto overflow-x-hidden pb-3 pt-2", collapsed ? "px-2" : "px-3")}>
+          {SECTIONS.map((s) => {
+            const active = section.id === s.id;
             return (
-              <div key={n.id}>
-                {header && (collapsed ? <div className="mx-2 my-2 border-t border-white/10" /> : <div className="px-2.5 pb-1 pt-4 text-[10px] font-semibold uppercase tracking-[0.08em] text-side-muted">{header}</div>)}
-                <button
-                  onClick={() => go(n.id)}
-                  aria-current={active ? "page" : undefined}
-                  title={collapsed ? n.label : undefined}
-                  className={cx(
-                    "group relative flex w-full items-center rounded-[6px] text-left text-[13px] transition-colors",
-                    collapsed ? "h-10 justify-center" : "gap-2.5 px-2.5 py-[7px]",
-                    active ? "bg-side-2 font-medium text-side-ink" : "text-side-muted hover:bg-side-2/60 hover:text-side-ink",
-                  )}
-                >
-                  {active && <span className="absolute inset-y-1.5 left-0 w-[3px] rounded-[1px] bg-[var(--ok)]" aria-hidden />}
-                  <span className={active ? "text-[var(--ok)]" : "text-side-muted group-hover:text-side-ink"}>{n.icon(collapsed ? 18 : 16)}</span>
-                  {!collapsed && n.label}
-                  {n.id === "about" && <UpdateDot className={collapsed ? "absolute right-2 top-2" : "ml-auto"} />}
-                </button>
-              </div>
+              <button
+                key={s.id}
+                onClick={() => go(lastIn[s.id] ?? s.pages[0]!.id)}
+                aria-current={active ? "page" : undefined}
+                title={collapsed ? s.label : s.hint}
+                className={cx(
+                  "group relative mb-0.5 flex w-full items-center rounded-[6px] text-left text-[13px] transition-colors",
+                  collapsed ? "h-10 justify-center" : "gap-2.5 px-2.5 py-2",
+                  active ? "bg-side-2 font-medium text-side-ink" : "text-side-muted hover:bg-side-2/60 hover:text-side-ink",
+                )}
+              >
+                {active && <span className="absolute inset-y-1.5 left-0 w-[3px] rounded-[1px] bg-[var(--ok)]" aria-hidden />}
+                <span className={active ? "text-[var(--ok)]" : "text-side-muted group-hover:text-side-ink"}>{s.icon(collapsed ? 18 : 16)}</span>
+                {!collapsed && s.label}
+                {s.id === "settings" && <UpdateDot className={collapsed ? "absolute right-2 top-2" : "ml-auto"} />}
+              </button>
             );
           })}
         </nav>
@@ -261,7 +300,8 @@ function Shell() {
       </aside>
 
       <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
-        <TopBar health={latest?.health.overall ?? null} go={go} page={NAV.find((n) => n.id === page)!} />
+        <TopBar health={latest?.health.overall ?? null} go={go} section={section.label} tab={section.pages.length > 1 ? section.pages.find((p) => p.id === page)!.label : null} />
+        {section.pages.length > 1 && <SectionTabs pages={section.pages} page={page} go={go} />}
         <main className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden [scrollbar-gutter:stable]">
           {page === "home" && <Home go={go} />}
           {page === "capacity" && <Dashboard go={go} />}
@@ -286,8 +326,48 @@ function Shell() {
   );
 }
 
+/** The pages of the current section, as tabs under the top bar (arrow keys move between them). */
+function SectionTabs({ pages, page, go }: { pages: { id: PageId; label: string }[]; page: PageId; go: (p: string) => void }) {
+  const move = (dir: number) => {
+    const i = pages.findIndex((p) => p.id === page);
+    const next = pages[(i + dir + pages.length) % pages.length]!;
+    go(next.id);
+    requestAnimationFrame(() => document.getElementById(`tab-${next.id}`)?.focus());
+  };
+  return (
+    <div className="shrink-0 border-b border-line bg-bg px-6">
+      <div role="tablist" aria-label="Pages in this section" className="mx-auto flex max-w-[1200px] gap-1 overflow-x-auto px-2"
+        onKeyDown={(e) => {
+          if (e.key === "ArrowRight") { e.preventDefault(); move(1); }
+          if (e.key === "ArrowLeft") { e.preventDefault(); move(-1); }
+        }}>
+        {pages.map((p) => {
+          const active = p.id === page;
+          return (
+            <button
+              key={p.id}
+              id={`tab-${p.id}`}
+              role="tab"
+              aria-selected={active}
+              tabIndex={active ? 0 : -1}
+              onClick={() => go(p.id)}
+              className={cx(
+                "relative h-10 whitespace-nowrap px-3 text-[13px] transition-colors",
+                active ? "font-medium text-ink" : "text-ink-2 hover:text-ink",
+              )}
+            >
+              {p.label}
+              {active && <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-[1px] bg-accent" aria-hidden />}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 /** Always visible: where you are, health, the sharing switch, the emergency stop, the account. */
-function TopBar({ health, go, page }: { health: Parameters<typeof StatusBadge>[0]["state"]; go: (p: string) => void; page: (typeof NAV)[number] }) {
+function TopBar({ health, go, section, tab }: { health: Parameters<typeof StatusBadge>[0]["state"]; go: (p: string) => void; section: string; tab: string | null }) {
   const { status, refreshStatus } = useAgent();
   const { name, email } = useAccountName();
   const policy = usePoll(() => api.sharing(), 4000);
@@ -310,9 +390,9 @@ function TopBar({ health, go, page }: { health: Parameters<typeof StatusBadge>[0
   return (
     <header className="z-20 flex h-14 shrink-0 items-center justify-between gap-4 border-b border-line bg-bg px-6">
       <div className="flex min-w-0 items-center gap-2 text-[13px]">
-        {page.group && <span className="hidden truncate text-ink-3 sm:inline">{page.group}</span>}
-        {page.group && <Icon.ChevronRight size={12} />}
-        <span className="truncate font-medium text-ink">{page.label}</span>
+        <span className={cx("truncate", tab ? "hidden text-ink-3 sm:inline" : "font-medium text-ink")}>{section}</span>
+        {tab && <Icon.ChevronRight size={12} />}
+        {tab && <span className="truncate font-medium text-ink">{tab}</span>}
       </div>
       <div className="flex shrink-0 items-center gap-3">
         <span className="hidden text-xs text-ink-2 lg:inline">{status?.device_name}</span>

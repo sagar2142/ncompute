@@ -121,7 +121,7 @@ export function Devices({ go }: { go: (p: string) => void }) {
   const gpus = online.reduce((n, d) => n + (d.capacity?.gpus.filter((g) => g.shared).length ?? 0), 0);
 
   return (
-    <Page title="Devices" subtitle="Computers and headless workers in your groups, with their live conditions." actions={<Button onClick={() => go("rooms")}><Icon.Link size={15} /> Invite a device</Button>}>
+    <Page title="Computers" subtitle="Computers and headless workers in your groups, with their live conditions." actions={<Button onClick={() => go("rooms")}><Icon.Link size={15} /> Invite a device</Button>}>
       {!signedIn ? (
         <Empty title="Sign in to see your group's devices" />
       ) : devices.error ? (

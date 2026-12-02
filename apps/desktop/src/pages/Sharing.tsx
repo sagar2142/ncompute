@@ -29,7 +29,7 @@ export function Sharing() {
     api.storage().then(setStore).catch(() => setStore(null));
   }, []);
 
-  if (!policy || !inventory) return <Page title="Resource sharing">
+  if (!policy || !inventory) return <Page title="Sharing">
     {msg?.tone === "error" ? <Notice tone="error">{msg.text}</Notice> : "Loading…"}
   </Page>;
   const dirty = JSON.stringify(policy) !== JSON.stringify(saved);
@@ -80,7 +80,7 @@ export function Sharing() {
 
   return (
     <Page
-      title="Resource sharing"
+      title="Sharing"
       subtitle="You decide what other members can use. Limits are enforced on this computer, even when it is offline."
       actions={
         <>

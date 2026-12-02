@@ -32,7 +32,7 @@ export function Migration({ go }: { go: (p: string) => void }) {
 
   if (!signedIn || !room) {
     return (
-      <Page title="Migration">
+      <Page title="Move a job">
         <Empty title="Join a group first" action={<button className="text-[13px] font-medium text-accent hover:underline" onClick={() => go("account")}>Account</button>} />
       </Page>
     );
@@ -41,7 +41,7 @@ export function Migration({ go }: { go: (p: string) => void }) {
 
   return (
     <Page
-      title="Migration"
+      title="Move a job"
       subtitle="Move a running, checkpoint-capable workload to another computer. It continues from its checkpoint: no restart from zero, and the source is fenced before the destination resumes."
     >
       <Card title="Running jobs that can migrate">

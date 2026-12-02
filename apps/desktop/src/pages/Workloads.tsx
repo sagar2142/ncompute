@@ -9,6 +9,8 @@ import { JobComposer } from "./JobComposer";
 import { JobRecipes } from "./JobRecipes";
 import { JobFilesPanel, PlanResults, ResultDownload } from "./JobWorkspaceDetail";
 import { Schedules } from "./Schedules";
+import { WaitingExplainer, waitingHeadline } from "../components/WaitingExplainer";
+import { explainReason } from "../lib/explain";
 
 const tools = [
   { id: "recipes", label: "Ready-to-run jobs" },
@@ -187,7 +189,12 @@ export function Workloads({ go }: { go: (p: string) => void }) {
                   </td>
                   <td className="px-4 py-2"><JobChip state={j.state} /></td>
                   <td className="px-4 py-2 text-ink-2">
-                    {j.waiting_reason && !TERMINAL.includes(j.state) ? <span className="text-xs">{j.waiting_reason}</span> : j.device_name ?? "—"}
+                    {j.waiting_reason && !TERMINAL.includes(j.state) ? (
+                      <span className="text-xs">
+                        {waitingHeadline(j.waiting_reason)}{" "}
+                        <button type="button" className="font-medium text-accent hover:underline" onClick={() => { setSelected(j.id); setParent(null); }}>Why?</button>
+                      </span>
+                    ) : j.device_name ?? "—"}
                   </td>
                   <td className="w-[180px] px-4 py-2">{j.progress ? <ProgressBar fraction={j.progress.fraction} /> : <span className="text-xs text-ink-3">—</span>}</td>
                   <td className="num px-4 py-2 text-right text-ink-2">{j.epoch}</td>
@@ -213,6 +220,8 @@ function JobDetail({ job, onChanged, onRerun, onStage }: { job: JobView; onChang
   const [err, setErr] = useState<string | null>(null);
   const d = job.decision;
   return (
+    <>
+    {job.waiting_reason && !TERMINAL.includes(job.state) && <WaitingExplainer reason={job.waiting_reason} />}
     <Grid cols={2}>
       <Card
         title={<span>{job.name} <span className="ml-1 font-mono text-xs font-normal text-ink-3">{job.id}</span></span>}
@@ -327,7 +336,7 @@ function JobDetail({ job, onChanged, onRerun, onStage }: { job: JobView; onChang
                     <td className="py-1.5 text-ink-2">
                       {c.eligible && c.terms
                         ? `startup ${c.terms.startup_s.toFixed(0)} s + compute ${c.terms.compute_s.toFixed(0)} s; penalties: load ${c.terms.utilization_penalty.toFixed(2)}, thermal ${c.terms.thermal_penalty.toFixed(2)}, reliability ${c.terms.reliability_penalty.toFixed(2)}, sensors ${c.terms.confidence_penalty.toFixed(2)}`
-                        : c.rejections.join("; ")}
+                        : c.rejections.map((r) => explainReason(r).text).join("; ")}
                     </td>
                   </tr>
                 ))}
@@ -337,5 +346,6 @@ function JobDetail({ job, onChanged, onRerun, onStage }: { job: JobView; onChang
         )}
       </Card>
     </Grid>
+    </>
   );
 }

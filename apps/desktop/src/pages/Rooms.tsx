@@ -32,7 +32,7 @@ export function Rooms({ go }: { go: (p: string) => void }) {
 
   if (!signedIn) {
     return (
-      <Page title="Groups">
+      <Page title="Groups & invites">
         <Empty title="Sign in to use groups" action={<button className="text-[13px] font-medium text-accent hover:underline" onClick={() => go("account")}>Account</button>}>
           A compute room is a private cluster: its members can submit work to the computers that owners chose to share into it.
         </Empty>
@@ -41,7 +41,7 @@ export function Rooms({ go }: { go: (p: string) => void }) {
   }
 
   return (
-    <Page title="Groups" subtitle="Private groups of computers. Members submit work; owners decide which of their computers each group may use.">
+    <Page title="Groups & invites" subtitle="Private groups of computers. Members submit work; owners decide which of their computers each group may use.">
       {msg && <Notice tone={msg.tone === "error" ? "error" : "info"}>{msg.text}</Notice>}
       <Grid cols={2}><GroupHealth rooms={rooms.data ?? []} onEngine={() => go("engine")} />{status?.control_plane.local_host && <GroupBackup />}</Grid>
       <Grid cols={2}>
