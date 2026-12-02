@@ -27,7 +27,7 @@ in [docs/capabilities.md](docs/capabilities.md). Phase status is in [docs/roadma
 
 In first-run setup, choose **Host a group**, enter a group name and your name, and copy the join code. Use **Join a group** on other computers on the same local network. Paste the code and enter your name to join. If Windows prompts for network access, allow it on private networks. The host can create another code from **Groups** or the Ncompute system tray menu.
 
-On the host, open **About & updates → System tray** and turn on **Keep Ncompute running when I close the window**. Closing the window then leaves the group online. The tray menu can reopen the window, generate a join code, pause local sharing, or quit Ncompute. Quitting also stops the local host.
+On the host, open **Settings → About & updates → System tray** and turn on **Keep Ncompute running when I close the window**. Closing the window then leaves the group online. The tray menu can reopen the window, generate a join code, pause local sharing, or quit Ncompute. Quitting also stops the local host.
 
 The Windows installer includes the control plane and PostgreSQL runtime. The host's group data and TLS identity stay in the agent data directory, so the group comes back when the host reopens Ncompute.
 
@@ -35,7 +35,7 @@ The installer includes the Python environment for CPU jobs and the egress proxy 
 
 ### Connect Linux devices
 
-Use the [Linux worker kit](docs/runbooks/linux-worker.md) to add CPU cores and RAM from 64-bit ARM or x86 Linux devices, including headless servers and Raspberry Pi boards. In the desktop app choose **Groups → Invite a device → Linux worker**, then paste the join code on the Linux device. The device can stay online as a user service.
+Use the [Linux worker kit](docs/runbooks/linux-worker.md) to add CPU cores and RAM from 64-bit ARM or x86 Linux devices, including headless servers and Raspberry Pi boards. In the desktop app choose **My group → Groups & invites → Invite a device → Linux worker**, then paste the join code on the Linux device. The device can stay online as a user service.
 
 ## Run and revisit jobs
 
@@ -48,18 +48,18 @@ Project snapshots and per-run outputs each support up to 512 files and 8 MiB tot
 
 ### Ready-to-run jobs and workflows
 
-- **Jobs → Ready-to-run jobs** runs a CSV summary or image resize after you review the input files. Open the completed job to download the output.
-- **Jobs → Dataset library** shares up to 512 files and 2 GiB per version and up to 8 GiB of versions per group. A paused upload can resume after you reselect the same inputs. The host reuses identical 2 MiB chunks. **Use in a job** mounts the selected version read-only under `/nc/in/project`.
-- **Jobs → Schedules & workflows** runs completed job definitions again, once or on an interval. A workflow can run up to six steps. Each following step uses an inline Python job and can read its predecessor's saved files under `/nc/in/project/previous`. Missed starts are shown for manual catch-up.
-- **Groups → Group health** shows host reachability, the local engine, and connected computers. On the Join screen, **Check group connection** verifies the host before using the code.
-- **Groups → Group backup** exports an encrypted copy of group membership, device registrations, and the host's identity. Stop the old host before moving a group. On a fresh installation choose **Restore a group** in setup and share a fresh join code afterward. Keep job outputs, datasets, schedules, and checkpoints separately.
+- **Run jobs → Ready-to-run jobs** runs a CSV summary or image resize after you review the input files. Open the completed job to download the output.
+- **Run jobs → Dataset library** shares up to 512 files and 2 GiB per version and up to 8 GiB of versions per group. A paused upload can resume after you reselect the same inputs. The host reuses identical 2 MiB chunks. **Use in a job** mounts the selected version read-only under `/nc/in/project`.
+- **Run jobs → Schedules & workflows** runs completed job definitions again, once or on an interval. A workflow can run up to six steps. Each following step uses an inline Python job and can read its predecessor's saved files under `/nc/in/project/previous`. Missed starts are shown for manual catch-up.
+- **My group → Groups & invites → Group health** shows host reachability, the local engine, and connected computers. On the Join screen, **Check group connection** verifies the host before using the code.
+- **My group → Groups & invites → Group backup** exports an encrypted copy of group membership, device registrations, and the host's identity. Stop the old host before moving a group. On a fresh installation choose **Restore a group** in setup and share a fresh join code afterward. Keep job outputs, datasets, schedules, and checkpoints separately.
 
 ### GPU jobs and multi-PC training
 
-1. On a computer with an NVIDIA Turing GPU or newer and a driver that supports CUDA 13.0, turn on GPU sharing under **Resource sharing**. Download all PyTorch archive parts to the same folder. Open **Engine → Import PyTorch archive** and select the file ending in `.tar.001`. The engine also accepts the complete `.tar` if you have it. Other eligible computers can acquire the verified environment from the computer that imported it.
-2. Open **Jobs → Custom job** and select **PyTorch · NVIDIA GPU**. Set the memory needed by one worker. Try the inline example or choose a Python project. **Experiment sweep** runs independent PyTorch trials and **Batch job** runs independent inputs. A batch path prefix can select the data files while keeping model weights and other dataset files available.
+1. On a computer with an NVIDIA Turing GPU or newer and a driver that supports CUDA 13.0, turn on GPU sharing under **This PC → Sharing**. Download all PyTorch archive parts to the same folder. Open **This PC → Engine → Import PyTorch archive** and select the file ending in `.tar.001`. The engine also accepts the complete `.tar` if you have it. Other eligible computers can acquire the verified environment from the computer that imported it.
+2. Open **Run jobs → Custom job** and select **PyTorch · NVIDIA GPU**. Set the memory needed by one worker. Try the inline example or choose a Python project. **Experiment sweep** runs independent PyTorch trials and **Batch job** runs independent inputs. A batch path prefix can select the data files while keeping model weights and other dataset files available.
 3. Choose **Multi-PC training** to run a synchronous optimizer update across at least two NVIDIA workers. Select the computers and number of rounds. Each worker calculates gradients on its shard. The first selected computer combines them and stores the model and optimizer state for the next round. Training scripts can use `ncompute.training.run_round`; see the inline example for the expected loss function.
-4. Follow a training run under **Schedules & workflows**. Open a completed round, expand the `training-state` shared artifact under **Run files**, and download `model.pt` or `state.pt`. **Retry round** resumes with the last completed round's model and optimizer state when its artifact is available.
+4. Follow a training run under **Run jobs → Schedules & workflows**. Open a completed round, expand the `training-state` shared artifact under **Run files**, and download `model.pt` or `state.pt`. **Retry round** resumes with the last completed round's model and optimizer state when its artifact is available.
 
 Use `ncompute.objects.output_dir(name)` for artifacts larger than the ordinary output-file limit. In parallel jobs, use a distinct artifact name per trial or shard. Workers keep a verified chunk cache for datasets and retrieve model artifacts from the group devices holding them.
 
@@ -95,7 +95,7 @@ npm run -w apps/desktop tauri dev                         # desktop app
 
 For a browser-only development preview connected to the local agent, set `NC_DEV_AGENT_BRIDGE_TOKEN` to a random token before starting Vite. Open `http://127.0.0.1:5173/#agent-token=YOUR_TOKEN` in the same browser tab. The preview removes the token from the address bar and keeps it in that tab's session. Tauri uses its existing desktop connection.
 
-In the app, open **Security**, then sign in (or create an account) against `http://127.0.0.1:47700`. This computer
+In the app, open **Settings → Security**, then sign in (or create an account) against `http://127.0.0.1:47700`. This computer
 registers itself. Plain `http://` is accepted only for localhost; any other control plane must use `https://`.
 
 To run a second agent on the same machine (to test multi-device features):
@@ -107,7 +107,7 @@ cargo run -p nc-agent -- --data-dir C:\dev\ncompute-agent-b --api-port 47611 `
 ```
 
 Sign each agent in (agent B with a second account), share both into one compute room, and they connect to each
-other directly over pinned mutual-TLS QUIC. The **Dashboard → Network** card shows the measured link.
+other directly over pinned mutual-TLS QUIC. The **My group → Capacity → Network** card shows the measured link.
 
 ## Checks
 

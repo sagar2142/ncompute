@@ -35,7 +35,7 @@ Set-ExecutionPolicy -Scope Process Bypass -Force
 For an optional NVIDIA runtime release, run `scripts/build-ai-runtime.ps1 -ReleaseParts`
 before packaging the installer so its image lock contains the matching checksum. Attach all
 numbered `.tar.001`, `.tar.002`, and subsequent parts to the same release. Users download them
-to one folder and select the first part under **Engine → Import PyTorch archive**.
+to one folder and select the first part under **This PC → Engine → Import PyTorch archive**.
 
 What users see: an **Update to 0.1.5** button in the top bar. One click: the app downloads the
 update, checks your signature, moves running jobs to other computers, installs and reopens

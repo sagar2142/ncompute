@@ -30,7 +30,7 @@ number of device pairs expected to be relayed at once.
 
 1. STUN to the relay on start and every 5 minutes; advertise the mapped address.
 2. Try direct candidates (with hole punching).
-3. After 8 s without a connection, if the owner allows relaying (Resource sharing → Network),
+3. After 8 s without a connection, if the owner allows relaying (This PC → Sharing → Network),
    use the relay ticket from the last heartbeat. Tickets are valid for 1 hour and renewed
    with every heartbeat.
 
