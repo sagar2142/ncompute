@@ -13,6 +13,9 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 - Get a desktop notification when a job you submitted finishes, fails or is cancelled.
 - See where a job would run and about how long it takes before you submit it.
 - See group hosts on your local network, and join a host whose address changed with your existing join code.
+- Post-quantum protection: connections between computers and to the group host use the hybrid X25519MLKEM768 key
+  exchange, so recorded traffic stays private against future quantum computers. Older versions still connect.
+- Peer connections recover within seconds after a network change (another Wi-Fi, a cable, a new address).
 - Run reviewed Python project folders. Each run keeps a group-scoped snapshot and downloadable outputs.
 - Run image or CSV batches with independent retries. Compare experiment sweep results by parameter combination.
 - Browse job history, download files and log tails, and rerun with editable settings and saved inputs.
