@@ -397,7 +397,7 @@ async fn relayed_peer_upgrades_to_a_direct_path() {
 fn handshake(
     client: rustls::ClientConfig,
     server: rustls::ServerConfig,
-) -> Result<(), rustls::Error> {
+) -> Result<Option<rustls::NamedGroup>, rustls::Error> {
     use rustls::pki_types::ServerName;
     let mut c = rustls::ClientConnection::new(
         Arc::new(client),
@@ -424,7 +424,7 @@ fn handshake(
         }
         c.process_new_packets()?;
         if !c.is_handshaking() && !s.is_handshaking() {
-            return Ok(());
+            return Ok(c.negotiated_key_exchange_group().map(|g| g.name()));
         }
     }
     Err(rustls::Error::General("handshake did not finish".into()))
@@ -454,4 +454,43 @@ fn pinned_https_accepts_only_the_pinned_control_plane_key() {
     // A pin must be 16..=32 bytes.
     assert!(tls::pinned_https_client(&fp.0[..8]).is_err());
     assert!(handshake(tls::denying_https_client(), server()).is_err());
+}
+
+#[test]
+fn key_exchange_is_post_quantum_hybrid_with_a_classical_fallback() {
+    use rustls::NamedGroup;
+    assert_eq!(
+        tls::key_exchange_groups().first(),
+        Some(&NamedGroup::X25519MLKEM768),
+        "the hybrid group is preferred"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let cp = DeviceIdentity::load_or_create(dir.path(), "ncompute-control-plane").unwrap();
+    let fp = cp.fingerprint();
+
+    // This build on both sides: ML-KEM-768 + X25519.
+    let group = handshake(
+        tls::pinned_https_client(&fp.0).unwrap(),
+        tls::https_server_config(&cp).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
+
+    // An older build (ring, classical groups only) still connects, over X25519.
+    let old_server = {
+        let cert = rustls::pki_types::CertificateDer::from(cp.cert_der().to_vec());
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cp.key_pkcs8_der().to_vec()),
+        );
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap()
+    };
+    let group = handshake(tls::pinned_https_client(&fp.0).unwrap(), old_server).unwrap();
+    assert_eq!(group, Some(NamedGroup::X25519));
 }

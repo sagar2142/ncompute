@@ -94,6 +94,7 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Capability | Status |
 |---|---|
 | QUIC peer fabric: one connection per peer pair, mutual TLS 1.3, pinned SPKI fingerprints, ALPN `nc/1` | ✅ |
+| Post-quantum hybrid key exchange (X25519MLKEM768) for peer QUIC and control-plane HTTPS; X25519 with older builds (ADR-0026) | ✅ |
 | Peer authorization from the control plane (only devices sharing a room); revocation closes live connections | ✅ (verified on live agents: within one heartbeat) |
 | Prioritized channels (control 100 … checkpoint 5), heartbeat datagrams | ✅ |
 | Length-delimited Protobuf framing with a pre-allocation size limit | ✅ |

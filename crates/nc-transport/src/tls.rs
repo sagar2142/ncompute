@@ -18,8 +18,20 @@ use std::sync::Arc;
 /// Fingerprint → device id for every peer we may talk to. Shared and hot-updatable.
 pub type PinSet = Arc<RwLock<HashMap<Fingerprint, DeviceId>>>;
 
+/// Every TLS connection Ncompute makes or accepts (peer QUIC and control-plane HTTPS).
+///
+/// aws-lc-rs with rustls' post-quantum preference: the TLS 1.3 key exchange is the hybrid
+/// X25519MLKEM768 (ML-KEM-768, FIPS 203, combined with X25519) whenever the other side offers
+/// it, so recorded traffic stays confidential even against a future quantum computer. Peers
+/// that do not offer it (older Ncompute builds) still agree on X25519. Signatures (the pinned
+/// ECDSA P-256 device keys) are unchanged (ADR-0026).
 pub(crate) fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// The key exchange groups offered, most preferred first (diagnostics and tests).
+pub fn key_exchange_groups() -> Vec<rustls::NamedGroup> {
+    provider().kx_groups.iter().map(|g| g.name()).collect()
 }
 
 fn fingerprint(cert: &CertificateDer<'_>) -> Result<Fingerprint, Error> {
@@ -204,7 +216,7 @@ fn https_client_with_verifier(pin: &[u8]) -> rustls::ClientConfig {
     let p = provider();
     rustls::ClientConfig::builder_with_provider(p.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("the ring provider supports TLS 1.3")
+        .expect("the aws-lc-rs provider supports TLS 1.3")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedPrefix {
             pin: pin.to_vec(),
