@@ -7,6 +7,7 @@
 //! Sampling cost is kept low by refreshing only CPU usage, memory, and the agent's own
 //! process. Full process enumeration is never done on the hot path.
 
+pub mod activity;
 #[cfg(target_os = "linux")]
 mod linux;
 mod nvml;

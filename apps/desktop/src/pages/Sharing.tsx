@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Button, Card, Field, Grid, inputClass, Notice, Page, Toggle } from "../components/ui";
+import { Button, Card, Field, Grid, inputClass, Notice, Page, Tag, Toggle } from "../components/ui";
 import { api, AgentError } from "../lib/api";
 import { bytes, GiB } from "../lib/format";
 import { useAgent } from "../lib/store";
@@ -109,6 +109,8 @@ export function Sharing() {
           </div>
         )}
       </Card>
+
+      <OwnerUseCard policy={policy} set={set} />
 
       <Grid cols={2}>
         <Card title="CPU & memory">
@@ -279,5 +281,47 @@ export function Sharing() {
         </Card>
       </Grid>
     </Page>
+  );
+}
+
+const IDLE_CHOICES: { value: string; label: string }[] = [
+  { value: "", label: "Share while I use it" },
+  { value: "2", label: "After 2 minutes away" },
+  { value: "5", label: "After 5 minutes away" },
+  { value: "15", label: "After 15 minutes away" },
+  { value: "30", label: "After 30 minutes away" },
+];
+
+/** Game mode and share-only-while-away: the owner's own use comes first. */
+function OwnerUseCard({ policy, set }: { policy: SharingPolicy; set: (f: (p: SharingPolicy) => void) => void }) {
+  const { status } = useAgent();
+  const busy = status?.owner_busy;
+  const a = policy.availability;
+  return (
+    <Card title="When you are using this computer" aside={busy ? <Tag tone="warn">Holding back now</Tag> : null}>
+      <div className="flex flex-col gap-4">
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <div className="text-[13px] text-ink">Game mode</div>
+            <div className="text-xs text-ink-2">
+              While a game, presentation or other full-screen app is open, no new shared work starts here. Shared work
+              already running moves to another computer from its checkpoint after about 30 seconds.
+            </div>
+          </div>
+          <Toggle label="Game mode" checked={a.pause_while_fullscreen ?? true} onChange={(v) => set((p) => (p.availability.pause_while_fullscreen = v))} />
+        </div>
+        <Field label="Share" hint="Away means no keyboard or mouse input. Headless computers without a screen always share.">
+          <select
+            className={inputClass}
+            value={a.idle_minutes == null ? "" : String(a.idle_minutes)}
+            onChange={(e) => set((p) => (p.availability.idle_minutes = e.target.value === "" ? null : +e.target.value))}
+          >
+            {IDLE_CHOICES.some((c) => c.value === String(a.idle_minutes ?? "")) ? null : <option value={String(a.idle_minutes)}>After {a.idle_minutes} minutes away</option>}
+            {IDLE_CHOICES.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
+          </select>
+        </Field>
+        {busy && <Notice tone="info">Shared work is held back right now: {busy === "owner is using this computer" ? "you are using this computer" : "a full-screen app is open"}. It resumes by itself.</Notice>}
+      </div>
+    </Card>
   );
 }

@@ -8,6 +8,10 @@
 //!   critical threshold within [`PREDICTED_CRITICAL_S`];
 //! - **low battery** (safety): the device runs on battery below the owner's floor, or the
 //!   owner does not allow work on battery at all;
+//! - **owner busy** (owner priority): game mode or share-only-while-away holds back shared
+//!   work because the owner is using the computer. It skips the benefit model and the budget
+//!   like a safety trigger, but must persist for [`CONFIRMATIONS`] evaluations so that a
+//!   quick switch to a full-screen window does not move anything;
 //! - **sustained throttling** (performance): a relevant subsystem has been THROTTLING for
 //!   at least the configured duration, and moving pays for itself by [`BENEFIT_MARGIN`].
 //! - **memory pressure** (safety): the device's memory has been WARM (≥ 90% used) for
@@ -56,6 +60,7 @@ pub const SPEED_EWMA_ALPHA: f64 = 0.3;
 pub enum Trigger {
     PredictedCritical,
     LowBattery,
+    OwnerBusy,
     MemoryPressure,
     SustainedThrottling,
     Imbalance,
@@ -66,6 +71,7 @@ impl Trigger {
         match self {
             Self::PredictedCritical => "predicted_critical",
             Self::LowBattery => "low_battery",
+            Self::OwnerBusy => "owner_busy",
             Self::MemoryPressure => "memory_pressure",
             Self::SustainedThrottling => "sustained_throttling",
             Self::Imbalance => "imbalance",
@@ -98,6 +104,8 @@ pub struct SourceObservation<'a> {
     pub battery_pct: Option<u8>,
     pub allow_on_battery: bool,
     pub min_battery_pct: u8,
+    /// Game mode / share-only-while-away reason the device reported, if any.
+    pub owner_busy: Option<&'a str>,
 }
 
 /// Subsystems that matter to a job: the CPU always (every workload needs it), plus the GPU
@@ -163,6 +171,14 @@ pub fn detect(
                 since: None,
             });
         }
+    }
+    if let Some(why) = obs.owner_busy {
+        return Some(Detected {
+            trigger: Trigger::OwnerBusy,
+            subsystem: "owner".into(),
+            detail: why.into(),
+            since: None,
+        });
     }
     if let Some(m) = obs.subsystems.iter().find(|d| {
         d.subsystem == "memory"
@@ -333,6 +349,12 @@ pub fn admissible(trigger: Trigger, g: &Guards) -> Result<(), String> {
     if g.device_busy {
         return Err("source or destination already has an active migration".into());
     }
+    if trigger == Trigger::OwnerBusy && g.confirmations < CONFIRMATIONS {
+        return Err(format!(
+            "waiting for confirmation ({}/{CONFIRMATIONS} evaluations)",
+            g.confirmations
+        ));
+    }
     if trigger.is_safety() {
         return Ok(());
     }
@@ -373,7 +395,41 @@ mod tests {
             battery_pct: None,
             allow_on_battery: true,
             min_battery_pct: 20,
+            owner_busy: None,
         }
+    }
+
+    #[test]
+    fn owner_busy_moves_work_after_confirmation_without_a_benefit_test() {
+        let now = Utc::now();
+        let subs = [digest("cpu", HealthState::Healthy, 600)];
+        let mut o = obs(&subs);
+        assert!(detect(&o, None, now, SUSTAIN).is_none());
+        o.owner_busy = Some(nc_core::policy::OWNER_FULLSCREEN);
+        let d = detect(&o, None, now, SUSTAIN).unwrap();
+        assert_eq!(d.trigger, Trigger::OwnerBusy);
+        assert!(
+            d.trigger.is_safety(),
+            "the owner's use outranks the benefit model"
+        );
+
+        let mut g = Guards {
+            cooldown_left_s: Some(100.0),
+            device_busy: false,
+            hourly_budget_left: 0,
+            confirmations: 1,
+        };
+        assert!(
+            admissible(Trigger::OwnerBusy, &g)
+                .unwrap_err()
+                .starts_with("waiting for confirmation")
+        );
+        g.confirmations = CONFIRMATIONS;
+        assert_eq!(
+            admissible(Trigger::OwnerBusy, &g),
+            Ok(()),
+            "cooldown and budget do not apply"
+        );
     }
 
     const SUSTAIN: Duration = Duration::from_secs(60);

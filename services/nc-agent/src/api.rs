@@ -275,6 +275,7 @@ async fn status(State(s): State<Shared>) -> ApiResult<StatusResponse> {
             }
         },
         fault_injection_enabled: s.fault_injection_enabled,
+        owner_busy: crate::control::owner_busy(&s).map(Into::into),
     }))
 }
 

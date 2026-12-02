@@ -31,6 +31,10 @@ pub struct StatusResponse {
     pub control_plane: ControlPlaneStatus,
     pub sandbox: SandboxStatus,
     pub fault_injection_enabled: bool,
+    /// Why shared work is held back by the owner's own use of this computer right now
+    /// (game mode, share-only-while-away). `None` = not held back.
+    #[serde(default)]
+    pub owner_busy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

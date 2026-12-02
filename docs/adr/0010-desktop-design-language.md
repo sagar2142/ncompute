@@ -47,3 +47,13 @@ health, the sharing switch and **Stop everything**. Navigation is grouped by *Th
   memory, graphics load, temperature and memory, power, what it shares, the network link to this computer) and a
   detail view with charts recorded while the app is open, per-part health, shared capacity, hardware, links and
   job environments.
+
+## Update 2026-12-02: task-first navigation
+- The sidebar holds five sections instead of thirteen pages: **Home**, **Run jobs** (Jobs, Move a job),
+  **My group** (Computers, Groups & invites, Capacity), **This PC** (Sharing, Hardware, Engine, Performance) and
+  **Settings** (Account, Security, About & updates). The pages of a section are tabs under the top bar; arrow keys
+  move between tabs. Each section reopens on the tab last used in it.
+- A primary **Run a job** action sits at the top of the sidebar.
+- Page ids are still the routing unit, so `#devices/<id>` and other deep links keep working.
+- Waiting jobs explain themselves in plain language, per computer, with who can unblock them (you, the
+  computer's owner, or nobody: it clears by itself). The scheduler's own words stay one click away.

@@ -17,6 +17,7 @@ const TRIGGER: Record<RebalanceDecisionView["trigger"], string> = {
   sustained_throttling: "Sustained throttling",
   predicted_critical: "Heading to critical",
   low_battery: "Low battery",
+  owner_busy: "Owner is using the computer",
   memory_pressure: "Memory pressure",
   imbalance: "Faster device available",
 };

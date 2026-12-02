@@ -157,6 +157,11 @@ pub struct TelemetrySummary {
     /// placement and migration cost). Direction: data flowing *from* `peer` *to* this device.
     #[serde(default)]
     pub links: Vec<LinkReport>,
+    /// Set while the owner's own use of the computer holds back shared work (game mode or
+    /// share-only-while-away): the reason, e.g. [`nc_core::policy::OWNER_FULLSCREEN`].
+    /// Older agents omit it, which never blocks placement.
+    #[serde(default)]
+    pub owner_busy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

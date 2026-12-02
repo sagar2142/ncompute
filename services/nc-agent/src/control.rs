@@ -988,6 +988,15 @@ async fn device_token(
     Ok(tok.token)
 }
 
+/// Why the owner's own use of this computer holds back shared work right now, if it does
+/// (game mode, share-only-while-away). Sampled on demand: two cheap system calls.
+pub fn owner_busy(s: &Shared) -> Option<&'static str> {
+    s.policy
+        .read()
+        .availability
+        .in_use_reason(&nc_telemetry::activity::sample())
+}
+
 fn summarize(s: &Shared) -> Option<DeviceHeartbeat> {
     let live = s.live.read();
     let l = live.as_ref()?;
@@ -1036,6 +1045,7 @@ fn summarize(s: &Shared) -> Option<DeviceHeartbeat> {
             subsystems: l.health.subsystems.iter().map(Into::into).collect(),
             cpu_perf_factor: cpu_perf_factor(sm),
             links: crate::peers::link_reports(s),
+            owner_busy: owner_busy(s).map(Into::into),
         },
         candidates: crate::peers::candidates(s),
         dropped_checkpoints: s.store.lock().dropped.iter().cloned().collect(),

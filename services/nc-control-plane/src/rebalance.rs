@@ -173,6 +173,7 @@ async fn pass(
             battery_pct: summary.battery_pct,
             allow_on_battery: pol.power.allow_on_battery,
             min_battery_pct: pol.power.min_battery_pct,
+            owner_busy: summary.owner_busy.as_deref(),
         };
         let now = Utc::now();
         let det = match policy::detect(&obs, j.gpu_index, now, s.config.rebalance.throttle_sustain)

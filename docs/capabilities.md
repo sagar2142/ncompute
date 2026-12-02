@@ -44,6 +44,8 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Five-layer capacity (physical/available/contributed/reserved/utilized) | ✅ |
 | Owner sharing policy (CPU, memory, per-GPU + VRAM + power cap, storage, thermal caps, battery, availability windows, image allow-list, network) | ✅ |
 | Policy is local-authoritative, persisted, versioned, audited | ✅ |
+| Game mode: no new shared work while a full-screen app runs; running work moves away after ~30 s (ADR-0024) | ✅ Windows (`SHQueryUserNotificationState`); Linux reports unknown and keeps sharing |
+| Share only while the owner is away (no keyboard/mouse input for N minutes) | ✅ Windows (`GetLastInputInfo`); off by default |
 | Reservation ledger that never over-reserves (property-tested) | ✅ |
 | Owner revocation evicts newest reservations first and stops their containers | ✅ (measured: container gone 0.4 s after the policy change) |
 | Emergency stop (works without the control plane) | ✅ |

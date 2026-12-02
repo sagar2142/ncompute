@@ -36,6 +36,7 @@ fn candidate(name: &str) -> Candidate {
         job_workspaces: true,
         image_cached: Some(true),
         on_battery: false,
+        owner_busy: None,
         link: None,
         holds_inputs: false,
         relative_speed: None,
@@ -113,6 +114,26 @@ fn filters_explain_every_rejection() {
     assert!(why("hot").contains("THROTTLING"));
     assert!(why("small").contains("cpu"));
     assert!(why("nodocker").contains("sandbox"));
+}
+
+#[test]
+fn game_mode_holds_back_new_work() {
+    let mut gaming = candidate("gaming");
+    gaming.owner_busy = Some(nc_core::policy::OWNER_FULLSCREEN.into());
+    let ok = candidate("ok");
+    let s = spec();
+    let d = place(&req(&s), &[gaming.clone(), ok.clone()]);
+    assert_eq!(d.chosen, Some(ok.device_id));
+    let rejected = d.candidates.iter().find(|c| c.name == "gaming").unwrap();
+    assert!(!rejected.eligible);
+    assert_eq!(
+        rejected.rejections,
+        vec![nc_core::policy::OWNER_FULLSCREEN.to_string()]
+    );
+
+    let d = place(&req(&s), &[gaming]);
+    assert_eq!(d.chosen, None);
+    assert!(d.summary.contains("game mode"), "{}", d.summary);
 }
 
 #[test]

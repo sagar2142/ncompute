@@ -48,6 +48,8 @@ impl Default for SharingPolicy {
             },
             availability: Availability {
                 windows: Vec::new(),
+                pause_while_fullscreen: true,
+                idle_minutes: None,
             },
             workloads: WorkloadPermissions {
                 allow_gpu: false,
@@ -115,6 +117,34 @@ pub struct PowerShare {
 pub struct Availability {
     /// Empty = always available (when `enabled`).
     pub windows: Vec<AvailabilityWindow>,
+    /// Game mode: no new shared work while a full-screen app (a game, a presentation, a
+    /// full-screen video) runs, and running shared work may move to another computer.
+    /// On by default, including for policies saved before the setting existed.
+    #[serde(default = "yes")]
+    pub pause_while_fullscreen: bool,
+    /// Share only after this many minutes without keyboard or mouse input. `None` = share
+    /// whether or not the owner is using the computer.
+    #[serde(default)]
+    pub idle_minutes: Option<u16>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Reason recorded when game mode holds back shared work.
+pub const OWNER_FULLSCREEN: &str = "owner is using a full-screen app (game mode)";
+/// Reason recorded when the owner shares only while away and is using the computer.
+pub const OWNER_ACTIVE: &str = "owner is using this computer";
+
+/// What the owner is doing on this computer right now. `None` = the platform cannot tell
+/// (e.g. a headless Linux worker), which never blocks sharing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerActivity {
+    /// A full-screen app or presentation mode is in the foreground.
+    pub fullscreen: Option<bool>,
+    /// Seconds since the last keyboard or mouse input in the owner's session.
+    pub idle_s: Option<u64>,
 }
 
 /// A weekly window in device-local time. `start_minute > end_minute` means the window
@@ -128,6 +158,17 @@ pub struct AvailabilityWindow {
 }
 
 impl Availability {
+    /// Why the owner's own use of the computer holds back shared work, if it does.
+    pub fn in_use_reason(&self, a: &OwnerActivity) -> Option<&'static str> {
+        if self.pause_while_fullscreen && a.fullscreen == Some(true) {
+            return Some(OWNER_FULLSCREEN);
+        }
+        match (self.idle_minutes, a.idle_s) {
+            (Some(min), Some(idle)) if idle < u64::from(min) * 60 => Some(OWNER_ACTIVE),
+            _ => None,
+        }
+    }
+
     pub fn is_open(&self, local: NaiveDateTime) -> bool {
         if self.windows.is_empty() {
             return true;
@@ -312,6 +353,8 @@ mod tests {
                 start_minute: 22 * 60,
                 end_minute: 7 * 60,
             }],
+            pause_while_fullscreen: true,
+            idle_minutes: None,
         };
         // 2026-11-23 is a Monday.
         assert!(a.is_open(at(2026, 11, 23, 23, 0))); // Mon 23:00
@@ -320,6 +363,47 @@ mod tests {
         assert!(!a.is_open(at(2026, 11, 23, 12, 0))); // Mon noon
         assert!(!a.is_open(at(2026, 11, 23, 3, 0))); // Mon 03:00: Sunday not listed
         assert!(!a.is_open(at(2026, 11, 28, 23, 30))); // Sat 23:30 closed
+    }
+
+    #[test]
+    fn game_mode_and_idle_only() {
+        let mut a = SharingPolicy::default().availability;
+        let playing = OwnerActivity {
+            fullscreen: Some(true),
+            idle_s: Some(0),
+        };
+        let working = OwnerActivity {
+            fullscreen: Some(false),
+            idle_s: Some(30),
+        };
+        let away = OwnerActivity {
+            fullscreen: Some(false),
+            idle_s: Some(600),
+        };
+        let unknown = OwnerActivity::default();
+        assert_eq!(a.in_use_reason(&playing), Some(OWNER_FULLSCREEN));
+        assert_eq!(a.in_use_reason(&working), None);
+        assert_eq!(a.in_use_reason(&unknown), None);
+
+        a.idle_minutes = Some(5);
+        assert_eq!(a.in_use_reason(&working), Some(OWNER_ACTIVE));
+        assert_eq!(a.in_use_reason(&away), None);
+        assert_eq!(
+            a.in_use_reason(&unknown),
+            None,
+            "headless workers keep sharing"
+        );
+
+        a.pause_while_fullscreen = false;
+        a.idle_minutes = None;
+        assert_eq!(a.in_use_reason(&playing), None);
+    }
+
+    #[test]
+    fn availability_saved_before_game_mode_turns_it_on() {
+        let a: Availability = serde_json::from_str(r#"{"windows":[]}"#).unwrap();
+        assert!(a.pause_while_fullscreen);
+        assert_eq!(a.idle_minutes, None);
     }
 
     #[test]

@@ -560,6 +560,9 @@ async fn admit(
     {
         return Err("outside the owner's availability window".into());
     }
+    if let Some(why) = crate::control::owner_busy(s) {
+        return Err(why.into());
+    }
     if !policy.workloads.image_allowed(&spec.image) {
         return Err(format!("image {} not allowed by owner", spec.image));
     }

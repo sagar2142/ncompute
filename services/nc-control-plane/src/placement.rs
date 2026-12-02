@@ -475,6 +475,7 @@ pub(crate) async fn load_candidates(
             job_workspaces: summary.job_workspaces && (!large_dataset || summary.dataset_streaming),
             image_cached: Some(summary.cached_images.iter().any(|i| i == &spec.image)),
             on_battery: summary.on_ac == Some(false),
+            owner_busy: summary.owner_busy.clone(),
             link: data.and_then(|d| best_link(&summary, &d.holders)),
             holds_inputs: data.is_some_and(|d| d.holders.contains(&DeviceId(id))),
             relative_speed: speeds.get(&id).copied(),

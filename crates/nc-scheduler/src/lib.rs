@@ -59,6 +59,9 @@ pub struct Candidate {
     pub job_workspaces: bool,
     pub image_cached: Option<bool>,
     pub on_battery: bool,
+    /// The owner is using the computer and game mode or share-only-while-away holds back
+    /// shared work: the reason the device reported.
+    pub owner_busy: Option<String>,
     /// Measured link from the job's data (its checkpoint holders) to this device, as
     /// reported by this device's probes and transfers. `None` = not measured.
     pub link: Option<LinkEstimate>,
@@ -197,6 +200,9 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
         why.push(format!("health {}", c.health));
     } else if c.health == HealthState::Warm && !warm_admissible(spec) {
         why.push("WARM device admits only checkpointable or short (< 10 min) jobs".into());
+    }
+    if let Some(busy) = &c.owner_busy {
+        why.push(busy.clone());
     }
     if c.on_battery && !p.power.allow_on_battery {
         why.push("on battery; owner disallows".into());

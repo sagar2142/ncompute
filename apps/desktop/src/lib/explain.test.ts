@@ -32,6 +32,11 @@ describe("explainWaiting", () => {
     expect(explainReason("something new")).toEqual({ text: "something new", fix: null, who: "wait" });
   });
 
+  it("explains game mode", () => {
+    const e = explainWaiting("no eligible device among 1: gamer (owner is using a full-screen app (game mode))");
+    expect(e.devices[0]!.reasons[0]).toMatchObject({ who: "wait", text: "has a game or other full-screen app open (game mode)" });
+  });
+
   it("keeps device names that contain brackets", () => {
     const e = explainWaiting("no eligible device among 1: Ravi (work) (offline)");
     expect(e.devices[0]).toMatchObject({ name: "Ravi (work)" });

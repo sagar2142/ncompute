@@ -397,8 +397,11 @@ function TopBar({ health, go, section, tab }: { health: Parameters<typeof Status
       <div className="flex shrink-0 items-center gap-3">
         <span className="hidden text-xs text-ink-2 lg:inline">{status?.device_name}</span>
         {health && <StatusBadge state={health} size="md" />}
-        <div className="flex h-8 items-center gap-2.5 rounded-[6px] border border-line-strong bg-surface px-2.5">
-          <span className={cx("text-xs font-medium", on ? "text-ink" : "text-ink-2")}>{on ? "Sharing" : "Paused"}</span>
+        <div className="flex h-8 items-center gap-2.5 rounded-[6px] border border-line-strong bg-surface px-2.5"
+          title={on && status?.owner_busy ? "Shared work is held back while you use this computer (This PC → Sharing)" : undefined}>
+          <span className={cx("text-xs font-medium", on ? "text-ink" : "text-ink-2")}>
+            {!on ? "Paused" : status?.owner_busy ? (status.owner_busy.includes("game mode") ? "Game mode" : "You're active") : "Sharing"}
+          </span>
           <Toggle checked={on} onChange={toggle} label="Share this computer" disabled={!policy.data} />
         </div>
         <Button variant="stop" aria-label="Stop everything" onClick={() => { setStopError(null); setStopping(true); }} title="Stop every job here and turn sharing off">

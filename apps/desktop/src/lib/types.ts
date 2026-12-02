@@ -178,7 +178,13 @@ export interface SharingPolicy {
   network: { max_upload_mbps: number | null; allow_relay: boolean; require_verified_peers?: boolean };
   thermal: { max_cpu_temp_c: number | null; max_gpu_temp_c: number | null };
   power: { allow_on_battery: boolean; min_battery_pct: number };
-  availability: { windows: AvailabilityWindow[] };
+  availability: {
+    windows: AvailabilityWindow[];
+    /** Game mode: hold back shared work while a full-screen app runs. */
+    pause_while_fullscreen: boolean;
+    /** Share only after this many minutes without keyboard or mouse input; null = always. */
+    idle_minutes: number | null;
+  };
   workloads: { allow_gpu: boolean; allow_network: boolean; allowed_images: string[]; egress_allow: string[] };
 }
 
@@ -209,6 +215,8 @@ export interface StatusResponse {
   };
   sandbox: { available: boolean; engine_version: string | null; gpu_runtime: boolean; detail: string | null };
   fault_injection_enabled: boolean;
+  /** Why the owner's own use holds back shared work right now (game mode, share-only-while-away). */
+  owner_busy?: string | null;
 }
 
 export interface Notification {
@@ -515,7 +523,7 @@ export interface RebalanceDecisionView {
   job_name: string;
   source_device: string;
   source_name: string;
-  trigger: "sustained_throttling" | "predicted_critical" | "low_battery" | "memory_pressure" | "imbalance";
+  trigger: "sustained_throttling" | "predicted_critical" | "low_battery" | "owner_busy" | "memory_pressure" | "imbalance";
   outcome: "migrate" | "hold";
   reason: string;
   dest_device: string | null;
