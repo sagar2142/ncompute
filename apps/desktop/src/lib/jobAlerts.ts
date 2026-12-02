@@ -1,0 +1,115 @@
+import { useEffect, useRef, useState } from "react";
+import { api } from "./api";
+import type { JobHistoryItem, JobState } from "./types";
+
+/**
+ * "Tell me when my job finishes": a desktop notification when a job you submitted ends.
+ * Runs in the app window, which stays alive when it is closed to the tray.
+ */
+
+const TERMINAL: JobState[] = ["SUCCEEDED", "FAILED", "CANCELLED"];
+const KEY = "nc-job-alerts";
+const POLL_MS = 5000;
+
+export interface Finished {
+  id: string;
+  name: string;
+  state: JobState;
+}
+
+/**
+ * Jobs of `me` that were seen unfinished before and are finished now. `seen` is updated in place.
+ * Jobs seen for the first time are only recorded, so opening the app never replays old results.
+ */
+export function newlyFinished(seen: Map<string, JobState>, jobs: Pick<JobHistoryItem, "id" | "name" | "state" | "submitter_email">[], me: string): Finished[] {
+  const out: Finished[] = [];
+  const mine = me.toLowerCase();
+  for (const j of jobs) {
+    if (j.submitter_email.toLowerCase() !== mine) continue;
+    const before = seen.get(j.id);
+    seen.set(j.id, j.state);
+    if (before && !TERMINAL.includes(before) && TERMINAL.includes(j.state)) out.push({ id: j.id, name: j.name, state: j.state });
+  }
+  return out;
+}
+
+export function alertText(f: Finished): { title: string; body: string } {
+  if (f.state === "SUCCEEDED") return { title: "Job finished", body: `${f.name} finished. Open Run jobs to see results.` };
+  if (f.state === "FAILED") return { title: "Job failed", body: `${f.name} failed. Open Run jobs to see the log.` };
+  return { title: "Job cancelled", body: `${f.name} was cancelled.` };
+}
+
+export function useJobAlertsSetting(): [boolean, (v: boolean) => void] {
+  const [on, setOn] = useState(() => {
+    try {
+      return localStorage.getItem(KEY) !== "off";
+    } catch {
+      return true;
+    }
+  });
+  const set = (v: boolean) => {
+    setOn(v);
+    try {
+      localStorage.setItem(KEY, v ? "on" : "off");
+    } catch {
+      /* ignore */
+    }
+    window.dispatchEvent(new Event(KEY));
+    if (v) void permission();
+  };
+  useEffect(() => {
+    const f = () => setOn(localStorage.getItem(KEY) !== "off");
+    window.addEventListener(KEY, f);
+    return () => window.removeEventListener(KEY, f);
+  }, []);
+  return [on, set];
+}
+
+const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+async function permission(): Promise<boolean> {
+  if (inTauri) {
+    const n = await import("@tauri-apps/plugin-notification");
+    return (await n.isPermissionGranted()) || (await n.requestPermission()) === "granted";
+  }
+  if (!("Notification" in window)) return false;
+  return Notification.permission === "granted" || (await Notification.requestPermission()) === "granted";
+}
+
+async function notify(f: Finished) {
+  const { title, body } = alertText(f);
+  if (!(await permission())) return;
+  if (inTauri) {
+    const n = await import("@tauri-apps/plugin-notification");
+    n.sendNotification({ title, body });
+  } else {
+    new Notification(title, { body });
+  }
+}
+
+/** Watches the newest jobs in each of your groups and notifies when yours finish. */
+export function useJobAlerts(me: string | null | undefined) {
+  const [on] = useJobAlertsSetting();
+  const seen = useRef(new Map<string, JobState>());
+  useEffect(() => {
+    if (!on || !me) return;
+    let stop = false;
+    const tick = async () => {
+      try {
+        const rooms = await api.rooms();
+        for (const r of rooms) {
+          const jobs = await api.jobHistory(r.id);
+          for (const f of newlyFinished(seen.current, jobs, me)) await notify(f);
+        }
+      } catch {
+        /* agent restarting or offline: try again on the next tick */
+      }
+      if (!stop) timer = setTimeout(tick, POLL_MS);
+    };
+    let timer = setTimeout(tick, 0);
+    return () => {
+      stop = true;
+      clearTimeout(timer);
+    };
+  }, [on, me]);
+}

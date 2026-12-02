@@ -302,6 +302,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(Http(http))
         .manage(updates::Pending::default())
         .manage(OwnAgent(Mutex::new(None)))

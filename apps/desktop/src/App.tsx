@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Icon } from "./components/icons";
 import { Avatar, Button, cx, Dot, Menu, MenuItem, Modal, Notice, StatusBadge, Toggle } from "./components/ui";
 import { api } from "./lib/api";
+import { useJobAlerts } from "./lib/jobAlerts";
 import { AgentProvider, useAgent, usePoll } from "./lib/store";
 import { SidebarUpdate, UpdateDot, UpdateMemo, WhatsNew } from "./components/UpdateNotice";
 import { useTrayFeedback } from "./components/Tray";
@@ -172,6 +173,7 @@ function Shell() {
     }
   }, [narrow]);
   const openGroups = useCallback(() => go("rooms"), [go]);
+  useJobAlerts(status?.control_plane.signed_in_as);
   const trayFeedback = useTrayFeedback(openGroups);
 
   if (!status) return <><Starting reason={offline} />{trayFeedback}</>;

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Button, Card, cx, Empty, Grid, inputClass, KV, Notice, Page } from "../components/ui";
+import { Button, Card, cx, Empty, Grid, inputClass, KV, Notice, Page, Toggle } from "../components/ui";
 import { AgentError, api } from "../lib/api";
 import { ago, bytes, duration, shortId } from "../lib/format";
 import { useAgent, usePoll } from "../lib/store";
@@ -11,6 +11,7 @@ import { JobFilesPanel, PlanResults, ResultDownload } from "./JobWorkspaceDetail
 import { Schedules } from "./Schedules";
 import { WaitingExplainer, waitingHeadline } from "../components/WaitingExplainer";
 import { explainReason } from "../lib/explain";
+import { useJobAlertsSetting } from "../lib/jobAlerts";
 
 const tools = [
   { id: "recipes", label: "Ready-to-run jobs" },
@@ -127,6 +128,7 @@ export function Workloads({ go }: { go: (p: string) => void }) {
         ) : undefined
       }
     >
+      <AlertsSwitch />
       {room && <div className="flex flex-wrap gap-1" aria-label="Job tools">
         {tools.filter(item => canSubmit || item.id === "datasets" || item.id === "schedules").map(item =>
           <Button key={item.id} aria-pressed={activeTool === item.id} variant={activeTool === item.id ? "primary" : "ghost"} onClick={() => setTool(item.id)}>{item.label}</Button>)}
@@ -347,5 +349,16 @@ function JobDetail({ job, onChanged, onRerun, onStage }: { job: JobView; onChang
       </Card>
     </Grid>
     </>
+  );
+}
+
+/** "Notify me when my jobs finish": a desktop notification, also while the window is in the tray. */
+function AlertsSwitch() {
+  const [on, setOn] = useJobAlertsSetting();
+  return (
+    <div className="-mt-2 flex items-center gap-2.5 text-xs text-ink-2">
+      <Toggle label="Notify me when my jobs finish" checked={on} onChange={setOn} />
+      <span>Notify me when my jobs finish, also while Ncompute is in the tray</span>
+    </div>
   );
 }
