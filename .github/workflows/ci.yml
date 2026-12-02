@@ -74,10 +74,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - run: npm ci
       - run: npm run -w apps/desktop typecheck
+      - run: npm run -w apps/desktop test
       - run: npm run -w apps/desktop build
 
   python:

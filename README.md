@@ -73,7 +73,7 @@ For packaging, run `scripts/build-ai-runtime.ps1` before building the app. It pr
 |---|---|---|
 | Rust | 1.100.0 (pinned in `rust-toolchain.toml`) | MSVC toolchain on Windows |
 | Visual Studio Build Tools | 2022, "Desktop development with C++" | linker + Windows SDK |
-| Node.js | ≥ 20.10 | desktop frontend |
+| Node.js | ≥ 22.12 | desktop frontend (Vite 8) |
 | protoc | ≥ 3.21 | peer protocol codegen |
 | Docker Desktop / Engine | recent | workload sandbox (Phase 3+) and dev PostgreSQL |
 | NVIDIA driver | any recent | optional; NVML ships with the driver, no CUDA toolkit needed on the host |

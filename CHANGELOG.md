@@ -5,6 +5,9 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ## [Unreleased]
 
+### Changed
+- Desktop app on React 19, Vite 8, TypeScript 7, Tailwind CSS 4.3 and Tauri 2.13. Building it needs Node.js 22.12 or newer.
+
 ### Added
 - Find your way in five sections: Home, Run jobs, My group, This PC and Settings, with each section's pages as tabs.
 - See in plain language why a job is waiting, computer by computer, and who can change it.
@@ -22,7 +25,7 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 - Keep a group online from the Windows system tray and use the tray to invite computers or pause sharing.
 
 ### Fixed
-- Development dependencies: vitest 5 and tar 8 (npm audit reports no vulnerabilities).
+- Development dependencies: vitest 5; Tailwind 4.3 no longer pulls in tar (npm audit reports no vulnerabilities).
 - Require live job assignments for worker inputs and reject cross-group object references and expired execution leases.
 - Keep checkpoint and output access inside the worker workspace, and cap workload logs in memory and on disk.
 - Protect the browser development bridge with a preview token and reject redirects or invalid TLS pins on control-plane connections.
