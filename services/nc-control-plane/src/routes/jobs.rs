@@ -93,6 +93,60 @@ pub async fn submit(
     submit_for(&s, user.account_id, room, req).await.map(Json)
 }
 
+/// Where a job would run and roughly how long it would take, without submitting it.
+#[derive(Debug, serde::Serialize)]
+pub struct EstimateResponse {
+    /// The scheduler's decision for the job as it is now: chosen device, per-candidate
+    /// estimated completion time (ECT) terms and rejections.
+    pub decision: nc_scheduler::Decision,
+    /// The submitter gave a reference runtime, so ECT includes compute time. Without it the
+    /// ECT covers only queueing, transfer and startup.
+    pub runtime_known: bool,
+    /// Partitions, batch items or trials the job fans out to (0 = one task).
+    pub tasks: u32,
+}
+
+/// Dry-run placement for the job composer. Read-only: it writes nothing, reserves nothing
+/// and is not audited. Only members who may submit to the room can ask.
+pub async fn estimate(
+    State(s): State<Arc<AppState>>,
+    user: UserAuth,
+    Path(room): Path<uuid::Uuid>,
+    Json(req): Json<SubmitJobRequest>,
+) -> ApiResult<EstimateResponse> {
+    if !room_role_for(&s, room, user.account_id).await?.can_submit() {
+        return Err(AppError::forbidden("viewers cannot submit jobs"));
+    }
+    req.spec.validate().map_err(AppError::invalid)?;
+    // Only the caller's own device counts as the submitter (LOCAL/REMOTE semantics).
+    let submitter = match req.submitter_device {
+        Some(d) => sqlx::query("SELECT 1 FROM devices WHERE id = $1 AND owner_id = $2")
+            .bind(d.0)
+            .bind(user.account_id.0)
+            .fetch_optional(&s.pool)
+            .await?
+            .map(|_| d),
+        None => None,
+    };
+    let mut tx = s.pool.begin().await?;
+    let candidates = placement::load_candidates(&mut tx, &s, room, &req.spec, None).await?;
+    tx.rollback().await?;
+    let decision = nc_scheduler::place(
+        &nc_scheduler::JobRequest {
+            spec: &req.spec,
+            excluded: &[],
+            submitter_device: submitter,
+            input_bytes: 0,
+        },
+        &candidates,
+    );
+    Ok(Json(EstimateResponse {
+        decision,
+        runtime_known: req.spec.estimate.reference_runtime_s.is_some(),
+        tasks: req.spec.partitions.unwrap_or(0),
+    }))
+}
+
 pub(crate) async fn submit_for(
     s: &AppState,
     owner: AccountId,

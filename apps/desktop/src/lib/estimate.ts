@@ -1,0 +1,50 @@
+import { explainWaiting } from "./explain";
+import { duration } from "./format";
+import type { Decision } from "./types";
+
+/** `POST /v1/rooms/{id}/jobs/estimate`: dry-run placement, nothing is submitted. */
+export interface EstimateResponse {
+  decision: Decision;
+  runtime_known: boolean;
+  tasks: number;
+}
+
+export interface EstimateSummary {
+  ok: boolean;
+  headline: string;
+  detail: string | null;
+}
+
+/**
+ * Plain-language estimate from the scheduler's own numbers (estimated completion time, ECT).
+ * Parallel jobs: tasks spread over the eligible computers, fastest first, so the job takes about
+ * ceil(tasks / computers) rounds of the slowest computer used. This is the scheduler's model,
+ * not a promise, and the wording says "about".
+ */
+export function summarizeEstimate(r: EstimateResponse, tasks: number): EstimateSummary {
+  const d = r.decision;
+  if (!d.chosen) return { ok: false, headline: explainWaiting(d.summary).headline, detail: "Submitting now would wait until a computer can take it." };
+  const eligible = d.candidates.filter((c) => c.eligible && c.terms).sort((a, b) => a.terms!.ect_s - b.terms!.ect_s);
+  const best = eligible.find((c) => c.device_id === d.chosen) ?? eligible[0]!;
+  const t = best.terms!;
+  const others = eligible.length - 1;
+  const pool = `${eligible.length} of ${d.candidates.length} ${d.candidates.length === 1 ? "computer" : "computers"} can run it`;
+
+  if (tasks >= 2) {
+    const used = eligible.slice(0, Math.min(tasks, eligible.length));
+    const rounds = Math.ceil(tasks / used.length);
+    const slowest = used[used.length - 1]!.terms!;
+    const startup = slowest.queue_s + slowest.transfer_s + slowest.startup_s;
+    const headline = used.length === 1
+      ? `All ${tasks} tasks run on ${best.name}, one after another.`
+      : `${tasks} tasks run on ${used.length} computers at once.`;
+    if (!r.runtime_known) return { ok: true, headline, detail: `${pool}. Add an expected runtime to see when it finishes.` };
+    return { ok: true, headline: `${headline} Done in about ${duration(startup + rounds * slowest.compute_s)}.`, detail: pool + "." };
+  }
+
+  const where = `Runs on ${best.name}${others > 0 ? ` (${others} other${others === 1 ? "" : "s"} could too)` : ""}`;
+  if (!r.runtime_known) {
+    return { ok: true, headline: `${where}. Starts in about ${duration(t.queue_s + t.transfer_s + t.startup_s)}.`, detail: "Add an expected runtime to see when it finishes." };
+  }
+  return { ok: true, headline: `${where}. Done in about ${duration(t.ect_s)}.`, detail: `${pool}.` };
+}

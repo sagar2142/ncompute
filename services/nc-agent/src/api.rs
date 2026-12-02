@@ -137,6 +137,7 @@ pub fn router(state: Shared, port: u16) -> Router {
         .route("/v1/workloads/local", get(local_workloads))
         .route("/v1/images/import-cuda", post(crate::images::import_cuda))
         .route("/v1/rooms/{room_id}/jobs", get(room_jobs).post(submit_job))
+        .route("/v1/rooms/{room_id}/jobs/estimate", post(estimate_job))
         .route(
             "/v1/rooms/{room_id}/automations",
             get(room_tools).post(room_tools),
@@ -1156,6 +1157,24 @@ async fn submit_job(
     };
     Ok(Json(
         control::user_post(&s, &format!("/v1/rooms/{room_id}/jobs"), &body).await?,
+    ))
+}
+
+/// Dry-run placement: where the job would run and roughly how long it would take.
+async fn estimate_job(
+    State(s): State<Shared>,
+    axum::extract::Path(room_id): axum::extract::Path<uuid::Uuid>,
+    Json(spec): Json<nc_core::job::JobSpec>,
+) -> ApiResult<serde_json::Value> {
+    spec.validate().map_err(AppError::invalid)?;
+    let body = nc_api::control::SubmitJobRequest {
+        spec,
+        submitter_device: s.control.read().device_id,
+        files: Default::default(),
+        request_id: None,
+    };
+    Ok(Json(
+        control::user_post(&s, &format!("/v1/rooms/{room_id}/jobs/estimate"), &body).await?,
     ))
 }
 

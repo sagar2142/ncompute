@@ -1,3 +1,4 @@
+import type { EstimateResponse } from "./estimate";
 import type { AccountAuthRequest, AccountAuthResponse, AuditEntry, ConnectedAccount, DeviceView, EngineView, ImageView, JoinCodeResponse, HardwareInventory, JobSpec, JobView, LocalTask, MigrationView, Notification, PeersResponse, PeerTrustResponse, RebalanceDecisionView, RoomView, SharingPolicy, StatusResponse, StoreStatus, TelemetryLatest, TelemetrySample } from "./types";
 import type { JobFileKind, JobHistoryItem, WorkspaceFiles } from "./types";
 
@@ -120,6 +121,8 @@ export const api = {
   jobs: (roomId: string) => call<JobView[]>("GET", `/v1/rooms/${roomId}/jobs`),
   job: (id: string) => call<JobView>("GET", `/v1/jobs/${id}`),
   submitJob: (roomId: string, spec: JobSpec) => call<JobView>("POST", `/v1/rooms/${roomId}/jobs`, spec),
+  /** Dry-run placement: where the job would run and roughly how long it takes. Submits nothing. */
+  estimateJob: (roomId: string, spec: JobSpec) => call<EstimateResponse>("POST", `/v1/rooms/${roomId}/jobs/estimate`, spec),
   submitWorkspace: (roomId: string, spec: JobSpec, files: Record<string, string>, request_id: string) =>
     call<JobView>("POST", `/v1/rooms/${roomId}/workspace-jobs`, { spec, files, request_id }),
   jobHistory: (roomId: string, before?: string) =>

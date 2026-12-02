@@ -220,6 +220,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             axum::routing::delete(rooms::detach_device),
         )
         .route("/v1/rooms/{id}/jobs", get(jobs::list).post(jobs::submit))
+        .route("/v1/rooms/{id}/jobs/estimate", post(jobs::estimate))
         .route(
             "/v1/rooms/{id}/automations",
             get(automations::list).post(automations::create),

@@ -1,5 +1,6 @@
 import { useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from "react";
 import { Button, Card, cx, Field, inputClass, Notice } from "../components/ui";
+import { EstimatePanel } from "../components/EstimatePanel";
 import { AgentError, api, PYTORCH_CUDA_IMAGE as CUDA_IMAGE } from "../lib/api";
 import { bytes } from "../lib/format";
 import { csvItems, droppedFiles, encodeFiles, folderFiles, MAX_FILES, MAX_FILE_BYTES, MAX_ITEMS, sweepPlan } from "../lib/jobWorkspace";
@@ -336,6 +337,26 @@ export function JobComposer({ room, replay, dataset, onCancel, onSubmitted, onTr
     finally { setBusy(false); }
   }
 
+  // Placement-relevant fields only, for the dry-run estimate (files and plans are not needed to
+  // decide where the job runs).
+  const tasks = mode === "batch"
+    ? (source === "csv" ? items?.filter(item => item.kind === "row").length ?? 0 : paths.filter(path => path.startsWith(batchPrefix.trim())).length)
+    : mode === "sweep" ? (() => { try { return sweepPlan(params).count; } catch { return 0; } })()
+    : parts;
+  const fanOut = Math.min(tasks, 256);
+  const estimateSpec: JobSpec | null = mode === "training" || !Number.isFinite(cores) || cores <= 0 || memMiB < 32 ? null : {
+    ...base, name: name.trim() || "Estimate", image, project: null, plan: null, collect_outputs: false, objects: [],
+    inline_files: { "main.py": "" },
+    resources: {
+      ...base.resources, cpu_millicores: Math.round(cores * 1000), memory_bytes: Math.round(memMiB * 2 ** 20),
+      gpu: usesCuda ? { ...base.resources.gpu, vram_bytes: Math.round(vramMiB * 2 ** 20), ...(image === CUDA_IMAGE ? cudaRequirements : {}) } : null,
+    },
+    placement: { ...base.placement, pin_device: pin || null },
+    estimate: { ...base.estimate, class: usesCuda ? "pytorch-cuda" : base.estimate.class, reference_runtime_s: estimate === "" ? null : +estimate },
+    mode: fanOut >= 2 ? "DISTRIBUTED" : placement === "DISTRIBUTED" ? "AUTO" : placement,
+    partitions: fanOut >= 2 ? fanOut : null, reduce: false, max_retries: retries,
+  };
+
   return (
     <Card title={replay ? `Rerun ${replay.name}` : "Submit a job"} aside={replay && <Button variant="ghost" onClick={onCancel} disabled={busy}>Cancel rerun</Button>}>
       <form onSubmit={submit}>
@@ -481,6 +502,7 @@ export function JobComposer({ room, replay, dataset, onCancel, onSubmitted, onTr
             </div>
           </details>
           {error && <Notice tone="error">{error}</Notice>}
+          <EstimatePanel roomId={room.id} spec={estimateSpec} tasks={fanOut} />
           <Button type="submit" variant="primary" disabled={busy || reading || overLimit || (mode === "training" && workers.length < 2)}>{busy ? "Submitting…" : reading ? "Reading files…" : mode === "training" ? "Start training" : replay ? "Submit rerun" : "Submit job"}</Button>
         </fieldset>
       </form>
