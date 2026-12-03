@@ -34,6 +34,17 @@ pub const WORK_MOUNT: &str = "/nc-work";
 const READY: &str = "NCOMPUTE-ENGINE READY";
 const FAILED: &str = "NCOMPUTE-ENGINE FAILED";
 const LOG_MAX_BYTES: u64 = 5 << 20;
+/// What an in-place update leaves alone: the engine's data (images, containers, build cache
+/// under `daemon.json`'s data-root) and mount points WSL and the engine manage at run time.
+const KEEP_ON_UPDATE: &[&str] = &[
+    "var/lib/ncompute",
+    "nc-work",
+    "proc",
+    "sys",
+    "dev",
+    "run",
+    "mnt",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -352,10 +363,24 @@ impl ManagedEngine {
             if v.as_deref() != Some(self.cfg.version.as_str()) {
                 tracing::info!(installed = ?v, bundled = %self.cfg.version, "updating the Ncompute engine");
                 self.set(EngineStatus::Installing {
-                    detail: "Updating the engine".into(),
+                    detail: "Updating the engine (job environments stay)".into(),
                 });
-                self.unregister().await?;
-                present = false;
+                // In place first, so job environments survive the update. Anything unexpected
+                // falls back to a clean install, which only costs fetching them again.
+                match self.update_in_place().await {
+                    Ok(()) => {
+                        tracing::info!(version = %self.cfg.version, "Ncompute engine updated in place");
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "in-place engine update failed; installing it again");
+                        self.set(EngineStatus::Installing {
+                            detail: "Updating the engine".into(),
+                        });
+                        self.unregister().await?;
+                        present = false;
+                    }
+                }
             }
         }
         if !present {
@@ -394,6 +419,43 @@ impl ManagedEngine {
                 )));
             }
             tracing::info!(version = %self.cfg.version, "Ncompute engine installed");
+        }
+        Ok(())
+    }
+
+    /// Unpack the bundled root filesystem over the installed one, leaving the engine's data
+    /// and run-time mount points alone, then check that the new version answers.
+    async fn update_in_place(&self) -> Result<(), EngineError> {
+        let _ = run(
+            ["--terminate", self.cfg.distro.as_str()],
+            Duration::from_secs(60),
+        )
+        .await;
+        let rootfs = std::fs::File::open(&self.cfg.rootfs)?;
+        let out = run_with_stdin(
+            update_args(&self.cfg.distro),
+            rootfs.into(),
+            Duration::from_secs(900),
+        )
+        .await?;
+        // The next start reads the new wsl.conf and runs the new binaries.
+        let _ = run(
+            ["--terminate", self.cfg.distro.as_str()],
+            Duration::from_secs(60),
+        )
+        .await;
+        if !out.ok {
+            return Err(EngineError::Failed(format!(
+                "unpacking the engine update: {}",
+                out.text()
+            )));
+        }
+        let v = self.installed_version().await;
+        if v.as_deref() != Some(self.cfg.version.as_str()) {
+            return Err(EngineError::Failed(format!(
+                "after the update the engine reports version {v:?}, expected {}",
+                self.cfg.version
+            )));
         }
         Ok(())
     }
@@ -613,6 +675,56 @@ where
     let child = wsl()
         .args(args)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let out = tokio::time::timeout(limit, child.wait_with_output())
+        .await
+        .map_err(|_| EngineError::Failed("wsl.exe did not answer in time".into()))??;
+    Ok(Output {
+        ok: out.status.success(),
+        stdout: decode_wsl_output(&out.stdout),
+        stderr: decode_wsl_output(&out.stderr),
+    })
+}
+
+/// `wsl.exe` arguments that unpack a gzipped root filesystem from stdin over `/` in `distro`,
+/// as root, without a shell. Exclusions are anchored at the archive root so that, say, `run`
+/// does not also skip `usr/.../run`.
+fn update_args(distro: &str) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "-d",
+        distro,
+        "-u",
+        "root",
+        "-e",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "/",
+        "--numeric-owner",
+        "--anchored",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    for keep in KEEP_ON_UPDATE {
+        a.push(format!("--exclude={keep}"));
+        a.push(format!("--exclude=./{keep}"));
+    }
+    a
+}
+
+async fn run_with_stdin<I, S>(args: I, stdin: Stdio, limit: Duration) -> Result<Output, EngineError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let child = wsl()
+        .args(args)
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)

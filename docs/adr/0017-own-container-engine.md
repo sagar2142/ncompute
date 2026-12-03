@@ -52,7 +52,11 @@ before, and nothing on the computer the owner did not agree to.
   as uid 65534, and PyTorch reaches the RTX 3050 through CDI.
 - Uninstalling the app unregisters the distro, which removes every job image and container.
 - Upgrading the engine re-imports it and re-fetches images (a data disk that survives
-  upgrades is future work).
+  upgrades is future work). *Update 2026-12-03:* an upgrade now unpacks the new root
+  filesystem over the installed distro (`tar` as root, no shell), leaving the data root
+  `/var/lib/ncompute` and run-time mount points alone, then checks the new version answers.
+  Images and the build cache survive. Any failure falls back to the clean re-import above.
+  A separate data disk would need `wsl --mount`, which requires administrator rights.
 - A container escape lands in the WSL VM as root, which could mount Windows drives by hand
   (drvfs runs with the user's rights). Not mounting them is defence in depth, not a
   boundary; the boundary is the container hardening plus the VM. gVisor for CPU jobs is a

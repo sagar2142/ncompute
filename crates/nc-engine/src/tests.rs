@@ -227,3 +227,91 @@ json.dump(r, open("/nc/out/gpu.json", "w"))
     engine.remove().await.unwrap();
     assert!(!distros().await.contains(&cfg.distro));
 }
+
+#[test]
+fn in_place_updates_keep_engine_data_and_run_without_a_shell() {
+    let a = update_args("ncompute-engine");
+    assert_eq!(
+        &a[..6],
+        ["-d", "ncompute-engine", "-u", "root", "-e", "tar"],
+        "tar runs directly, not through a shell"
+    );
+    let anchored = a.iter().position(|x| x == "--anchored").unwrap();
+    let first_exclude = a.iter().position(|x| x.starts_with("--exclude=")).unwrap();
+    assert!(anchored < first_exclude, "exclusions are anchored");
+    for keep in [
+        "--exclude=var/lib/ncompute",
+        "--exclude=./var/lib/ncompute",
+        "--exclude=nc-work",
+        "--exclude=proc",
+        "--exclude=dev",
+    ] {
+        assert!(a.iter().any(|x| x == keep), "{keep}");
+    }
+    // The data root the exclusion protects is the one the engine uses.
+    let daemon: serde_json::Value =
+        serde_json::from_str(include_str!("../../../deploy/engine/daemon.json")).unwrap();
+    assert!(
+        daemon["data-root"]
+            .as_str()
+            .unwrap()
+            .starts_with("/var/lib/ncompute/")
+    );
+}
+
+/// An engine update keeps loaded images (opt-in, same requirements as `engine_end_to_end`):
+/// installs a throwaway distro, loads the image, pretends the installed engine is older,
+/// starts again (the in-place update runs) and checks the image is still there.
+#[tokio::test]
+#[ignore = "needs Windows, WSL 2 and the engine bundle (see engine_end_to_end)"]
+async fn engine_update_keeps_job_environments() {
+    let (Ok(rootfs), Ok(image_tar)) = (
+        std::env::var("NC_ENGINE_ROOTFS"),
+        std::env::var("NC_ENGINE_TEST_IMAGE"),
+    ) else {
+        eprintln!("skipping: set NC_ENGINE_ROOTFS and NC_ENGINE_TEST_IMAGE");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = EngineConfig::from_bundle(
+        PathBuf::from(rootfs),
+        tmp.path().join("engine"),
+        tmp.path().join("work"),
+    )
+    .unwrap();
+    cfg.distro = format!("ncompute-engine-update-{}", std::process::id());
+    let engine = ManagedEngine::new(cfg.clone());
+    let image = "ncompute/worker-python:3.12-cpu";
+    let sb = engine.start().await.unwrap().sandbox;
+    sb.load_image(Path::new(&image_tar)).await.unwrap();
+    let id = sb.image_id(image).await.expect("image loaded");
+    engine.stop().await;
+
+    let out = run(
+        [
+            "-d",
+            cfg.distro.as_str(),
+            "-u",
+            "root",
+            "-e",
+            "sh",
+            "-c",
+            "echo older > /opt/ncompute/VERSION",
+        ],
+        Duration::from_secs(120),
+    )
+    .await
+    .unwrap();
+    assert!(out.ok, "{}", out.text());
+
+    let t0 = std::time::Instant::now();
+    let started = engine.start().await.unwrap();
+    eprintln!("updated and started in {:?}", t0.elapsed());
+    assert_eq!(started.version, cfg.version);
+    assert_eq!(
+        started.sandbox.image_id(image).await.as_deref(),
+        Some(id.as_str()),
+        "the image survived the update"
+    );
+    engine.remove().await.unwrap();
+}
