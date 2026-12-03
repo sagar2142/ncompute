@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Icon } from "../components/icons";
-import { Bar, Button, Card, Columns, CopyField, cx, Empty, Grid, imageLabel, Modal, Notice, Page, Progress, Stack, StatusBadge, Tag, Toggle } from "../components/ui";
+import { Bar, Button, Card, Columns, CopyField, cx, Empty, Grid, imageLabel, Modal, Notice, Page, Progress, StatusBadge, Tag, Toggle } from "../components/ui";
 import { AgentError, api } from "../lib/api";
 import { bytes, pct, temp } from "../lib/format";
 import { useAgent, usePoll } from "../lib/store";
@@ -28,6 +28,7 @@ export function Home({ go }: { go: (p: string) => void }) {
   const room = rooms.data?.[0];
   const images = (engine.data?.images ?? []).filter((i) => i.state !== "not_needed");
   const imagesReady = images.filter((i) => i.state === "ready").length;
+  const fetching = images.filter((i) => i.state !== "ready");
   const running = tasks.data ?? [];
   const live = new Map((devices.data ?? []).map((d) => [d.id, d]));
 
@@ -78,7 +79,7 @@ export function Home({ go }: { go: (p: string) => void }) {
             <Button variant="ghost" onClick={() => go("sharing")}>
               <Icon.Sliders size={15} /> Limits
             </Button>
-            <div className="flex h-8 items-center gap-2.5 rounded-[6px] border border-line-strong bg-surface-2 px-2.5">
+            <div className="flex h-8 items-center gap-2.5 rounded-[6px] bg-surface-3 px-2.5">
               <span className="text-xs font-medium text-ink">{p?.enabled ? "On" : "Off"}</span>
               <Toggle checked={!!p?.enabled} onChange={toggle} label="Share this computer" disabled={!p} />
             </div>
@@ -180,39 +181,50 @@ export function Home({ go }: { go: (p: string) => void }) {
           )}
         </Card>
 
-        <Stack>
-          <Card title="Running on this computer" aside={<button className="font-medium text-accent hover:underline" onClick={() => go("workloads")}>All jobs</button>}>
-            <div className="flex flex-col gap-3">
-              {running.length === 0 ? <p className="text-xs text-ink-3">No jobs from the group are running here right now.</p> : running.slice(0, 4).map((t) => <TaskRow key={t.job_id} t={t} />)}
-            </div>
-          </Card>
-          {images.some((i) => i.state !== "ready") && (
-            <Card title="Getting job environments">
-              <div className="flex flex-col gap-3">
-                {images
-                  .filter((i) => i.state !== "ready")
-                  .map((i) => (
-                    <div key={i.reference}>
-                      <div className="flex justify-between text-xs">
-                        <span className="font-medium text-ink">{imageLabel(i.reference).name}</span>
-                        <span className="text-ink-3">{i.state === "downloading" ? `${bytes(i.done)} / ${bytes(i.total)}` : i.state.replace("_", " ")}</span>
-                      </div>
-                      <div className="mt-1.5">{i.state === "downloading" ? <Progress value={i.done} max={i.total} /> : <Progress />}</div>
-                    </div>
-                  ))}
-              </div>
-            </Card>
-          )}
-          <Card title="Recent activity">
+        <Card title="Recent activity">
+          {(notes.data ?? []).length === 0 ? (
+            <p className="text-xs text-ink-3">Nothing yet.</p>
+          ) : (
             <ul className="flex flex-col gap-2.5">
-              {(notes.data ?? []).slice(-5).reverse().map((n, i) => (
+              {(notes.data ?? []).slice(-6).reverse().map((n, i) => (
                 <Activity key={i} n={n} />
               ))}
-              {(notes.data ?? []).length === 0 && <li className="text-xs text-ink-3">Nothing yet.</li>}
             </ul>
-          </Card>
-        </Stack>
+          )}
+        </Card>
       </Columns>
+
+      {/* What this computer is doing for the group: one row, cards of equal height. */}
+      <div className={cx("grid grid-cols-1 items-stretch gap-5", fetching.length > 0 && "lg:grid-cols-2")}>
+        <Card title="Running on this computer" aside={<button className="font-medium text-accent hover:underline" onClick={() => go("workloads")}>All jobs</button>}>
+          {running.length === 0 ? (
+            <p className="flex items-center gap-2.5 text-xs text-ink-3">
+              <Icon.Jobs size={14} /> No jobs from the group are running here right now.
+            </p>
+          ) : (
+            <div className={cx("grid grid-cols-1 gap-x-8 gap-y-3", fetching.length === 0 && "lg:grid-cols-2")}>
+              {running.slice(0, 4).map((t) => (
+                <TaskRow key={t.job_id} t={t} />
+              ))}
+            </div>
+          )}
+        </Card>
+        {fetching.length > 0 && (
+          <Card title="Getting job environments">
+            <div className="flex flex-col gap-3">
+              {fetching.map((i) => (
+                <div key={i.reference}>
+                  <div className="flex justify-between text-xs">
+                    <span className="font-medium text-ink">{imageLabel(i.reference).name}</span>
+                    <span className="text-ink-3">{i.state === "downloading" ? `${bytes(i.done)} / ${bytes(i.total)}` : i.state.replace("_", " ")}</span>
+                  </div>
+                  <div className="mt-1.5">{i.state === "downloading" ? <Progress value={i.done} max={i.total} /> : <Progress />}</div>
+                </div>
+              ))}
+            </div>
+          </Card>
+        )}
+      </div>
       {inviteFor && <InviteDialog room={inviteFor} onClose={() => setInviteFor(null)} />}
     </Page>
   );

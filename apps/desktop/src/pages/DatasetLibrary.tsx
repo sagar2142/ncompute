@@ -1,5 +1,7 @@
 import { useRef, useState, type FormEvent } from "react";
-import { Button, Card, Field, inputClass, Notice, Modal } from "../components/ui";
+import { FilePick } from "../components/FilePick";
+import { Icon } from "../components/icons";
+import { Button, Card, Empty, Field, inputClass, Notice, Modal } from "../components/ui";
 import { api } from "../lib/api";
 import { bytes } from "../lib/format";
 import { base64, folderFiles, MAX_FILES, type DraftFile } from "../lib/jobWorkspace";
@@ -74,55 +76,60 @@ export function DatasetLibrary({ room, onUse }: { room: RoomView; onUse: (datase
     }
   }
 
-  return (
-    <Card title="Dataset library">
-      <div className="space-y-4">
-        {library.error && <Notice tone="error">{library.error.status === 404 ? "Update the group host to use datasets." : library.error.message}</Notice>}
+  const uploadCard = (
+    <Card title={resuming ? "Resume upload" : "Upload a dataset"}>
+      <form onSubmit={upload} className="flex flex-col gap-3">
         {error && <Notice tone="error">{error}</Notice>}
         {progress && <Notice tone="info">{progress}</Notice>}
-        {room.my_role !== "viewer" && !library.error && <form onSubmit={upload} className="space-y-3">
-          <Field label="Dataset name"><input className={inputClass} required maxLength={80} value={name} disabled={busy || resuming} onChange={event => { setName(event.target.value); request.current = null; }} /></Field>
-          <Field label="Dataset folder" hint={resuming ? "Select the same files. The host will request only the chunks still missing." : "Review up to 512 files and 2 GiB. The host reuses matching chunks."}>
-            <input ref={picker} className="w-full text-sm" type="file" multiple {...{ webkitdirectory: "" }} disabled={busy} onChange={event => {
-              if (!event.target.files?.length) return;
-              const result = folderFiles(event.target.files, false);
-              setFiles(result.reviewed); setSkipped(result.skipped); setProgress(""); setError(null);
-              if (!resuming) request.current = null;
-            }} />
-          </Field>
-          {files.length > 0 && <div className="space-y-1 rounded-md bg-surface-2 p-3 text-xs">
-            <p>{files.length} files · {bytes(total)}{skipped > 0 && ` · ${skipped} skipped`}</p>
-            <ul className="max-h-32 space-y-1 overflow-auto">{files.map(({ path, file }, i) => <li key={`${path}/${i}`} className="flex items-start gap-2">
-              <span className="min-w-0 flex-1 break-all">{path}</span><span>{bytes(file.size)}</span>
-              <button type="button" disabled={busy} className="text-accent hover:underline" onClick={() => {
-                setFiles(old => old.filter((_, index) => index !== i));
-                if (!resuming) request.current = null;
-              }}>Exclude</button>
-            </li>)}</ul>
-          </div>}
-          <div className="flex gap-2">
-            <Button type="submit" variant="primary" disabled={!accepted || busy}>{resuming ? "Resume upload" : "Upload dataset"}</Button>
-            {resuming && <Button type="button" disabled={busy} onClick={() => { resetUpload(); setError(null); }}>Cancel resume</Button>}
-          </div>
-        </form>}
-        {!library.data?.length && !library.error && <p className="text-sm text-ink-2">No saved datasets in this group.</p>}
-        {library.data?.map(dataset => <div key={dataset.id} className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-3">
-          <div>
-            <div className="text-sm font-medium">{dataset.name}</div>
-            <div className="mt-1 text-xs text-ink-2">{dataset.files.length} files · {bytes(dataset.files.reduce((total, file) => total + file.bytes, 0))}
-              {!dataset.published && " · Upload incomplete"}
+        <Field label="Name"><input className={inputClass} required maxLength={80} value={name} disabled={busy || resuming} onChange={event => { setName(event.target.value); request.current = null; }} /></Field>
+        <FilePick icon={<Icon.Folder size={16} />} button={files.length ? "Choose another" : "Choose folder"} directory multiple disabled={busy} inputRef={picker}
+          title={files.length ? `${files.length} files · ${bytes(total)}` : "No folder chosen"}
+          detail={resuming ? "Choose the same files: only missing chunks are sent." : `Up to ${MAX_FILES} files and 2 GiB${skipped > 0 ? ` · ${skipped} skipped` : ""}`}
+          onChange={event => {
+            if (!event.target.files?.length) return;
+            const result = folderFiles(event.target.files, false);
+            setFiles(result.reviewed); setSkipped(result.skipped); setProgress(""); setError(null);
+            if (!resuming) request.current = null;
+          }} />
+        {files.length > 0 && <ul className="max-h-48 overflow-auto rounded-[6px] bg-surface-2 py-1 text-xs">{files.map(({ path, file }, i) => <li key={`${path}/${i}`} className="flex items-center gap-2 px-3 py-1 hover:bg-surface-3">
+          <span className="min-w-0 flex-1 truncate font-mono text-ink">{path}</span><span className="num shrink-0 text-ink-3">{bytes(file.size)}</span>
+          <button type="button" disabled={busy} className="shrink-0 text-ink-3 hover:text-ink" aria-label={`Exclude ${path}`} title="Exclude" onClick={() => {
+            setFiles(old => old.filter((_, index) => index !== i));
+            if (!resuming) request.current = null;
+          }}><Icon.X size={12} /></button>
+        </li>)}</ul>}
+        <div className="flex gap-2">
+          <Button type="submit" variant="primary" disabled={!accepted || busy}>{resuming ? "Resume upload" : "Upload dataset"}</Button>
+          {resuming && <Button type="button" disabled={busy} onClick={() => { resetUpload(); setError(null); }}>Cancel</Button>}
+        </div>
+        <p className="text-[11px] leading-relaxed text-ink-3">The group host keeps the files. Chunks it already has are not sent again.</p>
+      </form>
+    </Card>
+  );
+
+  return (
+    <div className="grid items-stretch gap-5 lg:grid-cols-[minmax(0,1fr)_400px]">
+      <Card title="Datasets" aside={library.data && <span className="num">{library.data.length}</span>} pad={false}>
+        {library.error ? <div className="p-5"><Notice tone="error">{library.error.status === 404 ? "Update the group host to use datasets." : library.error.message}</Notice></div>
+          : !library.data ? <p className="p-5 text-xs text-ink-3">Loading…</p>
+          : !library.data.length ? <div className="p-5"><Empty title="No datasets yet">Upload a folder once and use it in any job in this group.</Empty></div>
+          : <ul className="divide-y divide-line/60">{library.data.map(dataset => <li key={dataset.id} className="flex flex-wrap items-center gap-3 px-5 py-3">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-[6px] bg-surface-3 text-ink-2"><Icon.Database size={16} /></span>
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[13px] font-medium text-ink">{dataset.name}</div>
+              <div className="num mt-0.5 text-xs text-ink-3">{dataset.files.length} files · {bytes(dataset.files.reduce((sum, file) => sum + file.bytes, 0))}{!dataset.published && " · upload incomplete"}</div>
             </div>
-          </div>
-          <div className="flex gap-1">
-            {dataset.published && room.my_role !== "viewer" && <Button disabled={busy} onClick={() => onUse(dataset)}>Use in a job</Button>}
-            {!dataset.published && dataset.can_resume && <Button disabled={busy} onClick={() => {
-              request.current = dataset.id; setName(dataset.name); setFiles([]); setProgress(""); setError(null); setResuming(true);
-              if (picker.current) { picker.current.value = ""; picker.current.focus(); }
-            }}>Resume</Button>}
-            {dataset.can_remove && <Button variant="ghost" disabled={busy} onClick={() => setRemove(dataset)}>Remove</Button>}
-          </div>
-        </div>)}
-      </div>
+            <div className="flex gap-2">
+              {dataset.published && room.my_role !== "viewer" && <Button variant="primary" disabled={busy} onClick={() => onUse(dataset)}><Icon.Play size={12} /> Use in a job</Button>}
+              {!dataset.published && dataset.can_resume && <Button disabled={busy} onClick={() => {
+                request.current = dataset.id; setName(dataset.name); setFiles([]); setProgress(""); setError(null); setResuming(true);
+                if (picker.current) { picker.current.value = ""; picker.current.click(); }
+              }}>Resume</Button>}
+              {dataset.can_remove && <Button variant="ghost" disabled={busy} onClick={() => setRemove(dataset)}>Remove</Button>}
+            </div>
+          </li>)}</ul>}
+      </Card>
+      {room.my_role !== "viewer" && !library.error && uploadCard}
       {remove && <Modal title={`Remove ${remove.name}?`} onClose={() => setRemove(null)} footer={<>
         <Button onClick={() => setRemove(null)} disabled={busy}>Cancel</Button>
         <Button variant="danger" disabled={busy} onClick={async () => {
@@ -140,6 +147,6 @@ export function DatasetLibrary({ room, onUse }: { room: RoomView; onUse: (datase
       </>}>
         <p className="text-sm text-ink-2">Datasets attached to job history are kept with those jobs.</p>
       </Modal>}
-    </Card>
+    </div>
   );
 }

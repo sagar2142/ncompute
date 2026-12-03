@@ -7,8 +7,15 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ### Changed
 - Desktop app on React 19, Vite 8, TypeScript 7, Tailwind CSS 4.3 and Tauri 2.13. Building it needs Node.js 22.12 or newer.
+- Calmer look: status badges, tags, switches, buttons and fields have no outlines, only a soft fill. Cards side
+  by side end on the same line, and Home puts your group next to recent activity.
+- Jobs is a workspace: your group's jobs in a searchable list on the left, the open job on the right with Overview,
+  Output, Files, Placement and per-trial tabs. New jobs open in an editor with line numbers next to their runtime,
+  resources and placement settings. Datasets and Schedules have their own tabs under Run jobs.
 
 ### Added
+- Bash jobs: write a shell script instead of Python for a script, batch or sweep. Choose PyTorch on the CPU as a
+  runtime too. Each runtime shows on how many online computers it is ready.
 - Find your way in five sections: Home, Run jobs, My group, This PC and Settings, with each section's pages as tabs.
 - See in plain language why a job is waiting, computer by computer, and who can change it.
 - Game mode: no new shared work starts while a game or other full-screen app is open, and running shared work moves
@@ -19,12 +26,25 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 - Post-quantum protection: connections between computers and to the group host use the hybrid X25519MLKEM768 key
   exchange, so recorded traffic stays private against future quantum computers. Older versions still connect.
 - Peer connections recover within seconds after a network change (another Wi-Fi, a cable, a new address).
+- Backup host: on the hosting computer, choose another computer in your group as its backup host
+  (*My group → Groups & invites*). It keeps a copy of the group, and when the host is away you can
+  host the group from that computer with the same join codes. Computers on the network move to it
+  by themselves, and the old host joins it as a member when it comes back. Jobs and job history
+  stay on the old host.
+- Computers follow their group host to a new address on the local network without a new join code.
+- Python SDK: `@ncompute.remote` runs a function from your own Python code on your group's computers
+  through the Ncompute app, with `.submit()` and `.map()` for several calls at once. Arguments and
+  results are JSON only.
 - Run reviewed Python project folders. Each run keeps a group-scoped snapshot and downloadable outputs.
 - Run image or CSV batches with independent retries. Compare experiment sweep results by parameter combination.
 - Browse job history, download files and log tails, and rerun with editable settings and saved inputs.
 - Keep a group online from the Windows system tray and use the tray to invite computers or pause sharing.
 
 ### Fixed
+- Updating the app's engine keeps its job environments (no second import of the PyTorch archive,
+  no re-download from other computers). If the update cannot be applied in place, the engine is
+  installed fresh as before.
+- Control-plane lease tests no longer depend on a 2-second wall clock and pass on a busy machine.
 - Development dependencies: vitest 5; Tailwind 4.3 no longer pulls in tar (npm audit reports no vulnerabilities).
 - Require live job assignments for worker inputs and reject cross-group object references and expired execution leases.
 - Keep checkpoint and output access inside the worker workspace, and cap workload logs in memory and on disk.

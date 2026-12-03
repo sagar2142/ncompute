@@ -41,7 +41,7 @@ export function SidebarUpdate({ collapsed, onOpen }: { collapsed: boolean; onOpe
       </div>
     );
   return (
-    <div className="mx-3 mb-3 rounded-[6px] border border-[var(--ok)]/40 bg-side-2 p-3">
+    <div className="mx-3 mb-3 rounded-[6px] bg-side-2 p-3">
       <div className="flex items-center gap-2 text-[12px] font-semibold text-side-ink">
         <span className="text-[var(--ok)]">
           <Icon.Download size={14} />
@@ -67,7 +67,7 @@ export function UpdateMemo({ onOpen }: { onOpen: () => void }) {
     setSeen(available.version);
   };
   return (
-    <div role="status" className="fixed bottom-5 right-5 z-40 w-[360px] max-w-[calc(100vw-40px)] rounded-[var(--radius)] border border-line bg-surface shadow-2xl">
+    <div role="status" className="fixed bottom-5 right-5 z-40 w-[360px] max-w-[calc(100vw-40px)] rounded-[var(--radius)] bg-raised shadow-2xl">
       <div className="flex items-start gap-3 p-4">
         <span className="flex size-9 shrink-0 items-center justify-center rounded-[6px] bg-accent text-accent-fg">
           <Icon.Download size={17} />

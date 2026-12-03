@@ -20,6 +20,7 @@
   --surface: #fdfcfa;
   --surface-2: #f6f5f1;
   --surface-3: #eeede8;
+  --raised: #ffffff;
   --border: #e2e0d9;
   --border-strong: #cdcac1;
 
@@ -70,6 +71,7 @@
     --surface: #1a1a18;
     --surface-2: #20201d;
     --surface-3: #282825;
+    --raised: #302f2c;
     --border: #2d2c29;
     --border-strong: #3d3c38;
     --text: #efede7;
@@ -110,6 +112,7 @@
   --surface: #1a1a18;
   --surface-2: #20201d;
   --surface-3: #282825;
+  --raised: #302f2c;
   --border: #2d2c29;
   --border-strong: #3d3c38;
   --text: #efede7;

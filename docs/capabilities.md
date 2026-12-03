@@ -86,7 +86,7 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Fixed app frame (no sideways scrolling), one page grid, collapsing sidebar, no capsule shapes | ✅ |
 | Two real laptops (Device A RTX 3050 ↔ friend's laptop RTX 4060) on one Wi-Fi | ✅ see `benchmarks/two-laptops.md` |
 | Automatic signed app updates through the group host (`scripts/release.ps1`), online address optional (ADR-0020) | ✅ |
-| Engine data that survives an engine upgrade | ⏳ an upgrade re-imports the engine and re-fetches images |
+| Engine data that survives an engine upgrade | 🧪 the update unpacks over the installed engine and keeps `/var/lib/ncompute` (images, containers); falls back to a clean re-import on failure. Opt-in WSL test `engine_update_keeps_job_environments` written, not yet run |
 | macOS / Linux desktop builds | ⏳ the engine is Windows-only; Linux uses Docker Engine directly |
 
 ## Networking, execution, storage, migration
@@ -100,6 +100,8 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Length-delimited Protobuf framing with a pre-allocation size limit | ✅ |
 | Direct connection to advertised candidates (LAN / reachable addresses) | ✅ |
 | LAN discovery of group hosts (mDNS, information only; finds a host whose address changed, verified by the join code's pin; ADR-0025) | ✅ |
+| Members follow their host to a new address on the local network (same pin, verified over TLS; ADR-0027) | ✅ unit-tested; ⏳ not yet run on two physical computers |
+| Backup host: the host's owner names a computer that keeps a sealed copy of the group and the host key, and can take over hosting with the same join codes; the old host stands down when it returns (ADR-0027) | 🧪 control plane integration-tested; takeover, follow and stand-down not yet run on two physical computers. Takeover is manual; jobs and history stay on the old host |
 | STUN server-reflexive candidates (from the QUIC socket itself) | ✅ (RFC 5769 test vector; live agents against `nc-relay`) |
 | Hole punching (dialer sends Initials, the other side punches) | 🧪 implemented; **not yet verified across real NATs** (needs two networks) |
 | Ciphertext relay fallback (`nc-relay`, signed per-pair tickets, end-to-end pinned TLS, per-session rate cap) | ✅ (live agents relay-only: migration bitwise identical) |
@@ -113,6 +115,8 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Execution leases with epoch fencing; self-fencing at L − margin; lease reaping; re-placement under a new epoch | ✅ |
 | In-sandbox lease supervisor (orphaned containers stop when the agent dies) | ✅ for Ncompute worker images (ADR-0011); third-party images rely on fencing + restart reconciliation |
 | Job submission, cancellation, retries, OOM exclusion, device rejection with exclusion | ✅ |
+| Python `@ncompute.remote`: run a function from the submitter's own code through the local agent (source + JSON arguments shipped as an inline job; JSON result; `.submit`, `.map`) | ✅ tested against a local fake agent that runs the generated program; ⏳ not yet run against a live group |
+| Bash jobs (script, batch, sweep) in the CPU Python image: `bash /nc/in/run.sh`, progress via a `##NC` stdout line, result via `/nc/out/result.json` | ✅ starter scripts run in `python:3.12-slim` read-only, as nobody, without network; ⏳ not yet run through a live group |
 | GPU workloads in the sandbox (granted GPU by UUID; same hardening as CPU workloads) | ✅ Phase 6, verified on Device A (RTX 3050, Docker Desktop WSL2): only the granted GPU visible, non-root, read-only root |
 | GPU memory (VRAM) limit enforced inside the container | ❌ reserved by admission only: Docker cannot cap GPU memory and consumer GPUs have no MIG |
 | Scheduler: hard filters (consent, availability window, image allow-list, network/GPU permission, sandbox, health, battery, reliability, capacity) + ECT scoring + per-candidate explanation | ✅ (p95 0.013 ms at 64 candidates) |

@@ -154,7 +154,7 @@ export function Sharing() {
                     f(s);
                   });
                 return (
-                  <div key={g.uuid} className="flex flex-col gap-3 rounded-md border border-line p-3">
+                  <div key={g.uuid} className="flex flex-col gap-3 rounded-md bg-surface-2 p-3">
                     <div className="flex items-center justify-between">
                       <span className="text-[13px] font-medium text-ink">{g.name}</span>
                       <Toggle label={`Share ${g.name}`} checked={!!share?.shared} onChange={(v) => upsert((s) => (s.shared = v))} />
@@ -208,7 +208,7 @@ export function Sharing() {
                           const win = p.availability.windows[i]!;
                           win.days = win.days.includes(di) ? win.days.filter((x) => x !== di) : [...win.days, di].sort();
                         })}
-                        className={`h-7 w-9 rounded border text-[11px] ${w.days.includes(di) ? "border-accent bg-accent-soft text-ink" : "border-line-strong text-ink-2"}`}
+                        className={`h-7 w-9 rounded text-[11px] font-medium transition-colors ${w.days.includes(di) ? "bg-accent text-accent-fg" : "bg-surface-3 text-ink-2 hover:text-ink"}`}
                       >
                         {d}
                       </button>

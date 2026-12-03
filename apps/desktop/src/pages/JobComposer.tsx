@@ -1,117 +1,25 @@
-import { useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from "react";
-import { Button, Card, cx, Field, inputClass, Notice } from "../components/ui";
+import { useRef, useState, type ChangeEvent, type DragEvent, type FormEvent, type ReactNode } from "react";
+import { CodeEditor } from "../components/CodeEditor";
 import { EstimatePanel } from "../components/EstimatePanel";
-import { AgentError, api, PYTORCH_CUDA_IMAGE as CUDA_IMAGE } from "../lib/api";
+import { FilePick } from "../components/FilePick";
+import { Icon } from "../components/icons";
+import { Button, Card, cx, Field, inputClass, Notice } from "../components/ui";
+import { AgentError, api } from "../lib/api";
 import { bytes } from "../lib/format";
+import {
+  commandFor, CUDA_IMAGE, cudaScript, datasetBash, datasetPython, isStarter, kind as kindOf, KINDS, PYTHON_IMAGE,
+  runtime as runtimeById, runtimeOf, RUNTIMES, starter, type JobKind, type RuntimeId,
+} from "../lib/jobRuntimes";
 import { csvItems, droppedFiles, encodeFiles, folderFiles, MAX_FILES, MAX_FILE_BYTES, MAX_ITEMS, sweepPlan } from "../lib/jobWorkspace";
 import type { DraftFile, ParameterDraft } from "../lib/jobWorkspace";
 import { usePoll } from "../lib/store";
 import type { BatchItem, Dataset, ExecutionMode, GpuCapacity, JobPlan, JobSpec, JobView, RoomView } from "../lib/types";
 
-type RunMode = "script" | "project" | "batch" | "sweep" | "training";
-const modes: { id: RunMode; label: string }[] = [
-  { id: "script", label: "Python script" }, { id: "project", label: "Project folder" },
-  { id: "batch", label: "Batch job" }, { id: "sweep", label: "Experiment sweep" },
-  { id: "training", label: "Multi-PC training" },
-];
-const sample = `import hashlib
-import ncompute
-
-n = 2_000_000
-h = hashlib.sha256()
-for i in range(n):
-    h.update(i.to_bytes(8, "little"))
-    if i % 200_000 == 0:
-        ncompute.progress(i / n, step=i)
-
-ncompute.progress(1.0)
-ncompute.result({"sha256": h.hexdigest(), "n": n})
-`;
-
-const templates: Record<RunMode, string> = {
-  script: sample,
-  project: "",
-  batch: `import hashlib, json, os
-from pathlib import Path
-import ncompute
-
-item = json.loads(os.environ["NC_BATCH_ITEM"])
-if item["kind"] == "file":
-    path = Path("/nc/in/project") / item["path"]
-    with path.open("rb") as file:
-        digest = hashlib.file_digest(file, "sha256").hexdigest()
-    ncompute.result({"file": item["path"], "sha256": digest})
-else:
-    ncompute.result({"row": item["values"]})
-`,
-  sweep: `import json, os
-import ncompute
-
-params = json.loads(os.environ["NC_PARAMETERS"])
-n = params["n"]
-ncompute.result({"sum": sum(range(n))})
-`,
-  training: `import torch
-from ncompute.training import run_round
-
-torch.manual_seed(42)
-x = torch.randn(4096, 16)
-y = x[:, :4].sum(dim=1, keepdim=True)
-model = torch.nn.Linear(16, 1).cuda()
-optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
-
-def shard_loss(model, rank, workers):
-    start, end = len(x) * rank // workers, len(x) * (rank + 1) // workers
-    loss = torch.nn.functional.mse_loss(model(x[start:end].cuda()), y[start:end].cuda())
-    return loss, end - start
-
-run_round(model, optimizer, shard_loss)
-`,
-};
-
-const datasetExample = `from pathlib import Path
-import ncompute
-
-files = [path for path in Path("/nc/in/project").rglob("*") if path.is_file()]
-ncompute.result({"files": len(files), "bytes": sum(path.stat().st_size for path in files)})
-`;
-
 const cudaDriverMajor = 13;
 const cudaRequirements = { min_compute_capability: { major: 7, minor: 5 }, min_cuda_driver: `${cudaDriverMajor}.0` };
 
-const cudaExample = `from pathlib import Path
-import json, os
-import ncompute
-import torch
-from ncompute.checkpoint import Checkpointer
-from ncompute.torch import load_training_state, save_training_state
-
-params = json.loads(os.environ.get("NC_PARAMETERS", "{}"))
-torch.manual_seed(31)
-model = torch.nn.Linear(16, 1).cuda()
-optimizer = torch.optim.AdamW(model.parameters(), lr=float(params.get("learning_rate", 0.01)))
-x = torch.randn(4096, 16, device="cuda")
-y = x[:, :4].sum(dim=1, keepdim=True)
-
-checkpoint = Checkpointer()
-previous = checkpoint.restore()
-start = load_training_state(previous, model, optimizer)["step"] if previous else 0
-for step in range(start, 100):
-    optimizer.zero_grad()
-    loss = torch.nn.functional.mse_loss(model(x), y)
-    loss.backward()
-    optimizer.step()
-    if (step + 1) % 10 == 0:
-        ncompute.progress((step + 1) / 100, step=step + 1)
-    if checkpoint.should_checkpoint():
-        checkpoint.save(lambda directory: save_training_state(directory, model, optimizer, step=step + 1), step=step + 1)
-
-torch.save(model.state_dict(), Path("/nc/out/model.pt"))
-ncompute.result({"loss": torch.nn.functional.mse_loss(model(x), y).item(), "gpu": torch.cuda.get_device_name(0), "parameters": params})
-`;
-
 export const defaultJob: JobSpec = {
-  name: "sha256-batch", image: "ncompute/worker-python:3.12-cpu", command: [], env: {},
+  name: "sha256-batch", image: PYTHON_IMAGE, command: [], env: {},
   resources: { cpu_millicores: 250, memory_bytes: 256 * 2 ** 20, storage_bytes: 0, gpu: null },
   checkpoint: { adapter: "none", interval_seconds: null, replicas: 2 },
   inputs: [], mode: "AUTO", placement: { prefer_device: null, avoid_devices: [], pin_device: null },
@@ -119,24 +27,44 @@ export const defaultJob: JobSpec = {
   max_retries: 2, network: false, partitions: null, reduce: false, inline_files: {},
 };
 
+const KIND_ICON: Record<JobKind, (size: number) => ReactNode> = {
+  script: (s) => <Icon.Code size={s} />,
+  project: (s) => <Icon.Folder size={s} />,
+  batch: (s) => <Icon.Layers size={s} />,
+  sweep: (s) => <Icon.Grid size={s} />,
+  training: (s) => <Icon.Network size={s} />,
+};
+
+export const RUNTIME_ICON: Record<RuntimeId, (size: number) => ReactNode> = {
+  python: (s) => <Icon.Code size={s} />,
+  bash: (s) => <Icon.Terminal size={s} />,
+  pytorch: (s) => <Icon.Chip size={s} />,
+  cuda: (s) => <Icon.Gpu size={s} />,
+};
+
 type PickedFolder = { reviewed: DraftFile[]; skipped: number };
 
-export function JobComposer({ room, replay, dataset, onCancel, onSubmitted, onTrainingSubmitted }: {
-  room: RoomView; replay: JobView | null; dataset?: Dataset | null; onCancel: () => void; onSubmitted: (id: string) => void; onTrainingSubmitted: () => void;
+/** The job editor: what to run (kind, code, inputs) on the left, how and where on the right. */
+export function JobComposer({ room, replay, dataset, initialKind, initialRuntime, onCancel, onSubmitted, onTrainingSubmitted }: {
+  room: RoomView; replay: JobView | null; dataset?: Dataset | null; initialKind?: JobKind; initialRuntime?: RuntimeId;
+  onCancel: () => void; onSubmitted: (id: string) => void; onTrainingSubmitted: () => void;
 }) {
   const original = replay?.spec;
   const base = original ?? defaultJob;
-  const initialMode: RunMode = original?.plan?.kind ?? (original?.project?.entry ? "project" : "script");
-  const [mode, setMode] = useState<RunMode>(initialMode);
-  const [name, setName] = useState(dataset ? "Inspect dataset" : base.name);
-  const [script, setScript] = useState(original?.inline_files["main.py"] ?? (dataset ? datasetExample : templates[initialMode]));
-  const [image, setImage] = useState(base.image);
+  const originalRuntime = original ? runtimeOf(original) : null;
+  const firstMode: JobKind = original ? (original.plan?.kind ?? (original.project?.entry ? "project" : "script")) : initialKind ?? "script";
+  const firstRuntime: RuntimeId = originalRuntime ?? (firstMode === "training" ? "cuda" : initialRuntime && kindOf(firstMode).runtimes.includes(initialRuntime) ? initialRuntime : "python");
+  const exampleFor = (k: JobKind, r: RuntimeId) => (dataset && k !== "training" ? (r === "bash" ? datasetBash : datasetPython) : starter(k, r));
+  const [mode, setMode] = useState<JobKind>(firstMode);
+  const [rt, setRt] = useState<RuntimeId>(firstRuntime);
+  const [name, setName] = useState(original ? base.name : dataset ? "Inspect dataset" : defaultName(firstMode, firstRuntime));
+  const [script, setScript] = useState(original?.inline_files[runtimeById(firstRuntime).file] ?? exampleFor(firstMode, firstRuntime));
   const [vramMiB, setVramMiB] = useState((base.resources.gpu?.vram_bytes ?? 1024 * 2 ** 20) / 2 ** 20);
-  const [checkpoint, setCheckpoint] = useState(base.checkpoint.adapter);
+  const [checkpoint, setCheckpoint] = useState(original ? base.checkpoint.adapter : firstRuntime === "cuda" && firstMode !== "training" ? "pytorch" : "none");
   const [workers, setWorkers] = useState<string[]>([]);
   const [rounds, setRounds] = useState(8);
-  const [cores, setCores] = useState(base.resources.cpu_millicores / 1000);
-  const [memMiB, setMemMiB] = useState(base.resources.memory_bytes / 2 ** 20);
+  const [cores, setCores] = useState(original ? base.resources.cpu_millicores / 1000 : firstRuntime === "cuda" || firstRuntime === "pytorch" ? 1 : 0.25);
+  const [memMiB, setMemMiB] = useState(original ? base.resources.memory_bytes / 2 ** 20 : firstRuntime === "cuda" ? 2048 : firstRuntime === "pytorch" ? 1024 : 256);
   const [placement, setPlacement] = useState<ExecutionMode>(base.mode);
   const [pin, setPin] = useState(base.placement.pin_device ?? "");
   const [estimate, setEstimate] = useState(base.estimate.reference_runtime_s?.toString() ?? "");
@@ -150,7 +78,7 @@ export function JobComposer({ room, replay, dataset, onCancel, onSubmitted, onTr
   const [batchPrefix, setBatchPrefix] = useState("");
   const [params, setParams] = useState<ParameterDraft[]>(original?.plan?.kind === "sweep"
     ? Object.entries(original.plan.parameters).map(([name, values]) => ({ name, values: JSON.stringify(values) }))
-    : [{ name: "n", values: "[10000, 50000, 100000]" }]);
+    : firstRuntime === "cuda" ? [{ name: "learning_rate", values: "[0.003, 0.01, 0.03]" }] : [{ name: "n", values: "[10000, 50000, 100000]" }]);
   const [folder, setFolder] = useState<PickedFolder | null>(null);
   const [exclude, setExclude] = useState<Set<string>>(new Set());
   const [entry, setEntry] = useState(original?.project?.entry ?? "");
@@ -160,6 +88,9 @@ export function JobComposer({ room, replay, dataset, onCancel, onSubmitted, onTr
   const request = useRef<{ payload: string; id: string } | null>(null);
   const saved = usePoll(() => replay && original?.project?.snapshot ? api.workspaceFiles(replay.id) : Promise.resolve(null), 0);
 
+  const r = runtimeById(rt);
+  const image = original && rt === originalRuntime ? original.image : r.image;
+  const usesCuda = rt === "cuda";
   const needsFolder = mode === "project" || (mode === "batch" && source === "images");
   const selected = folder?.reviewed.filter(file => !exclude.has(file.path)) ?? [];
   const selectedBytes = selected.reduce((sum, { file }) => sum + file.size, 0);
@@ -167,10 +98,10 @@ export function JobComposer({ room, replay, dataset, onCancel, onSubmitted, onTr
   const scripts = paths.filter(path => path.endsWith(".py"));
   const overLimit = selected.length > MAX_FILES || selectedBytes > MAX_FILE_BYTES;
   const fileReview = folder?.reviewed ?? [];
-  const usesCuda = image === CUDA_IMAGE || (image === base.image && !!base.resources.gpu);
   const sharesEnoughVram = (gpu: GpuCapacity) =>
     gpu.shared && Math.min(gpu.vram_bytes.contributed, gpu.vram_bytes.available + gpu.vram_bytes.utilized) - gpu.vram_bytes.reserved >= vramMiB * 2 ** 20;
-  const gpuCandidates = room.devices.filter(device => !device.revoked && device.online && device.capacity?.gpus.some(sharesEnoughVram));
+  const online = room.devices.filter(device => !device.revoked && device.online);
+  const gpuCandidates = online.filter(device => device.capacity?.gpus.some(sharesEnoughVram));
   const compatibleGpus = image === CUDA_IMAGE ? gpuCandidates.filter(device => device.capacity?.gpus.some(gpu => {
     const cc = gpu.compute_capability;
     const minimum = cudaRequirements.min_compute_capability;
@@ -180,41 +111,47 @@ export function JobComposer({ room, replay, dataset, onCancel, onSubmitted, onTr
   })) : gpuCandidates;
   const preparedGpus = compatibleGpus.filter(device => device.summary?.cached_images?.includes(image));
   const unavailableWorkers = workers.filter(id => !preparedGpus.some(device => device.id === id));
+  const showEditor = mode !== "project" && !(mode === "training" && dataset && entry);
+  const readyOn = (img: string) => online.filter(device => device.summary?.cached_images?.includes(img)).length;
 
-  function changeImage(next: string) {
-    setImage(next);
-    if (next === CUDA_IMAGE) {
-      if (script === templates[mode] && (mode === "script" || mode === "sweep")) {
-        setScript(cudaExample);
-        setCheckpoint("pytorch");
-      }
-      if (mode === "sweep" && params.length === 1 && params[0]?.name === "n") setParams([{ name: "learning_rate", values: "[0.003, 0.01, 0.03]" }]);
-      if (memMiB === 256) setMemMiB(2048);
-      if (cores === 0.25) setCores(1);
+  /** Resources, checkpoints and sweep parameters that suit a runtime, when the user kept the defaults. */
+  function fitRuntime(next: RuntimeId, k: JobKind) {
+    if (next === "cuda") {
+      if (k === "script" || k === "sweep") setCheckpoint("pytorch");
+      if (memMiB < 2048) setMemMiB(2048);
+      if (cores < 1) setCores(1);
+    } else {
+      if (!(original && next === originalRuntime)) setCheckpoint("none");
+      if (next === "pytorch" && memMiB < 1024) setMemMiB(1024);
+      if (next === "pytorch" && cores < 1) setCores(1);
     }
-    if (next !== CUDA_IMAGE && script === cudaExample) setScript(templates[mode]);
-    if (next !== CUDA_IMAGE && next !== original?.image) setCheckpoint("none");
+    if (k === "sweep" && params.length === 1) {
+      if (next === "cuda" && params[0]?.name === "n") setParams([{ name: "learning_rate", values: "[0.003, 0.01, 0.03]" }]);
+      if (next !== "cuda" && params[0]?.name === "learning_rate") setParams([{ name: "n", values: "[10000, 50000, 100000]" }]);
+    }
   }
 
-  function changeMode(next: RunMode) {
-    if (script === templates[mode] || script === cudaExample) {
-      setScript(image === CUDA_IMAGE && (next === "script" || next === "sweep") ? cudaExample : templates[next]);
-    }
+  function changeRuntime(next: RuntimeId) {
+    if (next === rt) return;
+    if (isStarter(script) || !script.trim()) setScript(exampleFor(mode, next));
+    fitRuntime(next, mode);
+    if (name === defaultName(mode, rt)) setName(defaultName(mode, next));
+    setRt(next);
+  }
+
+  function changeMode(next: JobKind) {
+    if (next === mode) return;
+    const nextRt = kindOf(next).runtimes.includes(rt) ? rt : kindOf(next).runtimes[0]!;
+    if (isStarter(script) || !script.trim() || script === cudaScript) setScript(exampleFor(next, nextRt));
+    fitRuntime(nextRt, next);
+    if (next === "training" && memMiB < 2048) setMemMiB(2048);
+    if (name === defaultName(mode, rt)) setName(defaultName(next, nextRt));
     setMode(next);
-    if (next === "sweep" && image === CUDA_IMAGE && params.length === 1 && params[0]?.name === "n") {
-      setParams([{ name: "learning_rate", values: "[0.003, 0.01, 0.03]" }]);
-    }
-    if (next === "training") {
-      setImage(CUDA_IMAGE);
-      setScript(templates.training);
-      if (memMiB === 256) setMemMiB(2048);
-      if (cores === 0.25) setCores(1);
-      if (name === base.name) setName("PyTorch training");
-    }
+    setRt(nextRt);
     setError(null);
     setFolder(null);
     setExclude(new Set());
-    setEntry(next === "project" && dataset ? scripts.find(path => path === "main.py") ?? scripts[0] ?? "" : next === initialMode ? original?.project?.entry ?? "" : "");
+    setEntry(next === "project" && dataset ? scripts.find(path => path === "main.py") ?? scripts[0] ?? "" : next === firstMode ? original?.project?.entry ?? "" : "");
   }
 
   function showFolder(next: PickedFolder) {
@@ -261,6 +198,15 @@ export function JobComposer({ room, replay, dataset, onCancel, onSubmitted, onTr
     finally { setReading(false); }
   }
 
+  const gpuResources = () => usesCuda ? {
+    ...base.resources.gpu,
+    vram_bytes: Math.round(vramMiB * 2 ** 20),
+    ...(image === CUDA_IMAGE ? cudaRequirements : {}),
+  } : null;
+  const estimateClass = usesCuda ? "pytorch-cuda" : rt === "pytorch" ? "pytorch-cpu" : original && rt === originalRuntime ? base.estimate.class : "cpu-batch";
+  // A rerun keeps its own command (extra arguments) unless its runtime changed.
+  const command = mode === "project" ? [] : original && rt === originalRuntime && rt !== "bash" && !original.project?.entry ? base.command : commandFor(rt);
+
   async function submit(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
@@ -270,7 +216,7 @@ export function JobComposer({ room, replay, dataset, onCancel, onSubmitted, onTr
       let plan: JobPlan | null = null;
       let count = parts;
       let project: JobSpec["project"] = !folder && dataset ? { snapshot: dataset.id, entry: null }
-        : mode === initialMode && !folder ? original?.project ?? null : null;
+        : mode === firstMode && !folder ? original?.project ?? null : null;
       if (needsFolder) {
         const snapshot = folder ? null : dataset?.id ?? original?.project?.snapshot ?? null;
         if (!snapshot && !selected.length) throw new Error("Choose the project or batch folder first.");
@@ -291,23 +237,16 @@ export function JobComposer({ room, replay, dataset, onCancel, onSubmitted, onTr
       if (plan && new TextEncoder().encode(JSON.stringify(plan)).length > 128 * 1024) throw new Error("Reduce the batch or sweep settings to 128 KiB.");
       if (mode === "training" && dataset && entry) project = { snapshot: dataset.id, entry };
       const partitioned = !!plan || count > 1;
+      const { ["main.py"]: _main, ["run.sh"]: _sh, ...otherFiles } = base.inline_files;
       const spec: JobSpec = {
-        ...base, name: name.trim(), image, project, plan, collect_outputs: true,
-        command: original?.project?.entry && mode !== "project" ? [] : base.command,
-        resources: {
-          ...base.resources, cpu_millicores: Math.round(cores * 1000), memory_bytes: Math.round(memMiB * 2 ** 20),
-          gpu: usesCuda ? {
-            ...base.resources.gpu,
-            vram_bytes: Math.round(vramMiB * 2 ** 20),
-            ...(image === CUDA_IMAGE ? cudaRequirements : {}),
-          } : null,
-        },
+        ...base, name: name.trim(), image, project, plan, collect_outputs: true, command,
+        resources: { ...base.resources, cpu_millicores: Math.round(cores * 1000), memory_bytes: Math.round(memMiB * 2 ** 20), gpu: gpuResources() },
         checkpoint: { ...base.checkpoint, adapter: checkpoint, interval_seconds: checkpoint === "pytorch" ? base.checkpoint.interval_seconds ?? 60 : base.checkpoint.interval_seconds },
         placement: { ...base.placement, pin_device: pin || null },
-        estimate: { ...base.estimate, class: usesCuda ? "pytorch-cuda" : base.estimate.class, reference_runtime_s: estimate === "" ? null : +estimate },
+        estimate: { ...base.estimate, class: estimateClass, reference_runtime_s: estimate === "" ? null : +estimate },
         mode: partitioned ? "DISTRIBUTED" : placement === "DISTRIBUTED" ? "AUTO" : placement,
         max_retries: retries, partitions: partitioned ? count : null, reduce: !plan && count > 1 && reduce,
-        inline_files: mode === "project" || (mode === "training" && project?.entry) ? base.inline_files : { ...base.inline_files, "main.py": script },
+        inline_files: mode === "project" || (mode === "training" && project?.entry) ? base.inline_files : { ...otherFiles, [r.file]: script },
       };
       if (!spec.name || new TextEncoder().encode(spec.name).length > 120) throw new Error("Enter a job name of up to 120 UTF-8 bytes.");
       if (mode === "training") {
@@ -345,167 +284,270 @@ export function JobComposer({ room, replay, dataset, onCancel, onSubmitted, onTr
     : parts;
   const fanOut = Math.min(tasks, 256);
   const estimateSpec: JobSpec | null = mode === "training" || !Number.isFinite(cores) || cores <= 0 || memMiB < 32 ? null : {
-    ...base, name: name.trim() || "Estimate", image, project: null, plan: null, collect_outputs: false, objects: [],
-    inline_files: { "main.py": "" },
-    resources: {
-      ...base.resources, cpu_millicores: Math.round(cores * 1000), memory_bytes: Math.round(memMiB * 2 ** 20),
-      gpu: usesCuda ? { ...base.resources.gpu, vram_bytes: Math.round(vramMiB * 2 ** 20), ...(image === CUDA_IMAGE ? cudaRequirements : {}) } : null,
-    },
+    ...base, name: name.trim() || "Estimate", image, command, project: null, plan: null, collect_outputs: false, objects: [],
+    inline_files: { [r.file]: "" },
+    resources: { ...base.resources, cpu_millicores: Math.round(cores * 1000), memory_bytes: Math.round(memMiB * 2 ** 20), gpu: gpuResources() },
     placement: { ...base.placement, pin_device: pin || null },
-    estimate: { ...base.estimate, class: usesCuda ? "pytorch-cuda" : base.estimate.class, reference_runtime_s: estimate === "" ? null : +estimate },
+    estimate: { ...base.estimate, class: estimateClass, reference_runtime_s: estimate === "" ? null : +estimate },
     mode: fanOut >= 2 ? "DISTRIBUTED" : placement === "DISTRIBUTED" ? "AUTO" : placement,
     partitions: fanOut >= 2 ? fanOut : null, reduce: false, max_retries: retries,
   };
+  const k = kindOf(mode);
+  const submitLabel = busy ? "Submitting…" : reading ? "Reading files…" : mode === "training" ? "Start training" : replay ? "Submit rerun" : fanOut >= 2 && mode !== "script" ? `Submit ${fanOut} runs` : "Submit job";
 
   return (
-    <Card title={replay ? `Rerun ${replay.name}` : "Submit a job"} aside={replay && <Button variant="ghost" onClick={onCancel} disabled={busy}>Cancel rerun</Button>}>
-      <form onSubmit={submit}>
-        <fieldset disabled={busy || reading} className="min-w-0 space-y-3">
-          <div className="flex flex-wrap gap-1" aria-label="Job type">
-            {modes.map(item => <Button key={item.id} aria-pressed={mode === item.id} variant={mode === item.id ? "primary" : "ghost"} onClick={() => { if (mode !== item.id) changeMode(item.id); }}>{item.label}</Button>)}
+    <form onSubmit={submit} className="flex flex-col gap-5">
+      <fieldset disabled={busy || reading} className="contents">
+        {/* Toolbar: what this is, and the one action. Stays in view while editing. */}
+        <div className="panel sticky top-0 z-10 flex flex-wrap items-center gap-3 px-4 py-3">
+          <span className="flex size-9 shrink-0 items-center justify-center rounded-[6px] bg-accent-soft text-accent">{mode === "script" ? RUNTIME_ICON[rt](17) : KIND_ICON[mode](17)}</span>
+          <div className="min-w-[220px] flex-1">
+            <input
+              aria-label="Job name"
+              className="h-8 w-full max-w-[480px] rounded-[6px] bg-transparent px-2 -ml-2 text-[15px] font-semibold text-ink transition-colors hover:bg-surface-3 focus:bg-surface-3 focus:outline-none focus:ring-2 focus:ring-accent/40"
+              value={name} onChange={e => setName(e.target.value)} maxLength={120} required
+            />
+            <div className="text-[11px] text-ink-3">{replay ? `Rerun of ${replay.name} · ` : ""}{k.label} · {r.name} {r.version} · {room.name}</div>
           </div>
-          <Field label="Job name"><input className={inputClass} value={name} onChange={e => setName(e.target.value)} maxLength={120} required /></Field>
-          <Field label="Job environment">
-            <select className={inputClass} value={image} disabled={mode === "training"} onChange={e => changeImage(e.target.value)}>
-              <option value={defaultJob.image}>Python · CPU</option>
-              <option value={CUDA_IMAGE}>PyTorch · NVIDIA GPU</option>
-              {original && ![defaultJob.image, CUDA_IMAGE].includes(original.image) && <option value={original.image}>{original.image}</option>}
-            </select>
-          </Field>
-          {usesCuda && <>
-            <Field label="GPU memory per worker (MiB)" hint="Each worker needs its own GPU with enough shared memory.">
-              <input className={inputClass} type="number" min={1} max={1048576} value={vramMiB} onChange={e => setVramMiB(+e.target.value)} required />
-            </Field>
-            <p className="text-xs text-ink-2">{preparedGpus.length > 0
-              ? `PyTorch available on ${preparedGpus.map(device => device.name).join(", ")}`
-              : compatibleGpus.length > 0
-                ? "Waiting for the PyTorch environment. Check Engine on the GPU computers."
-                : gpuCandidates.length > 0
-                  ? "Use an NVIDIA Turing or newer GPU with a driver that supports CUDA 13.0."
-                  : "Waiting for a computer with enough shared GPU memory."}</p>
-          </>}
-          {mode === "training" && <>
-            <Field label="Training rounds" hint="Each round waits for all workers and saves one updated model.">
-              <input className={inputClass} type="number" min={1} max={32} value={rounds} onChange={e => setRounds(+e.target.value)} required />
-            </Field>
-            <fieldset className="space-y-2 rounded-md border border-line p-3">
-              <legend className="px-1 text-xs font-semibold">GPU workers</legend>
-              {preparedGpus.map(device => <label key={device.id} className="flex gap-2 text-sm">
-                <input type="checkbox" checked={workers.includes(device.id)} onChange={e => {
-                  setWorkers(old => e.target.checked ? [...old, device.id] : old.filter(id => id !== device.id));
-                }} />{device.name}
-              </label>)}
-              {unavailableWorkers.map(id => <label key={id} className="flex gap-2 text-sm text-ink-2">
-                <input type="checkbox" checked onChange={() => setWorkers(old => old.filter(worker => worker !== id))} />
-                {room.devices.find(device => device.id === id)?.name ?? "Previously selected computer"} (unavailable)
-              </label>)}
-              <p className="text-xs text-ink-2">Choose 2–8 computers. The first selected computer also combines each round's updates.</p>
-            </fieldset>
-            {dataset && scripts.length > 0 && <Field label="Training script">
-              <select className={inputClass} value={entry} onChange={e => setEntry(e.target.value)}>
-                <option value="">Use inline script</option>
-                {scripts.map(path => <option key={path} value={path}>{path}</option>)}
-              </select>
-            </Field>}
-          </>}
-          {dataset && !folder && <Notice tone="info">
-            {dataset.name} · {dataset.files.length} files available under <code>/nc/in/project</code>
-          </Notice>}
-          {mode === "batch" && <Field label="Batch input">
-            <select className={inputClass} value={source} onChange={e => {
-              setSource(e.target.value === "csv" ? "csv" : "images");
-              setFolder(null);
-              setExclude(new Set());
-              setError(null);
-            }}>
-              <option value="images">Files in a folder</option><option value="csv">Rows in a CSV</option>
-            </select>
-          </Field>}
-          {mode === "batch" && source === "csv" && <>
-            <Field label="CSV file" hint="The first row names the fields. Each data row runs as one job.">
-              <input className="block w-full py-1 text-sm" type="file" accept=".csv,text/csv" onChange={pickCsv} />
-            </Field>
-            {csvName && <p className="text-xs text-ink-2">{csvName} · {items?.length ?? 0} rows</p>}
-          </>}
-          {mode === "batch" && source === "images" && (dataset || folder) && <Field label="Batch path prefix" hint="Optional. Run only files under a prefix such as data/. All reviewed files remain available to the script.">
-            <input className={inputClass} value={batchPrefix} onChange={e => setBatchPrefix(e.target.value)} placeholder="data/" />
-          </Field>}
-          {needsFolder && <div onDragOver={e => e.preventDefault()} onDrop={dropFolder} className="space-y-3 rounded-md border border-line p-3">
-            <Field label={mode === "project" ? "Project folder" : "Batch folder"} hint="Choose or drop a folder. Review the files that will be shared with your group.">
-              <input className="block w-full py-1 text-sm" type="file" multiple {...{ webkitdirectory: "" }} onChange={pickFolder} />
-            </Field>
-            {folder && <>
-              <p className={cx("text-xs", overLimit ? "text-critical" : "text-ink-2")}>
-                {selected.length} selected · {bytes(selectedBytes)} · limit 512 files and 8 MiB
-                {folder.skipped > 0 && ` · ${folder.skipped} skipped`}
-              </p>
-              <div className="max-h-40 space-y-1 overflow-auto">
-                {fileReview.map(({ path, file }, i) => <label key={`${path}/${i}`} className="flex gap-2 text-xs">
-                  <input type="checkbox" checked={!exclude.has(path)} onChange={e => setExclude(old => {
-                    const next = new Set(old);
-                    if (e.target.checked) next.delete(path); else next.add(path);
-                    return next;
-                  })} />
-                  <span className="min-w-0 flex-1 break-all">{path}</span><span className="shrink-0 text-ink-2">{bytes(file.size)}</span>
-                </label>)}
+          <div className="flex items-center gap-2">
+            <Button variant="ghost" onClick={onCancel} disabled={busy}>Cancel</Button>
+            <Button type="submit" variant="primary" disabled={busy || reading || overLimit || (mode === "training" && workers.length < 2)}>
+              <Icon.Play size={13} /> {submitLabel}
+            </Button>
+          </div>
+        </div>
+        {error && <Notice tone="error">{error}</Notice>}
+
+        {/* Both columns end on one line: the last block on the left (usually the editor) takes up the rest. */}
+        <div className="grid items-stretch gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
+          <div className="flex min-w-0 flex-col gap-5 [&>:last-child]:flex-1">
+            <section className="panel min-w-0">
+              <div role="tablist" aria-label="Job type" className="flex gap-1 overflow-x-auto border-b border-line/40 px-3">
+                {KINDS.map(item => (
+                  <button key={item.id} type="button" role="tab" aria-selected={mode === item.id} onClick={() => changeMode(item.id)}
+                    className={cx("relative flex h-12 shrink-0 items-center gap-2 px-3 text-[13px] transition-colors",
+                      mode === item.id ? "font-medium text-ink" : "text-ink-2 hover:text-ink")}>
+                    <span className={mode === item.id ? "text-accent" : "text-ink-3"}>{KIND_ICON[item.id](15)}</span>
+                    {item.label}
+                    {mode === item.id && <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-[1px] bg-accent" aria-hidden />}
+                  </button>
+                ))}
               </div>
-            </>}
-            {!folder && original?.project?.snapshot && <div className="text-xs">
-              <p className="text-ink-2">Saved project snapshot{saved.data ? ` · ${saved.data.project.length} files` : ""}</p>
-              {saved.error && <Notice tone="error">{saved.error.message}</Notice>}
-              {saved.data && <ul className="mt-2 max-h-32 space-y-1 overflow-auto">{saved.data.project.map(file => <li key={file.path} className="break-all">{file.path}</li>)}</ul>}
-            </div>}
-            {mode === "project" && <Field label="Python entry script" hint="Files are available to the script under /nc/in/project.">
-              <select className={inputClass} value={entry} onChange={e => setEntry(e.target.value)} required>
-                <option value="">Choose a .py file</option>
-                {scripts.map(path => <option key={path} value={path}>{path}</option>)}
-              </select>
-            </Field>}
-          </div>}
-          {mode === "sweep" && <div className="space-y-2">
-            <p className="text-xs text-ink-2">Ncompute runs one trial for every combination. The script reads the current values from NC_PARAMETERS.</p>
-            {params.map((line, i) => <div key={i} className="grid grid-cols-[1fr_1.5fr_auto] items-end gap-2">
-              <Field label="Parameter"><input className={inputClass} value={line.name} onChange={e => setParams(p => p.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} required /></Field>
-              <Field label="Values (JSON list)"><input className={inputClass} value={line.values} onChange={e => setParams(p => p.map((x, j) => j === i ? { ...x, values: e.target.value } : x))} required /></Field>
-              <Button variant="ghost" onClick={() => setParams(p => p.filter((_, j) => j !== i))} disabled={params.length <= 1}>Remove</Button>
-            </div>)}
-            <Button variant="ghost" onClick={() => setParams(p => [...p, { name: "", values: "[1, 2]" }])} disabled={params.length >= 16}>Add parameter</Button>
-          </div>}
-          {mode !== "project" && !(mode === "training" && dataset && entry) && <Field label="main.py" hint={mode === "batch" ? "NC_BATCH_ITEM contains the input for this run. Files are in /nc/in/project." : mode === "training" ? "Use ncompute.training.run_round to combine updates and save the shared model." : "Write files under /nc/out to keep them with this run."}>
-            <textarea className={`${inputClass} h-36 py-1.5 font-mono text-xs leading-relaxed`} value={script} onChange={e => setScript(e.target.value)} spellCheck={false} required />
-          </Field>}
-          <details className="rounded-md border border-line p-3 text-[13px]">
-            <summary className="cursor-pointer font-medium">Run settings</summary>
-            <div className="mt-3 grid grid-cols-2 gap-3">
-              <Field label="CPU cores"><input type="number" min={0.001} step="any" className={inputClass} value={cores} onChange={e => setCores(+e.target.value)} required /></Field>
-              <Field label="Memory (MiB)"><input type="number" min={32} step="any" className={inputClass} value={memMiB} onChange={e => setMemMiB(+e.target.value)} required /></Field>
-              <Field label="Expected runtime (s)"><input type="number" min={1} className={inputClass} value={estimate} onChange={e => setEstimate(e.target.value)} /></Field>
-              <Field label="Retries"><input type="number" min={0} max={10} className={inputClass} value={retries} onChange={e => setRetries(+e.target.value)} required /></Field>
-              {usesCuda && mode !== "training" && <Field label="Checkpoint adapter" hint="Use PyTorch if your script saves and restores training state with the Ncompute SDK.">
-                <select className={inputClass} value={checkpoint} onChange={e => setCheckpoint(e.target.value as JobSpec["checkpoint"]["adapter"])}>
-                  <option value="none">None</option>
-                  <option value="pytorch">PyTorch · every 60 seconds</option>
-                  {original && !["none", "pytorch"].includes(original.checkpoint.adapter) && <option value={original.checkpoint.adapter}>{original.checkpoint.adapter}</option>}
-                </select>
-              </Field>}
-              {mode !== "batch" && mode !== "sweep" && mode !== "training" && <>
-                <Field label="Placement"><select className={inputClass} value={placement === "DISTRIBUTED" ? "AUTO" : placement} onChange={e => setPlacement(e.target.value as ExecutionMode)}>
-                  <option value="AUTO">Automatic</option><option value="LOCAL">This computer only</option><option value="REMOTE">Another computer only</option>
-                </select></Field>
-                <Field label="Partitions"><input type="number" min={1} max={256} className={inputClass} value={parts} onChange={e => setParts(+e.target.value)} required /></Field>
-                <label className="flex items-center gap-2"><input type="checkbox" checked={reduce && parts > 1} onChange={e => setReduce(e.target.checked)} disabled={parts < 2} /> Reduce stage</label>
-              </>}
-              {mode !== "training" && <Field label="Pin to computer"><select className={inputClass} value={pin} onChange={e => setPin(e.target.value)}>
-                <option value="">Any eligible computer</option>
-                {room.devices.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}
-              </select></Field>}
-            </div>
-          </details>
-          {error && <Notice tone="error">{error}</Notice>}
-          <EstimatePanel roomId={room.id} spec={estimateSpec} tasks={fanOut} />
-          <Button type="submit" variant="primary" disabled={busy || reading || overLimit || (mode === "training" && workers.length < 2)}>{busy ? "Submitting…" : reading ? "Reading files…" : mode === "training" ? "Start training" : replay ? "Submit rerun" : "Submit job"}</Button>
-        </fieldset>
-      </form>
-    </Card>
+              <div className="flex flex-col gap-4 p-5">
+                <p className="text-xs text-ink-2">{k.description}{mode === "project" ? " Files are available under /nc/in/project." : ""}</p>
+                {dataset && !folder && <Notice>{dataset.name} · {dataset.files.length} files available under <code>/nc/in/project</code></Notice>}
+                {mode === "batch" && batchInputs()}
+                {needsFolder && folderInputs()}
+                {mode === "sweep" && sweepInputs()}
+                {mode === "training" && trainingInputs()}
+                {mode === "script" && !dataset && <p className="text-xs text-ink-3">Read inputs from <code>/nc/in</code>; write files to <code>/nc/out</code> to keep them with the job.</p>}
+              </div>
+            </section>
+
+            {showEditor && (
+              <CodeEditor
+                file={r.file}
+                language={`${r.language}${r.id === "bash" ? " · runs in the Python 3.12 image" : ""}`}
+                value={script}
+                onChange={setScript}
+                indent={r.id === "bash" ? 2 : 4}
+                aside={!isStarter(script) && <Button variant="ghost" onClick={() => setScript(exampleFor(mode, rt))}>Reset to example</Button>}
+                hint={mode === "batch" ? "NC_BATCH_ITEM holds this run's input." : mode === "sweep" ? "NC_PARAMETERS holds this trial's values." : mode === "training" ? "Use ncompute.training.run_round to combine updates." : r.id === "bash" ? "Report progress with a ##NC line; write /nc/out/result.json for the result." : "ncompute.progress() and ncompute.result() report back to the app."}
+              />
+            )}
+          </div>
+
+          <aside className="flex min-w-0 flex-col gap-5">
+            <Card title="Runtime">
+              <div role="radiogroup" aria-label="Runtime" className="-mx-2 flex flex-col gap-1">
+                {RUNTIMES.filter(item => k.runtimes.includes(item.id)).map(item => {
+                  const img = original && item.id === originalRuntime ? original.image : item.image;
+                  const ready = readyOn(img);
+                  const on = rt === item.id;
+                  return (
+                    <button key={item.id} type="button" role="radio" aria-checked={on} onClick={() => changeRuntime(item.id)}
+                      className={cx("flex items-start gap-3 rounded-[6px] px-2 py-2 text-left transition-colors", on ? "bg-accent-soft" : "hover:bg-surface-2")}>
+                      <span className={cx("mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-[6px]", on ? "bg-accent text-accent-fg" : "bg-surface-3 text-ink-2")}>{RUNTIME_ICON[item.id](14)}</span>
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-baseline justify-between gap-2">
+                          <span className="text-[13px] font-medium text-ink">{item.name} <span className="font-normal text-ink-3">{item.version}</span></span>
+                          <span className={cx("num shrink-0 text-[11px]", ready ? "text-ink-3" : "text-warm")}>{online.length ? `${ready}/${online.length} ready` : "no computer online"}</span>
+                        </span>
+                        <span className="mt-0.5 block text-[11px] leading-snug text-ink-3">{item.note}</span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              {readyOn(image) === 0 && online.length > 0 && (
+                <p className="mt-3 text-[11px] leading-relaxed text-ink-2">No online computer has this environment yet. The job waits until one gets it (This PC → Engine).</p>
+              )}
+              {original && rt === originalRuntime && original.image !== r.image && <p className="mt-3 font-mono text-[11px] text-ink-3">{original.image}</p>}
+            </Card>
+
+            <Card title="Resources" aside={<span className="num">per run</span>}>
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="CPU cores"><input type="number" min={0.001} step="any" className={inputClass} value={cores} onChange={e => setCores(+e.target.value)} required /></Field>
+                <Field label="Memory (MiB)"><input type="number" min={32} step="any" className={inputClass} value={memMiB} onChange={e => setMemMiB(+e.target.value)} required /></Field>
+                {usesCuda && <div className="col-span-2"><Field label="GPU memory (MiB)" hint={gpuLine()}>
+                  <input className={inputClass} type="number" min={1} max={1048576} value={vramMiB} onChange={e => setVramMiB(+e.target.value)} required />
+                </Field></div>}
+              </div>
+            </Card>
+
+            <Card title="Placement">
+              <div className="flex flex-col gap-3">
+                {mode !== "training" && <Field label="Run on"><select className={inputClass} value={pin} onChange={e => setPin(e.target.value)}>
+                  <option value="">Best available computer</option>
+                  {room.devices.filter(device => !device.revoked).map(device => <option key={device.id} value={device.id}>{device.name}{device.online ? "" : " (offline)"}</option>)}
+                </select></Field>}
+                {mode === "script" && !pin && <Field label="Where"><select className={inputClass} value={placement === "DISTRIBUTED" ? "AUTO" : placement} onChange={e => setPlacement(e.target.value as ExecutionMode)}>
+                  <option value="AUTO">Any computer</option><option value="LOCAL">This computer only</option><option value="REMOTE">Another computer only</option>
+                </select></Field>}
+                <div className="grid grid-cols-2 gap-3">
+                  <Field label="Retries"><input type="number" min={0} max={10} className={inputClass} value={retries} onChange={e => setRetries(+e.target.value)} required /></Field>
+                  <Field label="Expected time (s)"><input type="number" min={1} className={inputClass} value={estimate} onChange={e => setEstimate(e.target.value)} placeholder="unknown" /></Field>
+                  {mode === "script" && <Field label="Partitions"><input type="number" min={1} max={256} className={inputClass} value={parts} onChange={e => setParts(+e.target.value)} required /></Field>}
+                  {mode === "script" && <label className={cx("flex items-end gap-2 pb-2 text-xs", parts < 2 ? "text-ink-3" : "text-ink")}>
+                    <input type="checkbox" className="size-4 accent-[var(--accent)]" checked={reduce && parts > 1} onChange={e => setReduce(e.target.checked)} disabled={parts < 2} /> Reduce stage
+                  </label>}
+                </div>
+                {usesCuda && mode !== "training" && <Field label="Checkpoints" hint="Resume on another computer from the last saved training state.">
+                  <select className={inputClass} value={checkpoint} onChange={e => setCheckpoint(e.target.value as JobSpec["checkpoint"]["adapter"])}>
+                    <option value="none">None</option>
+                    <option value="pytorch">PyTorch · every 60 seconds</option>
+                    {original && !["none", "pytorch"].includes(original.checkpoint.adapter) && <option value={original.checkpoint.adapter}>{original.checkpoint.adapter}</option>}
+                  </select>
+                </Field>}
+                <EstimatePanel roomId={room.id} spec={estimateSpec} tasks={fanOut} />
+              </div>
+            </Card>
+          </aside>
+        </div>
+      </fieldset>
+    </form>
   );
+
+  function gpuLine(): string {
+    return preparedGpus.length > 0
+      ? `Ready on ${preparedGpus.map(device => device.name).join(", ")}`
+      : compatibleGpus.length > 0
+        ? "Waiting for the PyTorch environment on the GPU computers (This PC → Engine)."
+        : gpuCandidates.length > 0
+          ? "Needs an NVIDIA Turing or newer GPU with a CUDA 13.0 driver."
+          : "No online computer shares this much GPU memory.";
+  }
+
+  function batchInputs() {
+    return (
+      <div className="flex flex-col gap-3">
+        <div className="inline-flex w-fit rounded-[6px] bg-surface-3 p-0.5" role="radiogroup" aria-label="Batch input">
+          {([["images", "Files in a folder"], ["csv", "Rows in a CSV"]] as const).map(([id, label]) => (
+            <button key={id} type="button" role="radio" aria-checked={source === id}
+              onClick={() => { setSource(id); setFolder(null); setExclude(new Set()); setError(null); }}
+              className={cx("h-7 rounded-[4px] px-3 text-xs font-medium transition-colors", source === id ? "bg-raised text-ink shadow-sm" : "text-ink-3 hover:text-ink")}>{label}</button>
+          ))}
+        </div>
+        {source === "csv" && <FilePick icon={<Icon.Table size={16} />} button="Choose CSV" accept=".csv,text/csv" onChange={pickCsv}
+          title={csvName ? `${csvName} · ${items?.length ?? 0} rows` : "No CSV chosen"}
+          detail="The first row names the fields. Each data row runs once, up to 128 KiB." />}
+        {source === "images" && (dataset || folder) && <Field label="Only files under" hint="Optional, such as data/. All files stay available to every run.">
+          <input className={inputClass} value={batchPrefix} onChange={e => setBatchPrefix(e.target.value)} placeholder="data/" />
+        </Field>}
+      </div>
+    );
+  }
+
+  function folderInputs() {
+    return (
+      <div className="flex flex-col gap-3">
+        <FilePick icon={<Icon.Folder size={16} />} button={folder ? "Choose another" : "Choose folder"} directory multiple onChange={pickFolder} onDrop={dropFolder}
+          title={folder ? `${selected.length} files selected · ${bytes(selectedBytes)}` : !folder && original?.project?.snapshot ? `Saved project${saved.data ? ` · ${saved.data.project.length} files` : ""}` : dataset ? `${dataset.name} (dataset)` : "No folder chosen"}
+          detail={folder ? `Limit ${MAX_FILES} files and ${bytes(MAX_FILE_BYTES, 0)}${folder.skipped ? ` · ${folder.skipped} skipped` : ""}` : "Choose or drop a folder, then review what is shared with your group."} />
+        {saved.error && <Notice tone="error">{saved.error.message}</Notice>}
+        {folder && <>
+          {overLimit && <Notice tone="warn">Deselect files until the selection is within {MAX_FILES} files and {bytes(MAX_FILE_BYTES, 0)}.</Notice>}
+          <div className="max-h-48 overflow-auto rounded-[6px] bg-surface-2 py-1">
+            {fileReview.map(({ path, file }, i) => <label key={`${path}/${i}`} className="flex items-center gap-2.5 px-3 py-1 text-xs hover:bg-surface-3">
+              <input type="checkbox" className="size-3.5 accent-[var(--accent)]" checked={!exclude.has(path)} onChange={e => setExclude(old => {
+                const next = new Set(old);
+                if (e.target.checked) next.delete(path); else next.add(path);
+                return next;
+              })} />
+              <span className="min-w-0 flex-1 truncate font-mono text-ink">{path}</span><span className="num shrink-0 text-ink-3">{bytes(file.size)}</span>
+            </label>)}
+          </div>
+        </>}
+        {mode === "project" && <Field label="Entry script">
+          <select className={inputClass} value={entry} onChange={e => setEntry(e.target.value)} required>
+            <option value="">Choose a .py file</option>
+            {scripts.map(path => <option key={path} value={path}>{path}</option>)}
+          </select>
+        </Field>}
+      </div>
+    );
+  }
+
+  function sweepInputs() {
+    return (
+      <div className="flex flex-col gap-2">
+        <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_32px] gap-2 text-xs font-medium text-ink">
+          <span>Parameter</span><span>Values (JSON list)</span><span />
+        </div>
+        {params.map((line, i) => <div key={i} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_32px] items-center gap-2">
+          <input aria-label={`Parameter ${i + 1} name`} className={cx(inputClass, "font-mono text-xs")} value={line.name} onChange={e => setParams(p => p.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} required />
+          <input aria-label={`Parameter ${i + 1} values`} className={cx(inputClass, "font-mono text-xs")} value={line.values} onChange={e => setParams(p => p.map((x, j) => j === i ? { ...x, values: e.target.value } : x))} required />
+          <button type="button" aria-label={`Remove parameter ${i + 1}`} title="Remove" disabled={params.length <= 1}
+            onClick={() => setParams(p => p.filter((_, j) => j !== i))}
+            className="flex size-8 items-center justify-center rounded-[6px] text-ink-3 hover:bg-surface-3 hover:text-ink disabled:opacity-40"><Icon.X size={14} /></button>
+        </div>)}
+        <div className="flex items-center justify-between gap-3">
+          <Button variant="ghost" onClick={() => setParams(p => [...p, { name: "", values: "[1, 2]" }])} disabled={params.length >= 16}><Icon.Plus size={14} /> Add parameter</Button>
+          <span className="num text-xs text-ink-2">{tasks > 0 ? `${tasks} ${tasks === 1 ? "trial" : "trials"}` : "Check the values"}</span>
+        </div>
+      </div>
+    );
+  }
+
+  function trainingInputs() {
+    return (
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_200px]">
+        <div className="flex flex-col gap-1.5">
+          <span className="text-xs font-medium text-ink">GPU computers <span className="font-normal text-ink-3">· 2 to 8; the first also combines updates</span></span>
+          <div className="flex flex-col rounded-[6px] bg-surface-2 py-1">
+            {preparedGpus.length === 0 && unavailableWorkers.length === 0 && <p className="px-3 py-2 text-xs text-ink-3">{gpuLine()}</p>}
+            {preparedGpus.map(device => <label key={device.id} className="flex items-center gap-2.5 px-3 py-1.5 text-[13px] hover:bg-surface-3">
+              <input type="checkbox" className="size-4 accent-[var(--accent)]" checked={workers.includes(device.id)} onChange={e => {
+                setWorkers(old => e.target.checked ? [...old, device.id] : old.filter(id => id !== device.id));
+              }} />{device.name}
+              {workers[0] === device.id && <span className="ml-auto text-[11px] text-ink-3">combines</span>}
+            </label>)}
+            {unavailableWorkers.map(id => <label key={id} className="flex items-center gap-2.5 px-3 py-1.5 text-[13px] text-ink-3">
+              <input type="checkbox" className="size-4 accent-[var(--accent)]" checked onChange={() => setWorkers(old => old.filter(worker => worker !== id))} />
+              {room.devices.find(device => device.id === id)?.name ?? "Previously selected computer"} (unavailable)
+            </label>)}
+          </div>
+        </div>
+        <div className="flex flex-col gap-3">
+          <Field label="Rounds" hint="Each round saves one updated model.">
+            <input className={inputClass} type="number" min={1} max={32} value={rounds} onChange={e => setRounds(+e.target.value)} required />
+          </Field>
+          {dataset && scripts.length > 0 && <Field label="Training script">
+            <select className={inputClass} value={entry} onChange={e => setEntry(e.target.value)}>
+              <option value="">Use the editor</option>
+              {scripts.map(path => <option key={path} value={path}>{path}</option>)}
+            </select>
+          </Field>}
+        </div>
+      </div>
+    );
+  }
+}
+
+function defaultName(k: JobKind, r: RuntimeId): string {
+  if (k === "training") return "PyTorch training";
+  if (k === "project") return "Project run";
+  if (k === "batch") return "Batch run";
+  if (k === "sweep") return "Parameter sweep";
+  return r === "bash" ? "Bash script" : r === "cuda" ? "GPU training" : r === "pytorch" ? "PyTorch script" : "Python script";
 }

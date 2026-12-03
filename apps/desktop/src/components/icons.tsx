@@ -57,6 +57,18 @@ export const Icon = {
   Disk: (p: P) => <S {...p}><rect x="2" y="3" width="12" height="10" rx="1.5" /><path d="M2 9.5h12M11.5 11.3v.01" /></S>,
   Sidebar: (p: P) => <S {...p}><rect x="1.5" y="2.5" width="13" height="11" rx="1.5" /><path d="M6 2.5v11" /></S>,
   Settings: (p: P) => <S {...p}><circle cx="8" cy="8" r="2.2" /><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4" /></S>,
+  Terminal: (p: P) => <S {...p}><rect x="1.5" y="2.5" width="13" height="11" rx="1.5" /><path d="m4.5 6.5 2 1.75-2 1.75M8.5 10.5h3" /></S>,
+  Code: (p: P) => <S {...p}><path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5M9 3l-2 10" /></S>,
+  Folder: (p: P) => <S {...p}><path d="M1.8 4.2c0-.7.5-1.2 1.2-1.2h3l1.5 1.7H13c.7 0 1.2.5 1.2 1.2V12c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2z" /></S>,
+  Layers: (p: P) => <S {...p}><path d="M8 2 14 5 8 8 2 5z" /><path d="m2 8 6 3 6-3M2 11l6 3 6-3" /></S>,
+  Grid: (p: P) => <S {...p}><rect x="2" y="2" width="5" height="5" rx="1" /><rect x="9" y="2" width="5" height="5" rx="1" /><rect x="2" y="9" width="5" height="5" rx="1" /><rect x="9" y="9" width="5" height="5" rx="1" /></S>,
+  Network: (p: P) => <S {...p}><rect x="6" y="1.8" width="4" height="3.4" rx=".8" /><rect x="1.5" y="10.8" width="4" height="3.4" rx=".8" /><rect x="10.5" y="10.8" width="4" height="3.4" rx=".8" /><path d="M8 5.2v2.8M3.5 10.8V8h9v2.8" /></S>,
+  Search: (p: P) => <S {...p}><circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 3.5 3.5" /></S>,
+  Plus: (p: P) => <S {...p}><path d="M8 3v10M3 8h10" /></S>,
+  Image: (p: P) => <S {...p}><rect x="2" y="2.5" width="12" height="11" rx="1.5" /><circle cx="5.8" cy="6" r="1.2" /><path d="m2.5 12 3.8-3.8 2.7 2.7 1.8-1.8 2.7 2.7" /></S>,
+  Table: (p: P) => <S {...p}><rect x="2" y="2.5" width="12" height="11" rx="1.5" /><path d="M2 6.5h12M2 10h12M6.5 6.5v7" /></S>,
+  Calendar: (p: P) => <S {...p}><rect x="2" y="3" width="12" height="11" rx="1.5" /><path d="M2 6.5h12M5.5 1.8v2.4M10.5 1.8v2.4" /></S>,
+  Database: (p: P) => <S {...p}><ellipse cx="8" cy="3.8" rx="5.5" ry="2" /><path d="M2.5 3.8v8.4c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2V3.8M2.5 8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2" /></S>,
   Spinner: (p: P) => (
     <svg width={p.size ?? 16} height={p.size ?? 16} viewBox="0 0 16 16" fill="none" aria-hidden className="animate-spin">
       <circle cx="8" cy="8" r="6" stroke="currentColor" strokeOpacity=".2" strokeWidth="2" />

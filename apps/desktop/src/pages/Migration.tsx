@@ -159,7 +159,7 @@ function MigrationCard({ m }: { m: MigrationView }) {
 function OriginTag({ automatic }: { automatic: boolean }) {
   return (
     <span
-      className="rounded border border-line-strong px-1.5 py-px text-[10px] font-semibold tracking-wide text-ink-2"
+      className="rounded bg-surface-3 px-1.5 py-px text-[10px] font-semibold tracking-wide text-ink-2"
       title={automatic ? "Started by the control plane's rebalancer" : "Requested by a person"}
     >
       {automatic ? "AUTOMATIC" : "MANUAL"}
@@ -171,7 +171,7 @@ function OriginTag({ automatic }: { automatic: boolean }) {
 function CostLine({ d }: { d: RebalanceDetail }) {
   const i = d.inputs;
   return (
-    <div className="flex flex-col gap-1 rounded-[var(--radius)] border border-line bg-surface-2 px-3 py-2 text-xs text-ink">
+    <div className="flex flex-col gap-1 rounded-[var(--radius)] bg-surface-2 px-3 py-2 text-xs text-ink">
       <div>
         <span className="font-medium">Trigger:</span> {d.trigger_detail ?? "—"}
       </div>

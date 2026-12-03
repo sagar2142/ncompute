@@ -13,24 +13,23 @@ export function cx(...c: (string | false | null | undefined)[]): string {
 
 // ------------------------------------------------------------------ status
 
-const STATUS: Record<HealthState, { label: string; fg: string; bg: string; line: string; icon: ReactNode }> = {
-  HEALTHY: { label: "Healthy", fg: "text-ok", bg: "bg-ok-soft", line: "border-ok/30", icon: <IconCheck /> },
-  WARM: { label: "Warm", fg: "text-warm", bg: "bg-warm-soft", line: "border-warm/40", icon: <IconThermo /> },
-  THROTTLING: { label: "Throttling", fg: "text-throttle", bg: "bg-throttle-soft", line: "border-throttle/40", icon: <IconDown /> },
-  CRITICAL: { label: "Critical", fg: "text-critical", bg: "bg-critical-soft", line: "border-critical/40", icon: <IconStop /> },
-  UNAVAILABLE: { label: "Unavailable", fg: "text-na", bg: "bg-na-soft", line: "border-line-strong", icon: <IconUnknown /> },
+const STATUS: Record<HealthState, { label: string; fg: string; bg: string; icon: ReactNode }> = {
+  HEALTHY: { label: "Healthy", fg: "text-ok", bg: "bg-ok-soft", icon: <IconCheck /> },
+  WARM: { label: "Warm", fg: "text-warm", bg: "bg-warm-soft", icon: <IconThermo /> },
+  THROTTLING: { label: "Throttling", fg: "text-throttle", bg: "bg-throttle-soft", icon: <IconDown /> },
+  CRITICAL: { label: "Critical", fg: "text-critical", bg: "bg-critical-soft", icon: <IconStop /> },
+  UNAVAILABLE: { label: "Unavailable", fg: "text-na", bg: "bg-na-soft", icon: <IconUnknown /> },
 };
 
-/** Status is never color alone: icon + label, always. A square-cornered tag. */
+/** Status is never color alone: icon + label, always. A tinted tag with no outline. */
 export function StatusBadge({ state, size = "sm" }: { state: HealthState | null | undefined; size?: "sm" | "md" }) {
   const s = STATUS[state ?? "UNAVAILABLE"];
   return (
     <span
       className={cx(
-        "inline-flex items-center gap-1.5 rounded-[4px] border font-medium whitespace-nowrap",
+        "inline-flex items-center gap-1.5 rounded-[4px] font-medium whitespace-nowrap",
         s.bg,
-        s.line,
-        size === "sm" ? "h-[22px] px-1.5 text-[11px]" : "h-7 px-2 text-xs",
+        size === "sm" ? "h-[22px] px-1.5 text-[11px]" : "h-8 px-2.5 text-xs",
       )}
     >
       <span className={cx("inline-flex", s.fg)} aria-hidden>
@@ -43,9 +42,9 @@ export function StatusBadge({ state, size = "sm" }: { state: HealthState | null 
 
 /** A neutral square tag (roles, "this computer", counts). */
 export function Tag({ children, tone = "neutral", title }: { children: ReactNode; tone?: "neutral" | "accent" | "warn"; title?: string }) {
-  const c = tone === "accent" ? "border-accent/30 bg-accent-soft text-ink" : tone === "warn" ? "border-warm/40 bg-warm-soft text-ink" : "border-line-strong bg-surface-2 text-ink-2";
+  const c = tone === "accent" ? "bg-accent-soft text-ink" : tone === "warn" ? "bg-warm-soft text-ink" : "bg-surface-3 text-ink-2";
   return (
-    <span title={title} className={cx("inline-flex h-5 items-center rounded-[4px] border px-1.5 text-[11px] font-medium whitespace-nowrap", c)}>
+    <span title={title} className={cx("inline-flex h-5 items-center rounded-[4px] px-1.5 text-[11px] font-medium whitespace-nowrap", c)}>
       {children}
     </span>
   );
@@ -83,9 +82,9 @@ export function subsystemLabel(s: { kind: string; index?: number }): string {
 // ------------------------------------------------------------------ layout
 
 /** Every page: the same width, gutters and header. */
-export function Page({ title, subtitle, actions, children, back }: { title: string; subtitle?: ReactNode; actions?: ReactNode; children: ReactNode; back?: ReactNode }) {
+export function Page({ title, subtitle, actions, children, back, wide }: { title: string; subtitle?: ReactNode; actions?: ReactNode; children: ReactNode; back?: ReactNode; wide?: boolean }) {
   return (
-    <div className="mx-auto w-full max-w-[1200px] px-8 pb-12 pt-7">
+    <div className={cx("mx-auto w-full px-8 pb-12 pt-7", wide ? "max-w-[1520px]" : "max-w-[1200px]")}>
       {back && <div className="mb-3">{back}</div>}
       <header className="mb-6 flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
         <div className="min-w-0">
@@ -99,25 +98,28 @@ export function Page({ title, subtitle, actions, children, back }: { title: stri
   );
 }
 
-/** Main + side column, aligned to the page grid (the Engine page layout). */
+/**
+ * Main + side column, aligned to the page grid (the Engine page layout). Both columns end on
+ * the same line: a single card stretches, and in a Stack the last card takes up the rest.
+ */
 export function Columns({ children, side = "wide" }: { children: ReactNode; side?: "wide" | "even" }) {
-  return <div className={cx("grid grid-cols-1 items-start gap-5", side === "even" ? "lg:grid-cols-2" : "lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]")}>{children}</div>;
+  return <div className={cx("grid grid-cols-1 items-stretch gap-5", side === "even" ? "lg:grid-cols-2" : "lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]")}>{children}</div>;
 }
 
 export function Stack({ children }: { children: ReactNode }) {
-  return <div className="flex min-w-0 flex-col gap-5">{children}</div>;
+  return <div className="flex min-w-0 flex-col gap-5 [&>:last-child]:flex-1">{children}</div>;
 }
 
 export function Card({ title, aside, children, className, pad = true }: { title?: ReactNode; aside?: ReactNode; children: ReactNode; className?: string; pad?: boolean }) {
   return (
-    <section className={cx("panel min-w-0", className)}>
+    <section className={cx("panel flex min-w-0 flex-col", className)}>
       {(title || aside) && (
-        <div className="flex min-h-11 items-center justify-between gap-3 border-b border-line/40 px-5 py-2.5">
+        <div className="flex min-h-12 items-center justify-between gap-3 border-b border-line/40 px-5 py-2">
           <h2 className="min-w-0 truncate text-[13px] font-semibold text-ink">{title}</h2>
           {aside && <div className="flex shrink-0 items-center gap-2 text-xs text-ink-2">{aside}</div>}
         </div>
       )}
-      <div className={pad ? "p-5" : undefined}>{children}</div>
+      <div className={cx("min-h-0 flex-1", pad && "p-5")}>{children}</div>
     </section>
   );
 }
@@ -191,7 +193,7 @@ export function KV({ rows }: { rows: [ReactNode, ReactNode][] }) {
 
 export function Empty({ title, children, action }: { title: string; children?: ReactNode; action?: ReactNode }) {
   return (
-    <div className="flex flex-col items-center justify-center gap-2 rounded-[var(--radius)] border border-dashed border-line-strong bg-surface-2 px-6 py-10 text-center">
+    <div className="flex flex-col items-center justify-center gap-2 rounded-[var(--radius)] bg-surface-2 px-6 py-10 text-center">
       <div className="text-[13px] font-semibold text-ink">{title}</div>
       {children && <div className="max-w-[520px] text-xs text-ink-2">{children}</div>}
       {action && <div className="mt-2">{action}</div>}
@@ -218,7 +220,7 @@ export function Notice({ tone = "info", children }: { tone?: "info" | "warn" | "
 
 export function SimulatedTag() {
   return (
-    <span className="rounded-[4px] border border-throttle px-1.5 py-px text-[10px] font-semibold tracking-wide text-ink" title="Values overridden by the fault-injection harness">
+    <span className="rounded-[4px] bg-throttle-soft px-1.5 py-px text-[10px] font-semibold tracking-wide text-ink" title="Values overridden by the fault-injection harness">
       SIMULATED
     </span>
   );
@@ -250,11 +252,11 @@ export function Button({
   "aria-pressed"?: boolean;
 }) {
   const v = {
-    primary: "bg-accent text-accent-fg hover:bg-accent-hover border-transparent",
-    secondary: "bg-surface text-ink border-line-strong hover:bg-surface-2",
-    danger: "bg-surface text-critical border-critical/50 hover:bg-critical-soft",
-    stop: "bg-stop text-stop-text hover:bg-stop-hover border-transparent",
-    ghost: "bg-transparent text-ink-2 border-transparent hover:bg-surface-2 hover:text-ink",
+    primary: "bg-accent text-accent-fg hover:bg-accent-hover",
+    secondary: "bg-surface-3 text-ink hover:bg-line-strong/60",
+    danger: "bg-critical-soft text-critical hover:bg-critical/20",
+    stop: "bg-stop text-stop-text hover:bg-stop-hover",
+    ghost: "bg-transparent text-ink-2 hover:bg-surface-3 hover:text-ink",
   }[variant];
   return (
     <button
@@ -265,7 +267,7 @@ export function Button({
       disabled={disabled}
       onClick={onClick}
       className={cx(
-        "inline-flex items-center justify-center gap-1.5 rounded-[6px] border font-medium whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+        "inline-flex items-center justify-center gap-1.5 rounded-[6px] font-medium whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-50",
         size === "lg" ? "h-10 px-4 text-[14px]" : "h-8 px-3 text-[13px]",
         full && "w-full",
         v,
@@ -286,10 +288,11 @@ export function Field({ label, hint, children, error }: { label: string; hint?: 
   );
 }
 
+/** Filled field, no outline; focus shows a ring. */
 export const inputClass =
-  "h-9 w-full rounded-[6px] border border-line-strong bg-surface px-3 text-[13px] text-ink placeholder:text-ink-3 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20";
+  "h-9 w-full rounded-[6px] bg-surface-3 px-3 text-[13px] text-ink placeholder:text-ink-3 transition-colors hover:bg-line-strong/40 focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/40";
 
-/** On/off switch with square corners. */
+/** On/off switch with square corners and no outline. */
 export function Toggle({ checked, onChange, label, disabled }: { checked: boolean; onChange: (v: boolean) => void; label: string; disabled?: boolean }) {
   return (
     <button
@@ -300,11 +303,11 @@ export function Toggle({ checked, onChange, label, disabled }: { checked: boolea
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={cx(
-        "relative inline-flex h-5 w-9 shrink-0 items-center rounded-[4px] border transition-colors disabled:opacity-50",
-        checked ? "border-accent bg-accent" : "border-line-strong bg-surface-3",
+        "relative inline-flex h-5 w-9 shrink-0 items-center rounded-[4px] transition-colors disabled:opacity-50",
+        checked ? "bg-accent" : "bg-line-strong",
       )}
     >
-      <span className={cx("inline-block size-3.5 rounded-[2px] shadow-sm transition-transform", checked ? "translate-x-[18px] bg-white" : "translate-x-[2px] bg-ink-3")} />
+      <span className={cx("inline-block size-3.5 rounded-[2px] bg-white shadow-sm transition-transform", checked ? "translate-x-[19px]" : "translate-x-[3px]")} />
     </button>
   );
 }
@@ -312,7 +315,7 @@ export function Toggle({ checked, onChange, label, disabled }: { checked: boolea
 /** Mutually exclusive options (square segments). */
 export function Segmented<T extends string>({ value, options, onChange, label, size = "md" }: { value: T; options: { value: T; label: ReactNode; title?: string }[]; onChange: (v: T) => void; label: string; size?: "sm" | "md" }) {
   return (
-    <div role="radiogroup" aria-label={label} className="inline-flex w-full rounded-[6px] border border-line-strong bg-surface-2 p-0.5">
+    <div role="radiogroup" aria-label={label} className="inline-flex w-full rounded-[6px] bg-surface-3 p-0.5">
       {options.map((o) => (
         <button
           key={o.value}
@@ -324,7 +327,7 @@ export function Segmented<T extends string>({ value, options, onChange, label, s
           className={cx(
             "flex flex-1 items-center justify-center gap-1.5 rounded-[4px] font-medium transition-colors",
             size === "sm" ? "h-6 text-[11px]" : "h-8 text-[13px]",
-            value === o.value ? "bg-surface text-ink shadow-sm ring-1 ring-inset ring-line-strong" : "text-ink-3 hover:text-ink",
+            value === o.value ? "bg-raised text-ink shadow-sm" : "text-ink-3 hover:text-ink",
           )}
         >
           {o.label}
@@ -368,7 +371,7 @@ export function Menu({ trigger, children, align = "right" }: { trigger: (open: b
     <div ref={ref} className="relative">
       <div onClick={() => setOpen((o) => !o)}>{trigger(open)}</div>
       {open && (
-        <div role="menu" className={cx("absolute top-[calc(100%+6px)] z-40 min-w-[240px] rounded-[var(--radius)] border border-line bg-surface p-1 shadow-xl", align === "right" ? "right-0" : "left-0")}>
+        <div role="menu" className={cx("absolute top-[calc(100%+6px)] z-40 min-w-[240px] rounded-[var(--radius)] bg-raised p-1 shadow-xl", align === "right" ? "right-0" : "left-0")}>
           {children(() => setOpen(false))}
         </div>
       )}
@@ -378,7 +381,7 @@ export function Menu({ trigger, children, align = "right" }: { trigger: (open: b
 
 export function MenuItem({ children, onClick, danger, icon }: { children: ReactNode; onClick: () => void; danger?: boolean; icon?: ReactNode }) {
   return (
-    <button role="menuitem" onClick={onClick} className={cx("flex w-full items-center gap-2.5 rounded-[6px] px-2.5 py-2 text-left text-[13px] hover:bg-surface-2", danger ? "text-critical" : "text-ink")}>
+    <button role="menuitem" onClick={onClick} className={cx("flex w-full items-center gap-2.5 rounded-[6px] px-2.5 py-2 text-left text-[13px] hover:bg-surface-3", danger ? "text-critical" : "text-ink")}>
       {icon && <span className={danger ? "text-critical" : "text-ink-3"}>{icon}</span>}
       {children}
     </button>
@@ -439,11 +442,11 @@ export function CopyField({ value, mono = true, label }: { value: string; mono?:
     }
   };
   return (
-    <div className="flex items-stretch overflow-hidden rounded-[6px] border border-line-strong bg-surface-2">
+    <div className="flex items-stretch overflow-hidden rounded-[6px] bg-surface-3">
       <div className={cx("min-w-0 flex-1 select-all break-all px-3 py-2 text-[13px] text-ink", mono && "font-mono tracking-wide")} aria-label={label}>
         {value}
       </div>
-      <button type="button" onClick={copy} className="flex shrink-0 items-center gap-1.5 border-l border-line-strong px-3 text-xs font-medium text-ink-2 hover:bg-surface-3 hover:text-ink">
+      <button type="button" onClick={copy} className="flex shrink-0 items-center gap-1.5 px-3 text-xs font-medium text-ink-2 hover:bg-line-strong/60 hover:text-ink">
         {copied ? <Icon.Check size={14} /> : <Icon.Copy size={14} />}
         {copied ? "Copied" : "Copy"}
       </button>
@@ -461,7 +464,7 @@ export function Modal({ title, onClose, children, footer, width = 520 }: { title
   }, [onClose]);
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-6" onMouseDown={(e) => e.target === e.currentTarget && onClose?.()}>
-      <div role="dialog" aria-modal aria-label={title} className="w-full rounded-[var(--radius)] border border-line bg-surface shadow-2xl" style={{ maxWidth: width }}>
+      <div role="dialog" aria-modal aria-label={title} className="w-full rounded-[var(--radius)] bg-surface shadow-2xl" style={{ maxWidth: width }}>
         <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
           <h2 className="text-[15px] font-semibold text-ink">{title}</h2>
           {onClose && (

@@ -22,8 +22,9 @@ import { Rooms } from "./pages/Rooms";
 import { Security } from "./pages/Security";
 import { Sharing } from "./pages/Sharing";
 import { Workloads } from "./pages/Workloads";
+import { Datasets, SchedulesPage } from "./pages/JobsTabs";
 
-type PageId = "home" | "hardware" | "sharing" | "engine" | "rooms" | "devices" | "capacity" | "workloads" | "migration" | "performance" | "account" | "security" | "about";
+type PageId = "home" | "hardware" | "sharing" | "engine" | "rooms" | "devices" | "capacity" | "workloads" | "datasets" | "schedules" | "migration" | "performance" | "account" | "security" | "about";
 
 type SectionId = "home" | "run" | "group" | "pc" | "settings";
 
@@ -35,7 +36,7 @@ const SECTIONS: { id: SectionId; label: string; hint: string; icon: (size: numbe
   { id: "home", label: "Home", hint: "What is happening now", icon: (s) => <Icon.Home size={s} />, pages: [{ id: "home", label: "Overview" }] },
   {
     id: "run", label: "Run jobs", hint: "Start, follow and revisit work", icon: (s) => <Icon.Play size={s} />,
-    pages: [{ id: "workloads", label: "Jobs" }, { id: "migration", label: "Move a job" }],
+    pages: [{ id: "workloads", label: "Jobs" }, { id: "datasets", label: "Datasets" }, { id: "schedules", label: "Schedules" }, { id: "migration", label: "Move a job" }],
   },
   {
     id: "group", label: "My group", hint: "Computers and people you share with", icon: (s) => <Icon.Group size={s} />,
@@ -316,7 +317,9 @@ function Shell() {
           {page === "account" && <Account />}
           {page === "security" && <Security />}
           {page === "about" && <About onUpdate={openUpdate} />}
-          {page === "workloads" && <Workloads go={go} />}
+          {page === "workloads" && <Workloads key={visit} go={go} />}
+          {page === "datasets" && <Datasets go={go} />}
+          {page === "schedules" && <SchedulesPage go={go} />}
           {page === "migration" && <Migration go={go} />}
         </main>
       </div>
@@ -399,7 +402,7 @@ function TopBar({ health, go, section, tab }: { health: Parameters<typeof Status
       <div className="flex shrink-0 items-center gap-3">
         <span className="hidden text-xs text-ink-2 lg:inline">{status?.device_name}</span>
         {health && <StatusBadge state={health} size="md" />}
-        <div className="flex h-8 items-center gap-2.5 rounded-[6px] border border-line-strong bg-surface px-2.5"
+        <div className="flex h-8 items-center gap-2.5 rounded-[6px] bg-surface px-2.5"
           title={on && status?.owner_busy ? "Shared work is held back while you use this computer (This PC → Sharing)" : undefined}>
           <span className={cx("text-xs font-medium", on ? "text-ink" : "text-ink-2")}>
             {!on ? "Paused" : status?.owner_busy ? (status.owner_busy.includes("game mode") ? "Game mode" : "You're active") : "Sharing"}
@@ -411,7 +414,7 @@ function TopBar({ health, go, section, tab }: { health: Parameters<typeof Status
         </Button>
         <Menu
           trigger={(open) => (
-            <button className={cx("flex h-8 items-center gap-2 rounded-[6px] border px-1.5 text-left", open ? "border-line-strong bg-surface-2" : "border-transparent hover:bg-surface-2")} aria-label="Account menu">
+            <button className={cx("flex h-8 items-center gap-2 rounded-[6px] px-1.5 text-left", open ? "bg-surface-3" : "hover:bg-surface-3")} aria-label="Account menu">
               <Avatar name={name} size={24} />
               <span className="hidden max-w-[140px] truncate text-xs font-medium text-ink xl:inline">{name}</span>
               <Icon.ChevronDown size={12} />
@@ -558,7 +561,7 @@ function Starting({ reason }: { reason: string | null }) {
           {slow ? "This is taking longer than usual. The background service may not be running." : "Starting the background service on this computer…"}
         </p>
       </div>
-      {slow && reason && <p className="max-w-[520px] rounded-[6px] border border-line bg-surface-2 px-3 py-2 font-mono text-[11px] text-ink-3">{reason}</p>}
+      {slow && reason && <p className="max-w-[520px] rounded-[6px] bg-surface-2 px-3 py-2 font-mono text-[11px] text-ink-3">{reason}</p>}
     </div>
   );
 }

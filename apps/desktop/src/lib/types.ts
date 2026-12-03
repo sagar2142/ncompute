@@ -260,6 +260,8 @@ export interface TelemetrySummary {
   cached_images?: string[];
   cpu_perf_factor?: number | null;
   sandbox_available?: boolean;
+  /** The computer's app can host a group, so it can be the backup host (ADR-0027). */
+  can_host?: boolean;
 }
 
 export interface DeviceView {
@@ -691,4 +693,21 @@ export interface AccountAuthResponse {
   account_email: string;
   display_name: string;
   room: RoomView | null;
+}
+
+/** This computer's side of the backup host (ADR-0027). */
+export interface BackupHostStatus {
+  chosen: boolean;
+  copied_at: string | null;
+  can_host: boolean;
+  host_reachable: boolean;
+  last_contact: string | null;
+  can_take_over: boolean;
+  last_error: string | null;
+}
+
+/** The hosting computer's view: which computer is its backup host. */
+export interface HostView {
+  generation: number;
+  backup: { device_id: string; name: string; set_at: string; synced_at: string | null } | null;
 }

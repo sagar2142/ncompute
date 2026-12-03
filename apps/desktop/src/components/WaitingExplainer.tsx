@@ -29,7 +29,7 @@ export function WaitingExplainer({ reason }: { reason: string }) {
           </div>
         </div>
         {e.devices.length > 0 && (
-          <ul className="flex flex-col divide-y divide-line rounded-[6px] border border-line">
+          <ul className="flex flex-col divide-y divide-line rounded-[6px] bg-surface-2">
             {e.devices.map((d) => (
               <li key={d.name} className="px-3 py-2.5">
                 <div className="text-[13px] font-medium text-ink">{d.name}</div>

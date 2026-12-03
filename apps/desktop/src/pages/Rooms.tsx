@@ -6,7 +6,7 @@ import { useAgent, usePoll } from "../lib/store";
 import type { RoomView } from "../lib/types";
 import { InviteDialog } from "./Home";
 import { Icon } from "../components/icons";
-import { GroupBackup, GroupHealth } from "./GroupRecovery";
+import { BackupHostChoice, BackupHostStandby, GroupBackup, GroupHealth } from "./GroupRecovery";
 
 export function Rooms({ go }: { go: (p: string) => void }) {
   const { status } = useAgent();
@@ -45,7 +45,9 @@ export function Rooms({ go }: { go: (p: string) => void }) {
     <Page title="Groups & invites" subtitle="Private groups of computers. Members submit work; owners decide which of their computers each group may use.">
       {msg && <Notice tone={msg.tone === "error" ? "error" : "info"}>{msg.text}</Notice>}
       <Grid cols={2}><GroupHealth rooms={rooms.data ?? []} onEngine={() => go("engine")} />{status?.control_plane.local_host && <GroupBackup />}</Grid>
-      {status?.control_plane.local_host && <Card title="On this network"><AnnounceSwitch /></Card>}
+      {status?.control_plane.local_host
+        ? <Grid cols={2}><BackupHostChoice rooms={rooms.data ?? []} /><Card title="On this network"><AnnounceSwitch /></Card></Grid>
+        : <BackupHostStandby />}
       <Grid cols={2}>
         <Card title="Create a group">
           <form className="flex items-end gap-2" onSubmit={(e) => { e.preventDefault(); run(() => api.createRoom(name), `Group “${name}” created`).then(() => setName("")); }}>

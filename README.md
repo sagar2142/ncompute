@@ -46,12 +46,32 @@ Use the [Linux worker kit](docs/runbooks/linux-worker.md) to add CPU cores and R
 
 Project snapshots and per-run outputs each support up to 512 files and 8 MiB total. Batches and sweeps support up to 256 items or trials. Write downloadable files under `/nc/out`.
 
+### Run a Python function from your own code
+
+With the Ncompute app open and in a group, install the SDK (`pip install ./python/ncompute-sdk`) and decorate a function:
+
+```python
+import ncompute
+
+@ncompute.remote(cpu=2, memory="2 GiB")
+def count_primes(limit):
+    import math
+    return sum(all(n % d for d in range(2, math.isqrt(n) + 1)) for n in range(2, limit))
+
+print(count_primes(200_000))               # runs on a computer in your group
+jobs = count_primes.map([10_000, 20_000])  # one job each, all at once
+print([job.result() for job in jobs])
+```
+
+Arguments and return values must be JSON, because they come back from another computer. The function must be self-contained: import what it needs, and pass everything else as arguments (the decorator says what is missing). Use `group="Name"` when you are in several groups and `gpu="4 GiB"` for the PyTorch CUDA environment. Failures raise `ncompute.RemoteError` with the job's log tail.
+
 ### Ready-to-run jobs and workflows
 
 - **Run jobs → Ready-to-run jobs** runs a CSV summary or image resize after you review the input files. Open the completed job to download the output.
 - **Run jobs → Dataset library** shares up to 512 files and 2 GiB per version and up to 8 GiB of versions per group. A paused upload can resume after you reselect the same inputs. The host reuses identical 2 MiB chunks. **Use in a job** mounts the selected version read-only under `/nc/in/project`.
 - **Run jobs → Schedules & workflows** runs completed job definitions again, once or on an interval. A workflow can run up to six steps. Each following step uses an inline Python job and can read its predecessor's saved files under `/nc/in/project/previous`. Missed starts are shown for manual catch-up.
 - **My group → Groups & invites → Group health** shows host reachability, the local engine, and connected computers. On the Join screen, **Check group connection** verifies the host before using the code.
+- **My group → Groups & invites → Backup host** names another computer in your group that keeps a copy of the group and the host's key. When the host is away, open the same card on that computer and choose **Host the group from this computer**. Computers on the same network move to it with their existing join codes, and the old host joins it as a member when it comes back. Jobs and history from before the move stay on the old host.
 - **My group → Groups & invites → Group backup** exports an encrypted copy of group membership, device registrations, and the host's identity. Stop the old host before moving a group. On a fresh installation choose **Restore a group** in setup and share a fresh join code afterward. Keep job outputs, datasets, schedules, and checkpoints separately.
 
 ### GPU jobs and multi-PC training
@@ -102,8 +122,8 @@ To try **Host a group** in a development build, stage the bundled PostgreSQL run
 Stop a separately started `nc-control-plane` first: the group host runs its own on port 47700.
 
 ```powershell
-.\scriptsundle-postgres.ps1                                                  # PostgreSQL 17, checksum-verified
-$env:NC_HOST_POSTGRES_BIN = "$PWDpps\desktop\src-tauriesources\postgresin"
+.\scripts\bundle-postgres.ps1                                                  # PostgreSQL 17, checksum-verified
+$env:NC_HOST_POSTGRES_BIN = "$PWD\apps\desktop\src-tauri\resources\postgres\bin"
 cargo run -p nc-agent
 ```
 

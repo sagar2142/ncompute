@@ -63,3 +63,11 @@ health, the sharing switch and **Stop everything**. Navigation is grouped by *Th
   tint blends them into the card; colour sits only on the icon.
 - Warnings and errors use the amber **warm** colour. The magenta that `--critical` used to be is gone: critical is
   now a true red (`#b42318` light, `#ef5350` dark), as the status rule above always said.
+
+## Update 2026-12-03: no outlines on controls; aligned cards
+- Nothing has a 1px outline: status badges, tags, switches, segmented controls, buttons, text fields, inset boxes,
+  menus and toasts. A soft fill marks them (`surface-2`/`surface-3`, the status `*-soft` tints) and a new `raised`
+  token (white in light, `#302f2c` in dark) lifts menus, toasts and the selected segment. Text fields show a focus
+  ring. Thin dividers between sections and table rows stay.
+- Cards side by side end on the same line: `Columns` stretches its cells, and the last card of a `Stack` fills the
+  rest. Card headers have one fixed height, so the header dividers line up across a row.

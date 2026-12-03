@@ -133,7 +133,7 @@ export function LineChart({
         </button>
       </div>
       {table ? (
-        <div className="max-h-[160px] overflow-auto rounded-md border border-line">
+        <div className="max-h-[160px] overflow-auto rounded-md bg-surface-2">
           <table className="num w-full text-xs">
             <thead className="sticky top-0 bg-surface-2 text-ink-2">
               <tr>
@@ -227,7 +227,7 @@ export function LineChart({
       )}
       {hp && !table && (
         <div
-          className="pointer-events-none absolute top-6 z-10 rounded-md border border-line bg-surface px-2 py-1.5 text-xs shadow-[var(--shadow)]"
+          className="pointer-events-none absolute top-6 z-10 rounded-md bg-raised px-2 py-1.5 text-xs shadow-lg"
           style={{ left: Math.min(Math.max(0, x(hp.t) + 8), width - 140) }}
         >
           <div className="num text-[13px] font-semibold text-ink">{hp.v == null ? "no reading" : `${format(hp.v)} ${unit}`}</div>

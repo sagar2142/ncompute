@@ -1,7 +1,7 @@
 import type { EstimateResponse } from "./estimate";
 import type { Nearby } from "../components/NearbyGroups";
 import type { AccountAuthRequest, AccountAuthResponse, AuditEntry, ConnectedAccount, DeviceView, EngineView, ImageView, JoinCodeResponse, HardwareInventory, JobSpec, JobView, LocalTask, MigrationView, Notification, PeersResponse, PeerTrustResponse, RebalanceDecisionView, RoomView, SharingPolicy, StatusResponse, StoreStatus, TelemetryLatest, TelemetrySample } from "./types";
-import type { JobFileKind, JobHistoryItem, WorkspaceFiles } from "./types";
+import type { BackupHostStatus, HostView, JobFileKind, JobHistoryItem, WorkspaceFiles } from "./types";
 
 export class AgentError extends Error {
   constructor(
@@ -15,7 +15,7 @@ export class AgentError extends Error {
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 export const isDesktop = inTauri;
-export const PYTORCH_CUDA_IMAGE = "ncompute/worker-pytorch:2.14.1-cu130";
+export { CUDA_IMAGE as PYTORCH_CUDA_IMAGE } from "./jobRuntimes";
 
 async function desktopFile(command: string, args: Record<string, unknown> = {}): Promise<boolean> {
   const { invoke } = await import("@tauri-apps/api/core");
@@ -79,6 +79,10 @@ export const api = {
   setDiscovery: (announce: boolean) => call<{ announce: boolean; announcing: boolean }>("PUT", "/v1/discovery", { announce }),
   backupGroup: (passphrase: string) => call<{ archive: string }>("POST", "/v1/onboard/backup", { passphrase }),
   restoreGroup: (passphrase: string, archive: string) => call<void>("POST", "/v1/onboard/restore", { passphrase, archive }),
+  backupHost: () => call<BackupHostStatus>("GET", "/v1/backup-host"),
+  takeOverHosting: () => call<void>("POST", "/v1/backup-host/take-over"),
+  backupHostChoice: () => call<HostView>("GET", "/v1/backup-host/choice"),
+  setBackupHost: (device_id: string | null) => call<HostView>("PUT", "/v1/backup-host/choice", { device_id }),
   datasets: (room: string) => call<import("./types").Dataset[]>("GET", `/v1/rooms/${room}/datasets`),
   prepareDataset: (room: string, id: string, name: string, files: import("./types").DatasetFile[]) =>
     call<string[]>("POST", `/v1/rooms/${room}/datasets`, { id, name, files }),

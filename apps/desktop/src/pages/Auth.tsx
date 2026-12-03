@@ -87,7 +87,7 @@ export function JoinForm({ onDone, onBack }: { onDone: () => void; onBack?: () =
         <input className={inputClass} value={name} onChange={(e) => setName(e.target.value)} required maxLength={60} autoComplete="name" placeholder="For example Maria" />
       </Field>
       {gpu ? (
-        <label className="flex cursor-pointer items-start gap-3 rounded-[6px] border border-line bg-surface p-3">
+        <label className="flex cursor-pointer items-start gap-3 rounded-[6px] bg-surface-2 p-3">
           <input type="checkbox" className="mt-0.5 size-4 accent-[var(--accent)]" checked={shareGpu} onChange={(e) => setShareGpu(e.target.checked)} />
           <span>
             <span className="block text-[13px] font-medium text-ink">Also share my graphics card</span>
@@ -95,7 +95,7 @@ export function JoinForm({ onDone, onBack }: { onDone: () => void; onBack?: () =
           </span>
         </label>
       ) : (
-        <div className="flex items-center gap-2.5 rounded-[6px] border border-line bg-surface-2 px-3 py-2.5 text-xs text-ink-2">
+        <div className="flex items-center gap-2.5 rounded-[6px] bg-surface-2 px-3 py-2.5 text-xs text-ink-2">
           <Icon.Chip size={14} /> No NVIDIA graphics card here: this computer shares its processor and memory.
         </div>
       )}

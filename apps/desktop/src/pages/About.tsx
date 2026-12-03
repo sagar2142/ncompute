@@ -24,7 +24,7 @@ export function About({ onUpdate }: { onUpdate: () => void }) {
             ) : (
               <div className="flex flex-col gap-4">
                 {u.available ? (
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-[6px] border border-accent/30 bg-accent-soft px-4 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-[6px] bg-accent-soft px-4 py-3">
                     <div>
                       <div className="text-[14px] font-semibold text-ink">Version {u.available.version} is ready</div>
                       <div className="text-xs text-ink-2">
@@ -143,7 +143,7 @@ export function UpdateDialog({ info, onClose }: { info: UpdateInfo; onClose: () 
       {!progress && (
         <div className="flex flex-col gap-3">
           {info.notes?.trim() && (
-            <div className="rounded-[6px] border border-line bg-surface-2 px-3.5 py-3">
+            <div className="rounded-[6px] bg-surface-2 px-3.5 py-3">
               <div className="text-xs font-semibold text-ink">What's new in {info.version}</div>
               <p className="mt-1 max-h-[180px] overflow-y-auto whitespace-pre-line text-[13px] leading-relaxed text-ink-2">{info.notes.trim()}</p>
             </div>

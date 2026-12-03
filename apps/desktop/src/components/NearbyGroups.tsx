@@ -31,7 +31,7 @@ export function NearbyGroups() {
     void look();
   }, []);
   return (
-    <div className="rounded-[6px] border border-line bg-surface-2 px-3 py-2.5 text-xs">
+    <div className="rounded-[6px] bg-surface-2 px-3 py-2.5 text-xs">
       <div className="flex items-center justify-between gap-3">
         <span className="font-medium text-ink">Groups on this network</span>
         <button type="button" className="text-ink-3 hover:text-ink" onClick={() => void look()} disabled={looking}>

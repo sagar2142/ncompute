@@ -38,7 +38,7 @@ export function Onboarding({ onDone, initial = "welcome" }: { onDone: () => void
               <span
                 className={cx(
                   "mt-px flex size-6 shrink-0 items-center justify-center rounded-[6px] text-[11px] font-semibold",
-                  i < idx ? "bg-[var(--ok)] text-white" : i === idx ? "bg-accent text-white" : "border border-white/20 text-side-muted",
+                  i < idx ? "bg-[var(--ok)] text-white" : i === idx ? "bg-accent text-white" : "bg-white/10 text-side-muted",
                 )}
               >
                 {i < idx ? <Icon.Check size={13} /> : i + 1}
@@ -50,7 +50,7 @@ export function Onboarding({ onDone, initial = "welcome" }: { onDone: () => void
             </li>
           ))}
         </ol>
-        <div className="mt-auto flex gap-2.5 rounded-[6px] border border-white/10 p-3 text-[11px] leading-relaxed text-side-muted">
+        <div className="mt-auto flex gap-2.5 rounded-[6px] bg-white/5 p-3 text-[11px] leading-relaxed text-side-muted">
           <span className="mt-0.5 text-[var(--ok)]">
             <Icon.Lock size={14} />
           </span>
