@@ -98,6 +98,17 @@ For a browser-only development preview connected to the local agent, set `NC_DEV
 In the app, open **Settings → Security**, then sign in (or create an account) against `http://127.0.0.1:47700`. This computer
 registers itself. Plain `http://` is accepted only for localhost; any other control plane must use `https://`.
 
+To try **Host a group** in a development build, stage the bundled PostgreSQL runtime once and start the agent with it.
+Stop a separately started `nc-control-plane` first: the group host runs its own on port 47700.
+
+```powershell
+.\scriptsundle-postgres.ps1                                                  # PostgreSQL 17, checksum-verified
+$env:NC_HOST_POSTGRES_BIN = "$PWDpps\desktop\src-tauriesources\postgresin"
+cargo run -p nc-agent
+```
+
+Without it the app reports "This build does not include a group host".
+
 To run a second agent on the same machine (to test multi-device features):
 
 ```powershell
