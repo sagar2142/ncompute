@@ -302,12 +302,14 @@ pub async fn heartbeat(
     })
     .collect();
     tx.commit().await?;
+    let host_backup = crate::host::is_backup(&s, dev.device_id).await?;
     Ok(Json(HeartbeatResponse {
         server_time: Utc::now(),
         rooms,
         peers,
         stun: s.config.relay.iter().map(|r| r.addr.clone()).collect(),
         retain: Some(retain),
+        host_backup,
     }))
 }
 

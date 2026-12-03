@@ -163,6 +163,10 @@ pub struct TelemetrySummary {
     /// text in other members' views. Older agents omit it, which never blocks placement.
     #[serde(default)]
     pub owner_busy: Option<String>,
+    /// This computer's app can host a group (desktop build with the group host runtime), so
+    /// it can be chosen as the backup host (ADR-0027).
+    #[serde(default)]
+    pub can_host: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,6 +203,53 @@ pub struct HeartbeatResponse {
     /// (an older control plane) means: collect nothing.
     #[serde(default)]
     pub retain: Option<Vec<String>>,
+    /// This device is the group's backup host (ADR-0027): it keeps a current copy of the
+    /// group from `GET /v1/devices/{id}/host-backup`. False from older control planes.
+    #[serde(default)]
+    pub host_backup: bool,
+}
+
+/// What a backup host keeps to take over hosting (ADR-0027). Served only to the designated
+/// backup device, over the pinned control plane connection.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HostBackupArchive {
+    /// The control plane's generation when this copy was made.
+    pub generation: i64,
+    /// PEM of the control plane's TLS key (the key members pin).
+    pub tls_key: String,
+    /// DER of its certificate.
+    pub tls_cert: Vec<u8>,
+    /// Group membership: accounts, devices, rooms, members, room devices.
+    pub database: serde_json::Value,
+}
+crate::redacted_debug!(HostBackupArchive { generation } hide { tls_key, tls_cert, database });
+
+/// `GET /v1/host/status` (no sign-in): which hosting generation answers at this address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostStatus {
+    pub generation: i64,
+}
+
+/// `GET /v1/host` for the host's owner.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostView {
+    pub generation: i64,
+    pub backup: Option<BackupHostView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupHostView {
+    pub device_id: DeviceId,
+    pub name: String,
+    pub set_at: DateTime<Utc>,
+    /// When it last copied the group; `None` until its first copy.
+    pub synced_at: Option<DateTime<Utc>>,
+}
+
+/// `PUT /v1/host/backup`: choose the backup host, or `None` to have none.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetBackupHost {
+    pub device_id: Option<DeviceId>,
 }
 
 /// A peer the device may connect to over the QUIC fabric.

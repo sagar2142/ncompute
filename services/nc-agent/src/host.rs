@@ -61,6 +61,11 @@ impl Host {
         self.configured.store(true, Ordering::Relaxed);
     }
 
+    /// This installation includes the group host runtime (the desktop installer does).
+    pub fn can_host(&self) -> bool {
+        self.postgres_bin.is_some()
+    }
+
     pub async fn start(&self, db: &Db) -> anyhow::Result<String> {
         let mut running = self.running.lock().await;
         if let Some(r) = running.as_mut()
@@ -112,11 +117,21 @@ impl Host {
             .context("starting the local PostgreSQL server")?;
         #[cfg(windows)]
         job.assign(&postgres)?;
-        let server = command(&server)
+        // The host's own account may choose a backup host (ADR-0027).
+        let owner = match db.get_setting(OWNER).await? {
+            Some(raw) => Some(serde_json::from_str::<(String, String)>(&raw)?.0),
+            None => None,
+        };
+        let mut server = command(&server);
+        server
             .arg("--bind")
             .arg(format!("0.0.0.0:{PORT}"))
             .arg("--tls-dir")
-            .arg(tls)
+            .arg(tls);
+        if let Some(owner) = owner {
+            server.env("NC_HOST_OWNER", owner);
+        }
+        let server = server
             .env(
                 "NC_DATABASE_URL",
                 format!("postgres://ncompute:{password}@127.0.0.1:{db_port}/postgres"),
@@ -209,19 +224,87 @@ impl Host {
             running.is_none() && !self.dir.try_exists()?,
             "Restore needs a new installation with no existing group."
         );
+        let owner = serde_json::to_string(&(archive.email, control::seal(&archive.password)?))?;
+        self.install(
+            db,
+            Installed {
+                tls_key: &archive.tls_key,
+                tls_cert: &archive.tls_cert,
+                database: &archive.database,
+                owner,
+                generation: None,
+            },
+        )
+        .await
+    }
+
+    /// Take over hosting from the backup host's copy (ADR-0027): the same key, the group's
+    /// membership, the next generation, and this computer's own account as the host's owner.
+    /// Earlier hosting data on this computer is kept aside, never deleted.
+    pub async fn take_over(
+        &self,
+        db: &Db,
+        copy: &nc_api::control::HostBackupArchive,
+        owner: String,
+    ) -> anyhow::Result<()> {
+        let running = self.running.lock().await;
+        ensure!(running.is_none(), "This computer already hosts a group.");
+        self.set_aside()?;
+        self.install(
+            db,
+            Installed {
+                tls_key: &copy.tls_key,
+                tls_cert: &copy.tls_cert,
+                database: &copy.database,
+                owner,
+                generation: Some(copy.generation + 1),
+            },
+        )
+        .await
+    }
+
+    /// Another computer now hosts this group with a newer generation (ADR-0027): stop, and keep
+    /// this computer's hosting data aside so it never starts a second host with the same key.
+    pub async fn retire(&self, db: &Db) -> anyhow::Result<()> {
+        let mut running = self.running.lock().await;
+        self.stop_processes(running.take()).await;
+        self.set_aside()?;
+        db.delete_setting(OWNER).await?;
+        self.configured.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_aside(&self) -> anyhow::Result<()> {
+        if !self.dir.try_exists()? {
+            return Ok(());
+        }
+        let name = format!(
+            "{}.replaced-{}",
+            self.dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("host"),
+            chrono::Utc::now().format("%Y%m%d-%H%M%S")
+        );
+        let to = self.dir.with_file_name(name);
+        std::fs::rename(&self.dir, &to).context("keeping the earlier group host data aside")?;
+        tracing::info!(to = %to.display(), "earlier group host data kept aside");
+        Ok(())
+    }
+
+    async fn install(&self, db: &Db, g: Installed<'_>) -> anyhow::Result<()> {
         let bin = self
             .postgres_bin
             .as_deref()
             .context("This installation has no group host runtime.")?;
         let stage = tempfile::tempdir_in(self.dir.parent().context("Missing agent data folder")?)?;
         let tls = stage.path().join("tls");
-        nc_identity::DeviceIdentity::restore_key(&tls, &archive.tls_key, &archive.tls_cert)?;
-        let owner = serde_json::to_string(&(archive.email, control::seal(&archive.password)?))?;
+        nc_identity::DeviceIdentity::restore_key(&tls, g.tls_key, g.tls_cert)?;
         let password = new_password();
         let pgdata = stage.path().join("postgres");
         init_database(bin, stage.path(), &pgdata, &password).await?;
         let mut input = tempfile::tempfile_in(stage.path())?;
-        serde_json::to_writer(&mut input, &archive.database)?;
+        serde_json::to_writer(&mut input, g.database)?;
         std::io::Seek::rewind(&mut input)?;
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
             .local_addr()?
@@ -247,10 +330,14 @@ impl Host {
         .await
         .context("The restore database did not start.")?;
         let server = std::env::current_exe()?.with_file_name(executable("nc-control-plane"));
+        let mut restore = command(&server);
+        restore.arg("--restore-group");
+        if let Some(generation) = g.generation {
+            restore.arg("--host-generation").arg(generation.to_string());
+        }
         let status = tokio::time::timeout(
             Duration::from_secs(35),
-            command(&server)
-                .arg("--restore-group")
+            restore
                 .env("NC_DATABASE_URL", database_url(&password, port))
                 .stdin(Stdio::from(input))
                 .stderr(log(stage.path(), "restore.log")?)
@@ -270,7 +357,7 @@ impl Host {
             "Could not safely stop the restore database."
         );
         pg.wait().await?;
-        let settings = serde_json::to_vec(&(owner, control::seal(&password)?))?;
+        let settings = serde_json::to_vec(&(g.owner, control::seal(&password)?))?;
         std::fs::write(stage.path().join(RESTORE_SETTINGS), settings)?;
         std::fs::rename(stage.path(), &self.dir).context("installing the restored group")?;
         keep_restore_settings(db, &self.dir).await?;
@@ -307,6 +394,16 @@ impl Host {
             }
         }
     }
+}
+
+/// What [`Host::install`] puts in place.
+struct Installed<'a> {
+    tls_key: &'a str,
+    tls_cert: &'a [u8],
+    database: &'a serde_json::Value,
+    /// JSON `(email, sealed password)` of the host's owner account.
+    owner: String,
+    generation: Option<i64>,
 }
 
 async fn keep_restore_settings(db: &Db, dir: &Path) -> anyhow::Result<()> {

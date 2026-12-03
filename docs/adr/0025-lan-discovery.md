@@ -33,4 +33,5 @@ then names an address that no longer answers.
 ## Consequences
 - Windows may ask once to allow `nc-agent` on private networks (UDP 5353), as for QUIC.
 - Existing members whose host moved still need a fresh code or a reconnect; automatic
-  re-pointing of already-joined agents is future work.
+  re-pointing of already-joined agents is future work. *Update 2026-12-03:* done in ADR-0027
+  (members follow a moved or newer host with the same pin; announcements carry `gen`).

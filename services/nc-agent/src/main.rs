@@ -3,6 +3,7 @@
 mod account;
 mod api;
 mod backup;
+mod backup_host;
 mod config;
 mod control;
 mod db;
@@ -230,6 +231,7 @@ async fn main() -> anyhow::Result<()> {
         heartbeat_now: tokio::sync::Notify::new(),
         discovery: discovery::Discovery::new(),
         discovery_changed: tokio::sync::Notify::new(),
+        backup_host: backup_host::BackupHost::new(&data_dir),
         engine: managed.clone(),
         engine_paused: AtomicBool::new(false),
         engine_wake: tokio::sync::Notify::new(),
@@ -242,7 +244,10 @@ async fn main() -> anyhow::Result<()> {
     control::restore(&state).await?;
     let resume = state.clone();
     let resume_task = tokio::spawn(async move {
+        // A host whose group moved to its backup host while this computer was away joins
+        // the new host instead of starting a second one with the same key (ADR-0027).
         if resume.host.is_local(resume.control.read().url.as_deref())
+            && !backup_host::stood_down_at_start(&resume).await
             && let Err(e) = resume.host.start(&resume.db).await
         {
             tracing::warn!(error = %format!("{e:#}"), "could not restart the local group host");
@@ -262,6 +267,8 @@ async fn main() -> anyhow::Result<()> {
     let store_task = tokio::spawn(storage::gc_loop(state.clone(), cancel.clone()));
     let image_task = tokio::spawn(images::sync_loop(state.clone(), cancel.clone()));
     let discovery_task = tokio::spawn(discovery::announce_loop(state.clone(), cancel.clone()));
+    let backup_task = tokio::spawn(backup_host::sync_loop(state.clone(), cancel.clone()));
+    let follow_task = tokio::spawn(backup_host::follow_loop(state.clone(), cancel.clone()));
     // The engine outlives the other loops on shutdown: workloads stop (with a checkpoint
     // where possible) before their engine does.
     let engine_cancel = tokio_util::sync::CancellationToken::new();
@@ -292,6 +299,8 @@ async fn main() -> anyhow::Result<()> {
     let _ = store_task.await;
     let _ = image_task.await;
     let _ = discovery_task.await;
+    let _ = backup_task.await;
+    let _ = follow_task.await;
     let stopped = state.executor.stop_all_local("agent shutting down");
     if stopped > 0 {
         tracing::warn!(stopped, "stopped running workloads on shutdown");

@@ -97,6 +97,8 @@ pub struct AppState {
     pub discovery: crate::discovery::Discovery,
     /// Wakes the discovery loop after the owner changes the announcement setting.
     pub discovery_changed: tokio::sync::Notify,
+    /// The group's backup host copy, when this computer is the backup host (ADR-0027).
+    pub backup_host: crate::backup_host::BackupHost,
     /// Test only: peers are reached exclusively through the relay.
     pub force_relay: bool,
     /// NAT traversal state: server-reflexive address, per-peer outage and relay attempts.

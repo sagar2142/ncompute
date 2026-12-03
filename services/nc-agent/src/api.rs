@@ -103,6 +103,15 @@ pub fn router(state: Shared, port: u16) -> Router {
         .route("/v1/onboard/check", post(check_group))
         .route("/v1/discovery", get(get_discovery).put(put_discovery))
         .route("/v1/discovery/nearby", get(nearby_groups))
+        .route("/v1/backup-host", get(crate::backup_host::status))
+        .route(
+            "/v1/backup-host/take-over",
+            post(crate::backup_host::take_over),
+        )
+        .route(
+            "/v1/backup-host/choice",
+            get(backup_choice).put(set_backup_choice),
+        )
         .route("/v1/onboard/backup", post(crate::backup::export))
         .route(
             "/v1/onboard/restore",
@@ -567,6 +576,35 @@ async fn put_discovery(
     get_discovery(State(s)).await
 }
 
+fn require_local_host(s: &Shared) -> Result<(), AppError> {
+    if s.host.is_local(s.control.read().url.as_deref()) {
+        Ok(())
+    } else {
+        Err(AppError::invalid(
+            "Choose a backup host on the computer hosting the group.",
+        ))
+    }
+}
+
+/// The host's owner: which computer is the backup host (ADR-0027).
+async fn backup_choice(State(s): State<Shared>) -> ApiResult<serde_json::Value> {
+    require_local_host(&s)?;
+    Ok(Json(control::user_get(&s, "/v1/host").await?))
+}
+
+async fn set_backup_choice(
+    State(s): State<Shared>,
+    Json(r): Json<nc_api::control::SetBackupHost>,
+) -> ApiResult<serde_json::Value> {
+    require_local_host(&s)?;
+    if r.device_id.is_some() && r.device_id == s.control.read().device_id {
+        return Err(AppError::invalid(
+            "Choose another computer: this one already hosts the group.",
+        ));
+    }
+    Ok(Json(control::user_put(&s, "/v1/host/backup", &r).await?))
+}
+
 /// Group hosts announcing themselves on the local network (about 2.5 s to collect).
 async fn nearby_groups(State(s): State<Shared>) -> ApiResult<Vec<crate::discovery::Nearby>> {
     let d = s.clone();
@@ -719,6 +757,7 @@ async fn onboard_host(
             ));
         }
     }
+    control::prepare_host_owner(&s, name).await?;
     let pin = s.host.start(&s.db).await?;
     control::sign_in_local_host(&s, pin, Some(name)).await?;
 

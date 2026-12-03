@@ -1,11 +1,10 @@
 //! `nc-control-plane` binary.
 
-mod group_backup;
 mod tls;
 
 use anyhow::Context;
 use clap::Parser;
-use nc_control_plane::{AppState, Config, MIGRATOR, router, spawn_background};
+use nc_control_plane::{AppState, Config, MIGRATOR, group_backup, router, spawn_background};
 use sqlx::postgres::PgPoolOptions;
 
 #[derive(Parser, Debug)]
@@ -67,6 +66,15 @@ struct Cli {
     /// Read group membership data from stdin and import it into a fresh database.
     #[arg(long, hide = true)]
     restore_group: bool,
+    /// With --restore-group: the hosting generation of the restored group (a backup host
+    /// taking over uses its copy's generation plus one; ADR-0027).
+    #[arg(long, hide = true, requires = "restore_group")]
+    host_generation: Option<i64>,
+    /// Email of the account of the desktop computer running this control plane. It may choose
+    /// a backup host that keeps a copy of the group and of the TLS key (ADR-0027). Needs
+    /// --tls-dir. Leave out on shared deployments.
+    #[arg(long, env = "NC_HOST_OWNER", requires = "tls_dir")]
+    host_owner: Option<String>,
 }
 
 #[tokio::main]
@@ -96,7 +104,7 @@ async fn main() -> anyhow::Result<()> {
         return group_backup::export(&pool).await;
     }
     if cli.restore_group {
-        return group_backup::restore(&pool).await;
+        return group_backup::restore(&pool, cli.host_generation).await;
     }
 
     let mut config = Config::default();
@@ -145,6 +153,11 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(dir = %d.display(), "offering app updates to the group's devices");
     }
     config.updates_dir = cli.updates_dir.clone();
+    if let Some(owner) = &cli.host_owner {
+        tracing::info!("this desktop host may name a backup host");
+        config.host_owner = Some(owner.clone());
+        config.host_tls_dir = cli.tls_dir.clone();
+    }
     let state = AppState::new(pool, config);
     // Copy of account activity to the developer's MongoDB (ADR-0021). The connection string
     // is read from the environment only and never logged (it carries a password).

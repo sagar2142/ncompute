@@ -752,6 +752,36 @@ fn current_credentials_key(s: &Shared) -> Option<String> {
         .map(|url| credentials_key(url, c.pin.as_deref()))
 }
 
+/// This computer's own account in its group, as stored: JSON `(email, sealed password)`.
+pub(crate) async fn own_credentials(s: &Shared) -> anyhow::Result<Option<String>> {
+    match current_credentials_key(s) {
+        Some(key) => s.db.get_setting(&key).await,
+        None => Ok(None),
+    }
+}
+
+/// The group host now answers at `url` with the same pinned key (its address changed, or its
+/// backup host took over; ADR-0025, ADR-0027). The pin, account and device stay.
+pub(crate) async fn follow_host(s: &Shared, url: String) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        control_url_allowed(&url, false) && s.control.read().pin.is_some(),
+        "only a pinned group host can move"
+    );
+    s.db.set_setting(K_URL, &url).await?;
+    {
+        let mut c = s.control.write();
+        c.url = Some(url.clone());
+        c.device_token = None;
+        c.device_token_expires = None;
+        c.last_error = None;
+    }
+    let _ =
+        s.db.audit("control.host_moved", serde_json::json!({ "url": url }))
+            .await;
+    s.heartbeat_now.notify_one();
+    Ok(())
+}
+
 async fn forget_device_credentials(s: &Shared) -> anyhow::Result<()> {
     if let Some(key) = current_credentials_key(s) {
         s.db.delete_setting(&key).await?;
@@ -778,11 +808,7 @@ pub async fn sign_in_local_host(
         }
         None => {
             let name = name.ok_or_else(|| ControlError::Other("Enter your name.".into()))?;
-            let (email, password) = device_credentials(name);
-            let saved = serde_json::to_string(&(&email, seal(&password).map_err(store)?))
-                .map_err(|e| store(e.into()))?;
-            s.db.set_setting(key, &saved).await.map_err(store)?;
-            s.host.mark_configured();
+            let (email, password) = new_host_owner(s, name).await?;
             (email, password, true)
         }
     };
@@ -806,6 +832,31 @@ pub async fn sign_in_local_host(
     }
     save_device_credentials(s, &email, &password).await?;
     s.db.delete_setting(K_DISCONNECTED).await.map_err(store)?;
+    Ok(())
+}
+
+async fn new_host_owner(s: &Shared, name: &str) -> Result<(String, String), ControlError> {
+    let store = |e: anyhow::Error| ControlError::Other(e.to_string());
+    let (email, password) = device_credentials(name);
+    let saved = serde_json::to_string(&(&email, seal(&password).map_err(store)?))
+        .map_err(|e| store(e.into()))?;
+    s.db.set_setting(crate::host::OWNER, &saved)
+        .await
+        .map_err(store)?;
+    s.host.mark_configured();
+    Ok((email, password))
+}
+
+/// Before a new group host starts for the first time: choose its owner account, so the host
+/// starts knowing who may name a backup host (ADR-0027). The account is created at sign-in.
+pub async fn prepare_host_owner(s: &Shared, name: &str) -> Result<(), ControlError> {
+    let existing =
+        s.db.get_setting(crate::host::OWNER)
+            .await
+            .map_err(|e| ControlError::Other(e.to_string()))?;
+    if existing.is_none() {
+        new_host_owner(s, name).await?;
+    }
     Ok(())
 }
 
@@ -933,6 +984,15 @@ pub async fn user_post<B: Serialize>(
     user_request(s, reqwest::Method::POST, path, Some(&v)).await
 }
 
+pub async fn user_put<B: Serialize>(
+    s: &Shared,
+    path: &str,
+    body: &B,
+) -> Result<serde_json::Value, ControlError> {
+    let v = serde_json::to_value(body).map_err(|e| ControlError::Other(e.to_string()))?;
+    user_request(s, reqwest::Method::PUT, path, Some(&v)).await
+}
+
 pub async fn user_delete(s: &Shared, path: &str) -> Result<serde_json::Value, ControlError> {
     user_request(s, reqwest::Method::DELETE, path, None).await
 }
@@ -1048,6 +1108,7 @@ fn summarize(s: &Shared) -> Option<DeviceHeartbeat> {
             // Privacy: the group learns only that the owner is using the computer, never
             // whether it is a game, a presentation or typing. Detail stays in local status.
             owner_busy: owner_busy(s).map(|_| nc_core::policy::OWNER_ACTIVE.into()),
+            can_host: s.host.can_host(),
         },
         candidates: crate::peers::candidates(s),
         dropped_checkpoints: s.store.lock().dropped.iter().cloned().collect(),
@@ -1120,6 +1181,7 @@ pub async fn heartbeat_loop(s: Shared, cancel: tokio_util::sync::CancellationTok
                     }
                 }
                 crate::storage::set_retain(&s, resp.retain.as_deref());
+                s.backup_host.heard(resp.host_backup);
                 crate::peers::apply(&s, device_id, &resp.peers, &resp.stun);
             }
             Err(e) => {

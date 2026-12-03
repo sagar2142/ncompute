@@ -6,7 +6,9 @@ pub mod auth;
 mod automations;
 mod datasets;
 pub mod error;
+pub mod group_backup;
 pub(crate) mod groups;
+mod host;
 pub mod limits;
 pub mod mirror;
 pub(crate) mod objects;
@@ -48,6 +50,11 @@ pub struct Config {
     pub retention: RetentionConfig,
     /// Signed app releases offered to the group's devices (ADR-0020). `None` = none.
     pub updates_dir: Option<std::path::PathBuf>,
+    /// Email of the account of the desktop computer hosting this control plane. Only that
+    /// account chooses a backup host (ADR-0027). `None` (a shared deployment) = no backup host.
+    pub host_owner: Option<String>,
+    /// The control plane's TLS key directory, copied to the backup host (ADR-0027).
+    pub host_tls_dir: Option<std::path::PathBuf>,
 }
 
 /// Which checkpoint replicas devices keep. Everything else becomes garbage on the devices.
@@ -133,6 +140,8 @@ impl Default for Config {
             relay: None,
             retention: RetentionConfig::default(),
             updates_dir: None,
+            host_owner: None,
+            host_tls_dir: None,
         }
     }
 }
@@ -188,6 +197,10 @@ pub fn router(state: Arc<AppState>) -> Router {
     use routes::{accounts, devices, jobs, migration, rooms};
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/v1/host/status", get(host::status))
+        .route("/v1/host", get(host::get))
+        .route("/v1/host/backup", axum::routing::put(host::set_backup))
+        .route("/v1/devices/{id}/host-backup", get(host::device_backup))
         .route("/v1/accounts", post(accounts::register))
         .route("/v1/auth/login", post(accounts::login))
         .route("/v1/auth/logout", post(accounts::logout))

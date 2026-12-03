@@ -36,6 +36,10 @@ pub struct Nearby {
     pub port: u16,
     /// Hex of the first 16 bytes of the control plane's key fingerprint.
     pub pin: String,
+    /// Hosting generation as announced (ADR-0027; 0 from older hosts). A hint for ordering
+    /// only: the generation that counts is read from the host over the pinned connection.
+    #[serde(default)]
+    pub generation: i64,
 }
 
 pub struct Discovery {
@@ -76,6 +80,7 @@ impl Discovery {
         address: Ipv4Addr,
         port: u16,
         pin: &str,
+        generation: i64,
     ) -> anyhow::Result<()> {
         let Some(daemon) = &self.daemon else {
             return Ok(());
@@ -89,6 +94,7 @@ impl Discovery {
                 .take(PIN_HEX)
                 .collect::<String>()
                 .to_ascii_lowercase(),
+            generation,
         };
         let mut current = self.announced.lock();
         if current.as_ref().is_some_and(|(_, n)| *n == want) {
@@ -100,6 +106,7 @@ impl Discovery {
         // The instance name must be unique on the link; the pin prefix is.
         let instance = format!("ncompute-{}", &want.pin[..12.min(want.pin.len())]);
         let host = format!("{instance}.local.");
+        let generation = want.generation.to_string();
         let info = ServiceInfo::new(
             SERVICE,
             &instance,
@@ -110,6 +117,7 @@ impl Discovery {
                 ("v", "1"),
                 ("name", want.name.as_str()),
                 ("pin", want.pin.as_str()),
+                ("gen", generation.as_str()),
             ][..],
         )?;
         let fullname = info.get_fullname().to_string();
@@ -170,6 +178,10 @@ fn parse(r: &ResolvedService) -> Vec<Nearby> {
         return Vec::new();
     };
     let name = clean_name(r.get_property_val_str("name").unwrap_or("Ncompute host"));
+    let generation = r
+        .get_property_val_str("gen")
+        .map_or(Some(0), parse_generation)
+        .unwrap_or(0);
     let mut addrs: Vec<Ipv4Addr> = r
         .get_addresses_v4()
         .into_iter()
@@ -184,8 +196,16 @@ fn parse(r: &ResolvedService) -> Vec<Nearby> {
             address,
             port: r.get_port(),
             pin: pin.to_string(),
+            generation,
         })
         .collect()
+}
+
+/// Up to 18 decimal digits (no sign): anything else is ignored.
+fn parse_generation(g: &str) -> Option<i64> {
+    (!g.is_empty() && g.len() <= 18 && g.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| g.parse().ok())
+        .flatten()
 }
 
 fn valid_pin(p: &str) -> bool {
@@ -208,7 +228,7 @@ pub fn clean_name(raw: &str) -> String {
 }
 
 /// The address announced for the join code's own control plane, when it differs from the code's
-/// (the host's address changed). Only an exact pin match counts.
+/// (the host's address changed). Only an exact pin match counts; the newest generation wins.
 pub fn relocated(
     nearby: &[Nearby],
     code: &crate::joincode::JoinCode,
@@ -217,9 +237,8 @@ pub fn relocated(
     let crate::joincode::Host::V4(current) = code.host else {
         return None;
     };
-    nearby
-        .iter()
-        .find(|n| n.pin == pin && (n.address != current || n.port != code.port))
+    crate::backup_host::same_key_elsewhere(nearby, &pin, Some((current, code.port)))
+        .first()
         .map(|n| crate::joincode::JoinCode {
             host: crate::joincode::Host::V4(n.address),
             port: n.port,
@@ -235,16 +254,26 @@ pub async fn enabled(s: &Shared) -> bool {
 pub async fn announce_loop(s: Shared, cancel: tokio_util::sync::CancellationToken) {
     loop {
         let pin = s.host.running_pin().await;
+        let generation =
+            s.db.get_setting(crate::backup_host::KNOWN_GENERATION)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|g| g.parse().ok())
+                .unwrap_or(0);
         let want = match (enabled(&s).await, pin, crate::host::lan_address()) {
             (true, Some(pin), Some(ip)) if ip.is_private() => Some((pin, ip)),
             _ => None,
         };
         match want {
             Some((pin, ip)) => {
-                if let Err(e) =
-                    s.discovery
-                        .announce(&s.config.device_name, ip, crate::host::PORT, &pin)
-                {
+                if let Err(e) = s.discovery.announce(
+                    &s.config.device_name,
+                    ip,
+                    crate::host::PORT,
+                    &pin,
+                    generation,
+                ) {
                     tracing::warn!(error = %e, "could not announce the group host");
                 }
             }
@@ -272,6 +301,15 @@ mod tests {
     }
 
     #[test]
+    fn generations_are_plain_numbers() {
+        assert_eq!(parse_generation("0"), Some(0));
+        assert_eq!(parse_generation("42"), Some(42));
+        for bad in ["", "-1", "+1", "1e3", " 1", &"9".repeat(19)] {
+            assert_eq!(parse_generation(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn pins_must_be_lowercase_hex_of_the_right_length() {
         assert!(valid_pin(&"ab".repeat(16)));
         assert!(!valid_pin(&"AB".repeat(16)));
@@ -293,6 +331,7 @@ mod tests {
             address: Ipv4Addr::new(192, 168, 1, 23),
             port: 47700,
             pin: hex::encode(pin),
+            generation: 0,
         };
         let impostor = Nearby {
             pin: "ff".repeat(16),
@@ -310,6 +349,7 @@ mod tests {
             address: Ipv4Addr::new(192, 168, 1, 10),
             port: 47700,
             pin: hex::encode(pin),
+            generation: 0,
         };
         assert_eq!(relocated(&[same], &code), None);
     }
