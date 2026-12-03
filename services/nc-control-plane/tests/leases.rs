@@ -51,9 +51,11 @@ async fn setup(pool: sqlx::PgPool) -> Ctx {
     setup_with_scheduler(pool, true).await
 }
 
+/// Leases outlast any step of a test, however loaded the machine: a test that needs a lease
+/// to lapse ends it with [`expire_lease`] instead of waiting for the clock.
 async fn setup_with_scheduler(pool: sqlx::PgPool, start_scheduler: bool) -> Ctx {
     let config = Config {
-        lease_ttl: chrono::Duration::seconds(2),
+        lease_ttl: chrono::Duration::seconds(60),
         lease_grace: chrono::Duration::seconds(0),
         tick: Duration::from_millis(100),
         long_poll: Duration::from_secs(2),
@@ -248,6 +250,17 @@ fn job_spec(name: &str) -> serde_json::Value {
         "placement": { "prefer_device": null, "avoid_devices": [], "pin_device": null },
         "estimate": { "class": "t", "reference_runtime_s": 10, "work_units": null, "long_running": false },
         "max_retries": 2, "network": false, "partitions": null, "inline_files": { "main.py": "print(1)" } } })
+}
+
+/// End a job's lease now, as if its worker had stopped renewing it long ago.
+async fn expire_lease(pool: &sqlx::PgPool, job: nc_core::JobId) {
+    sqlx::query(
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1",
+    )
+    .bind(job.0)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 async fn submit(c: &Ctx, name: &str) -> JobView {
@@ -622,6 +635,7 @@ async fn grant_renew_complete_and_fencing() {
     // Lease expiry: the worker stops renewing → LOST → re-granted under epoch 2.
     let j = submit(&c, "expire").await;
     assert_eq!(exec(&c, j.id, 1, "start", json!({})).await, 200);
+    expire_lease(&db.pool, j.id).await;
     let mut regranted = None;
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -756,6 +770,7 @@ async fn checkpoints_are_fenced_and_used_for_restore() {
     // checkpoint, not an error or a second one (checked by `checkpoints.len()` below).
     assert_eq!(exec(&c, j.id, 1, "checkpoints", reg(1)).await, 200);
     // Let the lease lapse → re-granted under epoch 2 with a restore source.
+    expire_lease(&db.pool, j.id).await;
     let mut v = job(&c, j.id).await;
     for _ in 0..100 {
         if v.epoch.0 == 2 {
