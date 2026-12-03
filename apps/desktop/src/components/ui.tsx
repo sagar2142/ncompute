@@ -43,7 +43,7 @@ export function StatusBadge({ state, size = "sm" }: { state: HealthState | null 
 
 /** A neutral square tag (roles, "this computer", counts). */
 export function Tag({ children, tone = "neutral", title }: { children: ReactNode; tone?: "neutral" | "accent" | "warn"; title?: string }) {
-  const c = tone === "accent" ? "border-accent/30 bg-accent-soft text-ink" : tone === "warn" ? "border-throttle/40 bg-throttle-soft text-ink" : "border-line-strong bg-surface-2 text-ink-2";
+  const c = tone === "accent" ? "border-accent/30 bg-accent-soft text-ink" : tone === "warn" ? "border-warm/40 bg-warm-soft text-ink" : "border-line-strong bg-surface-2 text-ink-2";
   return (
     <span title={title} className={cx("inline-flex h-5 items-center rounded-[4px] border px-1.5 text-[11px] font-medium whitespace-nowrap", c)}>
       {children}
@@ -199,13 +199,17 @@ export function Empty({ title, children, action }: { title: string; children?: R
   );
 }
 
+/**
+ * Inline message. No border: a faint tint that blends into the card, with the colour only on the
+ * icon. Warnings and errors share the amber "warm" colour; the icon and text say which it is.
+ */
 export function Notice({ tone = "info", children }: { tone?: "info" | "warn" | "error" | "ok"; children: ReactNode }) {
-  const c =
-    tone === "error" ? "border-critical/40 bg-critical-soft" : tone === "warn" ? "border-throttle/40 bg-throttle-soft" : tone === "ok" ? "border-ok/30 bg-ok-soft" : "border-line bg-surface-2";
-  const icon = tone === "error" || tone === "warn" ? <Icon.Alert size={14} /> : tone === "ok" ? <Icon.Check size={14} /> : <Icon.Info size={14} />;
-  const ic = tone === "error" ? "text-critical" : tone === "warn" ? "text-throttle" : tone === "ok" ? "text-ok" : "text-ink-3";
+  const alert = tone === "error" || tone === "warn";
+  const c = alert ? "bg-warm/10" : tone === "ok" ? "bg-ok/10" : "bg-surface-2";
+  const icon = alert ? <Icon.Alert size={14} /> : tone === "ok" ? <Icon.Check size={14} /> : <Icon.Info size={14} />;
+  const ic = alert ? "text-warm" : tone === "ok" ? "text-ok" : "text-ink-3";
   return (
-    <div className={cx("flex gap-2.5 rounded-[6px] border px-3 py-2.5 text-xs leading-relaxed text-ink", c)} role={tone === "error" ? "alert" : undefined}>
+    <div className={cx("flex gap-2.5 rounded-[6px] px-3 py-2.5 text-xs leading-relaxed text-ink", c)} role={tone === "error" ? "alert" : undefined}>
       <span className={cx("mt-px shrink-0", ic)}>{icon}</span>
       <div className="select-text min-w-0">{children}</div>
     </div>

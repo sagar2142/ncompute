@@ -31,8 +31,8 @@ export function EstimatePanel({ roomId, spec, tasks }: { roomId: string; spec: J
   if (current && "error" in current) return null; // older control plane without estimates: say nothing
   const s = current && "s" in current ? current.s : null;
   return (
-    <div className={cx("flex items-start gap-2.5 rounded-[6px] border px-3 py-2.5 text-xs", s && !s.ok ? "border-throttle/40 bg-throttle-soft" : "border-line bg-surface-2")} aria-live="polite">
-      <span className="mt-px text-ink-2">{s ? <Icon.Info size={14} /> : <Icon.Spinner size={14} />}</span>
+    <div className={cx("flex items-start gap-2.5 rounded-[6px] px-3 py-2.5 text-xs", s && !s.ok ? "bg-warm/10" : "bg-surface-2")} aria-live="polite">
+      <span className={cx("mt-px", s && !s.ok ? "text-warm" : "text-ink-2")}>{s ? (s.ok ? <Icon.Info size={14} /> : <Icon.Alert size={14} />) : <Icon.Spinner size={14} />}</span>
       <div className="min-w-0">
         <div className="font-medium text-ink">{s ? s.headline : "Estimating…"}</div>
         {s?.detail && <div className="mt-0.5 text-ink-2">{s.detail}</div>}

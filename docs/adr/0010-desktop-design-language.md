@@ -57,3 +57,9 @@ health, the sharing switch and **Stop everything**. Navigation is grouped by *Th
 - Page ids are still the routing unit, so `#devices/<id>` and other deep links keep working.
 - Waiting jobs explain themselves in plain language, per computer, with who can unblock them (you, the
   computer's owner, or nobody: it clears by itself). The scheduler's own words stay one click away.
+
+## Update 2026-12-03: messages without borders; critical is red
+- Inline messages (`Notice`, the job estimate, "why is this job waiting") have **no border and no side bar**. A faint
+  tint blends them into the card; colour sits only on the icon.
+- Warnings and errors use the amber **warm** colour. The magenta that `--critical` used to be is gone: critical is
+  now a true red (`#b42318` light, `#ef5350` dark), as the status rule above always said.

@@ -50,12 +50,12 @@
   --ok: #2f7d4f;
   --warm: #d9a04a;
   --throttle: #c8551c;
-  --critical: #951a52;
+  --critical: #b42318;
   --na: #85827a;
   --ok-soft: #e6f0e9;
   --warm-soft: #f8efdd;
   --throttle-soft: #f7e6dc;
-  --critical-soft: #f3e2ea;
+  --critical-soft: #f8e4e1;
   --na-soft: #eeede8;
 
   --shadow: 0 1px 2px rgb(27 26 23 / 0.06), 0 1px 1px rgb(27 26 23 / 0.04);
@@ -92,12 +92,12 @@
     --ok: #4caf72;
     --warm: #dcaa5a;
     --throttle: #e0622a;
-    --critical: #d9488f;
+    --critical: #ef5350;
     --na: #8f8c84;
     --ok-soft: rgb(76 175 114 / 0.13);
     --warm-soft: rgb(220 170 90 / 0.13);
     --throttle-soft: rgb(224 98 42 / 0.14);
-    --critical-soft: rgb(217 72 143 / 0.14);
+    --critical-soft: rgb(239 83 80 / 0.14);
     --na-soft: rgb(143 140 132 / 0.12);
     --shadow: 0 1px 2px rgb(0 0 0 / 0.4);
     --panel-shadow: 0 3px 12px rgb(0 0 0 / 0.18);
@@ -132,12 +132,12 @@
   --ok: #4caf72;
   --warm: #dcaa5a;
   --throttle: #e0622a;
-  --critical: #d9488f;
+  --critical: #ef5350;
   --na: #8f8c84;
   --ok-soft: rgb(76 175 114 / 0.13);
   --warm-soft: rgb(220 170 90 / 0.13);
   --throttle-soft: rgb(224 98 42 / 0.14);
-  --critical-soft: rgb(217 72 143 / 0.14);
+  --critical-soft: rgb(239 83 80 / 0.14);
   --na-soft: rgb(143 140 132 / 0.12);
   --shadow: 0 1px 2px rgb(0 0 0 / 0.4);
   --panel-shadow: 0 3px 12px rgb(0 0 0 / 0.18);

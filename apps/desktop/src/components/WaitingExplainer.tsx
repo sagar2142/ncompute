@@ -19,10 +19,10 @@ export function WaitingExplainer({ reason }: { reason: string }) {
   const e = explainWaiting(reason);
   const [raw, setRaw] = useState(false);
   return (
-    <section className="panel min-w-0 border-l-[3px] border-l-accent" aria-label="Why this job is waiting">
+    <section className="panel min-w-0" aria-label="Why this job is waiting">
       <div className="flex flex-col gap-3 p-5">
         <div className="flex items-start gap-2.5">
-          <span className="mt-0.5 text-ink-2"><Icon.Info size={16} /></span>
+          <span className="mt-0.5 text-warm"><Icon.Alert size={16} /></span>
           <div className="min-w-0">
             <h2 className="text-[13px] font-semibold text-ink">Why is this job waiting?</h2>
             <p className="mt-0.5 text-[13px] text-ink-2">{e.headline}</p>
