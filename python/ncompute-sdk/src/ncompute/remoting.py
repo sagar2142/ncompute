@@ -1,0 +1,300 @@
+"""Run a Python function on your group's computers.
+
+    import ncompute
+
+    @ncompute.remote(cpu=2, memory="2 GiB")
+    def count_primes(limit):
+        import math
+        return sum(all(n % d for d in range(2, math.isqrt(n) + 1)) for n in range(2, limit))
+
+    count_primes(200_000)                    # runs on a computer in your group, returns the answer
+    job = count_primes.submit(1_000_000)     # returns at once
+    job.result()                             # waits for it
+    jobs = count_primes.map([10_000, 20_000])  # one job each, all at once
+
+How it works: the function's source code, the modules it uses and its arguments go to the
+group as a job (through the Ncompute app on this computer). A computer that shares its
+capacity runs it in its sandbox and sends back the return value.
+
+Rules:
+- Arguments and the return value must be JSON (numbers, strings, lists, dicts, True/False/None).
+  Results come from another computer, so they are never unpickled here.
+- The function must be self-contained: import what it needs inside it or at the top of your
+  file, and pass everything else as arguments. It cannot use variables from an enclosing
+  function or other functions of your file.
+- Plain prints become the job's log; large outputs belong in files under ``ncompute.OUT_DIR``.
+"""
+
+from __future__ import annotations
+
+import builtins
+import dis
+import inspect
+import json
+import re
+import textwrap
+import time
+import types
+from typing import Any, Callable, Iterable
+
+from .client import Agent, AgentError
+
+__all__ = ["remote", "RemoteFunction", "RemoteJob", "RemoteError", "CPU_IMAGE", "GPU_IMAGE"]
+
+CPU_IMAGE = "ncompute/worker-python:3.12-cpu"
+GPU_IMAGE = "ncompute/worker-pytorch:2.14.1-cu130"
+MAX_ARGS_BYTES = 256 * 1024
+_TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED"}
+_UNITS = {"": 1, "b": 1, "k": 1000, "kb": 1000, "m": 1000**2, "mb": 1000**2, "g": 1000**3, "gb": 1000**3,
+          "kib": 1024, "mib": 1024**2, "gib": 1024**3}
+
+
+class RemoteError(RuntimeError):
+    """The remote function failed, was cancelled, or could not be sent."""
+
+    def __init__(self, message: str, job_id: str | None = None, logs: list[str] | None = None):
+        super().__init__(message)
+        self.job_id = job_id
+        self.logs = logs or []
+
+
+def _bytes(value: int | str) -> int:
+    if isinstance(value, int):
+        return value
+    m = re.fullmatch(r"\s*([\d.]+)\s*([a-zA-Z]*)\s*", str(value))
+    unit = m and _UNITS.get(m.group(2).lower())
+    if not m or not unit:
+        raise ValueError(f"memory must be bytes or like '2 GiB', not {value!r}")
+    return int(float(m.group(1)) * unit)
+
+
+def _source(fn: Callable) -> str:
+    """The function's own source, without decorators."""
+    try:
+        src = textwrap.dedent(inspect.getsource(fn))
+    except (OSError, TypeError) as e:
+        raise RemoteError(f"Cannot read the source of {fn.__name__}: define it in a .py file or notebook cell") from e
+    lines = src.splitlines()
+    start = next(i for i, line in enumerate(lines) if re.match(r"(async\s+)?def\s", line))
+    if lines[start].startswith("async"):
+        raise RemoteError("Remote functions cannot be async")
+    return "\n".join(lines[start:]) + "\n"
+
+
+def _imports(fn: Callable) -> list[str]:
+    """`import` lines for modules the function uses by a global name; errors for anything else."""
+    if fn.__closure__:
+        names = ", ".join(fn.__code__.co_freevars)
+        raise RemoteError(
+            f"{fn.__name__} uses variables from an enclosing function ({names}). Pass them as arguments."
+        )
+    lines, unknown = [], []
+
+    def names(code: types.CodeType) -> set[str]:
+        """Global names the code (and code nested in it) reads; attributes are not globals."""
+        out = {i.argval for i in dis.get_instructions(code) if i.opname in ("LOAD_GLOBAL", "LOAD_NAME")}
+        for const in code.co_consts:
+            if isinstance(const, types.CodeType):
+                out |= names(const)
+        return out
+
+    for name in sorted(names(fn.__code__)):
+        if name == fn.__name__ or hasattr(builtins, name) or name not in fn.__globals__:
+            continue  # recursion, builtins, and names the function imports or binds itself
+        value = fn.__globals__[name]
+        if isinstance(value, types.ModuleType):
+            module = value.__name__
+            lines.append(f"import {module}" if module == name else f"import {module} as {name}")
+        else:
+            unknown.append(name)
+    if unknown:
+        raise RemoteError(
+            f"{fn.__name__} uses names defined outside it ({', '.join(unknown)}). "
+            "Define them inside the function, import them inside it, or pass them as arguments."
+        )
+    return lines
+
+
+def build_program(fn: Callable) -> str:
+    """The `main.py` the job runs: the function, then a call with `/nc/in/args.json`."""
+    imports = "\n".join(_imports(fn))
+    return f'''# Generated by ncompute.remote for {fn.__module__}.{fn.__qualname__}
+from __future__ import annotations  # type hints may name things that exist only on your computer
+
+import json as _nc_json
+import os as _nc_os
+import sys as _nc_sys
+import time as _nc_time
+{imports}
+
+{_source(fn)}
+
+def _nc_main():
+    with open(_nc_os.path.join(_nc_os.environ.get("NC_IN_DIR", "/nc/in"), "args.json"), encoding="utf-8") as f:
+        call = _nc_json.load(f)
+    value = {fn.__name__}(*call["args"], **call["kwargs"])
+    data = _nc_json.dumps({{"value": value}})
+    if len(data.encode()) > 1 << 20:
+        raise ValueError("the return value is larger than 1 MiB; write large outputs as files")
+    out = _nc_os.environ.get("NC_OUT_DIR", "/nc/out")
+    _nc_os.makedirs(out, exist_ok=True)
+    path = _nc_os.path.join(out, "result.json")
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        f.write(data)
+    _nc_os.replace(path + ".tmp", path)
+    line = _nc_json.dumps({{"event": "result", "t": _nc_time.time(), "path": "result.json", "bytes": len(data)}})
+    _nc_sys.stdout.write("##NC " + line + "\\n")
+    _nc_sys.stdout.flush()
+
+
+_nc_main()
+'''
+
+
+class RemoteJob:
+    """One call running in the group."""
+
+    def __init__(self, agent: Agent, job: dict):
+        self._agent = agent
+        self.id: str = job["id"]
+        self._last = job
+
+    def __repr__(self) -> str:
+        return f"RemoteJob({self.id}, {self._last.get('state')})"
+
+    def status(self) -> str:
+        """PENDING, SCHEDULED, RUNNING, …, SUCCEEDED, FAILED or CANCELLED."""
+        self._last = self._agent.job(self.id)
+        return self._last["state"]
+
+    def done(self) -> bool:
+        return self.status() in _TERMINAL
+
+    def cancel(self) -> None:
+        self._agent.cancel(self.id)
+
+    def result(self, timeout: float | None = None, poll: float = 1.0) -> Any:
+        """Wait for the return value. Raises RemoteError if the job failed or was cancelled."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while (state := self.status()) not in _TERMINAL:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(f"job {self.id} is still {state.lower()}")
+            time.sleep(poll)
+        job = self._last
+        logs = job.get("log_tail") or []
+        if state == "SUCCEEDED":
+            result = job.get("result")
+            if not isinstance(result, dict) or "value" not in result:
+                raise RemoteError("The job finished without a return value", self.id, logs)
+            return result["value"]
+        reason = job.get("error") or state.lower()
+        raise RemoteError(f"The remote call {state.lower()}: {reason}", self.id, logs)
+
+
+class RemoteFunction:
+    def __init__(self, fn: Callable, *, group: str | None, cpu: float, memory: int | str, gpu: bool | int | str,
+                 image: str | None, retries: int, runtime_s: int | None, agent: Agent | None):
+        self.fn = fn
+        self.__name__ = fn.__name__
+        self.__doc__ = fn.__doc__
+        self._program = build_program(fn)  # fail early, at decoration time
+        self._group = group
+        self._agent = agent
+        gpu_bytes = None if gpu is False or gpu is None else (512 * 1024**2 if gpu is True else _bytes(gpu))
+        self._resources = {
+            "cpu_millicores": max(100, int(round(cpu * 1000))),
+            "memory_bytes": _bytes(memory),
+            "storage_bytes": 0,
+            "gpu": None if gpu_bytes is None else {"vram_bytes": gpu_bytes},
+        }
+        self._image = image or (GPU_IMAGE if gpu_bytes else CPU_IMAGE)
+        self._retries = retries
+        self._runtime_s = runtime_s
+
+    def __repr__(self) -> str:
+        return f"<remote function {self.fn.__module__}.{self.fn.__qualname__}>"
+
+    def local(self, *args: Any, **kwargs: Any) -> Any:
+        """Run the original function here, for testing."""
+        return self.fn(*args, **kwargs)
+
+    def _agent_or_default(self) -> Agent:
+        if self._agent is None:
+            self._agent = Agent()
+        return self._agent
+
+    def _group_id(self, agent: Agent) -> str:
+        groups = agent.groups()
+        if self._group is None:
+            if len(groups) == 1:
+                return groups[0]["id"]
+            names = ", ".join(g["name"] for g in groups) or "none"
+            raise RemoteError(f"Say which group to use: @ncompute.remote(group=...). Your groups: {names}")
+        for g in groups:
+            if self._group in (g["id"], g["name"]):
+                return g["id"]
+        raise RemoteError(f"No group named {self._group!r}. Your groups: {', '.join(g['name'] for g in groups)}")
+
+    def _spec(self, args: tuple, kwargs: dict) -> dict:
+        try:
+            call = json.dumps({"args": list(args), "kwargs": kwargs})
+        except (TypeError, ValueError) as e:
+            raise RemoteError(f"Arguments must be JSON (numbers, strings, lists, dicts, booleans, None): {e}") from None
+        if len(call.encode()) > MAX_ARGS_BYTES:
+            raise RemoteError("Arguments are larger than 256 KiB; share large data as a dataset instead")
+        return {
+            "name": self.fn.__name__,
+            "image": self._image,
+            "command": [],
+            "env": {},
+            "resources": self._resources,
+            "checkpoint": {"adapter": "none", "interval_seconds": None, "replicas": 2},
+            "inputs": [],
+            "mode": "AUTO",
+            "placement": {"prefer_device": None, "avoid_devices": [], "pin_device": None},
+            "estimate": {"class": "python-remote", "reference_runtime_s": self._runtime_s,
+                         "work_units": None, "long_running": False},
+            "max_retries": self._retries,
+            "network": False,
+            "partitions": None,
+            "inline_files": {"main.py": self._program, "args.json": call},
+        }
+
+    def submit(self, *args: Any, **kwargs: Any) -> RemoteJob:
+        """Start the call in the group and return at once."""
+        agent = self._agent_or_default()
+        spec = self._spec(args, kwargs)
+        try:
+            job = agent.submit(self._group_id(agent), spec)
+        except AgentError as e:
+            raise RemoteError(f"Could not submit {self.fn.__name__}: {e}") from None
+        return RemoteJob(agent, job)
+
+    def map(self, items: Iterable[Any]) -> list[RemoteJob]:
+        """One job per item (a tuple is spread as positional arguments)."""
+        return [self.submit(*(i if isinstance(i, tuple) else (i,))) for i in items]
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Run in the group and wait for the return value."""
+        return self.submit(*args, **kwargs).result()
+
+
+def remote(fn: Callable | None = None, *, group: str | None = None, cpu: float = 1.0,
+           memory: int | str = "1 GiB", gpu: bool | int | str = False, image: str | None = None,
+           retries: int = 2, runtime_s: int | None = None, agent: Agent | None = None):
+    """Decorator: run the function on your group's computers. See the module docs for the rules.
+
+    group      group name or id (needed when you are in several groups)
+    cpu        CPU cores to reserve (1.0 = one core)
+    memory     memory to reserve: bytes or a string like "2 GiB"
+    gpu        True (512 MiB of GPU memory) or an amount like "4 GiB"; uses the PyTorch CUDA image
+    image      a job environment from the group's list (default: Python 3.12 CPU)
+    retries    times to run again after the computer running it goes away
+    runtime_s  rough runtime on a typical computer, to help placement
+    """
+
+    def wrap(f: Callable) -> RemoteFunction:
+        return RemoteFunction(f, group=group, cpu=cpu, memory=memory, gpu=gpu, image=image,
+                              retries=retries, runtime_s=runtime_s, agent=agent)
+
+    return wrap(fn) if fn is not None else wrap

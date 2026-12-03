@@ -9,6 +9,9 @@ line protocol on stdout (``##NC <json>``) and a few well-known directories:
 - ``/nc/control`` agent → workload requests (checkpoint, resume)
 
 Nothing here needs network access, and nothing reads host files.
+
+On your own computer, ``ncompute.remote`` runs a Python function on your group's computers
+through the Ncompute app (see ``ncompute.remoting``).
 """
 
 from __future__ import annotations
@@ -105,3 +108,20 @@ def partials() -> list[Any]:
     """In the reduce stage: every partition's result, in partition order."""
     with open(os.path.join(IN_DIR, "partials.json"), encoding="utf-8") as f:
         return json.load(f)
+
+
+_LAZY = {
+    "remote": "remoting", "RemoteError": "remoting", "RemoteJob": "remoting", "RemoteFunction": "remoting",
+    "Agent": "client", "AgentError": "client",
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Submitter-side helpers load on first use, so jobs inside the sandbox never import them."""
+    if name in _LAZY:
+        import importlib
+
+        value = getattr(importlib.import_module(f".{_LAZY[name]}", __name__), name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module 'ncompute' has no attribute {name!r}")
