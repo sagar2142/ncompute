@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub const PYTORCH_CUDA_IMAGE: &str = "ncompute/worker-pytorch:2.14.1-cu130";
+/// JavaScript jobs: Node.js LTS with the Python supervisor (deploy/docker/worker-node).
+pub const NODE_IMAGE: &str = "ncompute/worker-node:26";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -218,6 +220,9 @@ pub struct PlacementHints {
 
 /// Total size limit for inline input files (`JobSpec::inline_files`).
 pub const MAX_INLINE_BYTES: usize = 256 * 1024;
+/// Entry scripts a project may name: the worker's supervisor runs `.py` in Python and the
+/// JavaScript ones in Node.js (the Node worker image).
+const ENTRY_EXTENSIONS: &[&str] = &[".py", ".js", ".mjs", ".cjs"];
 
 /// What the submitter knows about the job's size. Used for ECT estimates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -297,8 +302,11 @@ impl JobSpec {
         if let Some(project) = &self.project {
             if let Some(entry) = &project.entry {
                 crate::workspace::validate_path(entry)?;
-                if !entry.ends_with(".py") {
-                    return Err("Select a Python (.py) entry script.".into());
+                if !ENTRY_EXTENSIONS.iter().any(|ext| entry.ends_with(ext)) {
+                    return Err(
+                        "Select a Python (.py) or JavaScript (.js, .mjs, .cjs) entry script."
+                            .into(),
+                    );
                 }
             }
             if self.inline_files.keys().any(|path| {
@@ -435,6 +443,33 @@ mod tests {
         for bad in ["../x", "/etc/passwd", "a/../../b", "a\\b", ""] {
             spec.inline_files = BTreeMap::from([(bad.to_string(), String::new())]);
             assert!(spec.validate().is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn project_entries_are_python_or_javascript() {
+        let mut spec: JobSpec = serde_json::from_value(serde_json::json!({
+            "name": "p", "image": "img", "command": [], "env": {},
+            "resources": { "cpu_millicores": 1000, "memory_bytes": 67108864u64, "storage_bytes": 0, "gpu": null },
+            "checkpoint": { "adapter": "none", "interval_seconds": null, "replicas": 1 }, "inputs": [],
+            "mode": "AUTO", "placement": { "prefer_device": null, "avoid_devices": [], "pin_device": null },
+            "estimate": { "class": "c", "reference_runtime_s": null, "work_units": null, "long_running": false },
+            "max_retries": 1, "network": false, "partitions": null, "inline_files": {}
+        }))
+        .unwrap();
+        for ok in ["main.py", "src/index.js", "tool.mjs", "legacy.cjs"] {
+            spec.project = Some(crate::workspace::Project {
+                snapshot: None,
+                entry: Some(ok.into()),
+            });
+            assert!(spec.validate().is_ok(), "{ok}");
+        }
+        for bad in ["run.sh", "main.ts", "README.md", "../main.py"] {
+            spec.project = Some(crate::workspace::Project {
+                snapshot: None,
+                entry: Some(bad.into()),
+            });
+            assert!(spec.validate().is_err(), "{bad} accepted");
         }
     }
 

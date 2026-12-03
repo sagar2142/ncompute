@@ -11,6 +11,7 @@ They never touch the real agent's data directory.
 docker compose -f deploy/compose/dev.yml up -d postgres
 docker build -f deploy/docker/worker-python/Dockerfile  -t ncompute/worker-python:3.12-cpu .
 docker build -f deploy/docker/worker-pytorch/Dockerfile -t ncompute/worker-pytorch:2.5-cpu .
+docker build -f deploy/docker/worker-node/Dockerfile    -t ncompute/worker-node:26 .          # JavaScript jobs
 docker build -f deploy/docker/egress-proxy/Dockerfile   -t ncompute/egress-proxy:1 .        # jobs with network access
 docker build -f deploy/docker/worker-pytorch-cuda/Dockerfile -t ncompute/worker-pytorch:2.5-cu121 .  # GPU scenario 16 (~8 GB)
 

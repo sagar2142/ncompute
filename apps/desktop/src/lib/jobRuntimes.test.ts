@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { commandFor, CUDA_IMAGE, isStarter, KINDS, PYTHON_IMAGE, PYTORCH_CPU_IMAGE, runtime, runtimeOf, starter } from "./jobRuntimes";
+import {
+  commandFor, CUDA_IMAGE, datasetStarter, defaultEntry, entryScripts, isStarter, KINDS, NODE_IMAGE, PYTHON_IMAGE, PYTORCH_CPU_IMAGE,
+  runtime, runtimeOf, starter,
+} from "./jobRuntimes";
 
 const res = (gpu: boolean) => ({ cpu_millicores: 1000, memory_bytes: 1, storage_bytes: 0, gpu: gpu ? { vram_bytes: 1 } : null });
 
@@ -17,6 +20,25 @@ describe("job runtimes", () => {
     expect(runtimeOf({ image: PYTORCH_CPU_IMAGE, command: [], resources: res(false) })).toBe("pytorch");
     expect(runtimeOf({ image: CUDA_IMAGE, command: [], resources: res(true) })).toBe("cuda");
     expect(runtimeOf({ image: "ncompute/worker-pytorch:2.5-cu121", command: [], resources: res(true) })).toBe("cuda");
+    expect(runtimeOf({ image: NODE_IMAGE, command: ["node", "/nc/in/main.mjs"], resources: res(false) })).toBe("node");
+    expect(runtimeOf({ image: NODE_IMAGE, command: [], resources: res(false) })).toBe("node");
+  });
+
+  it("node runs its module in the Node image, and its projects start from a JavaScript file", () => {
+    expect(runtime("node").image).toBe(NODE_IMAGE);
+    expect(commandFor("node")).toEqual(["node", "/nc/in/main.mjs"]);
+    const paths = ["README.md", "lib/util.js", "index.js", "train.py", "tool.cjs"];
+    expect(entryScripts(paths, "node")).toEqual(["lib/util.js", "index.js", "tool.cjs"]);
+    expect(defaultEntry(paths, "node")).toBe("index.js");
+    expect(defaultEntry(paths, "python")).toBe("train.py");
+    expect(defaultEntry(["notes.txt"], "node")).toBe("");
+    expect(KINDS.find((k) => k.id === "project")!.runtimes).not.toContain("bash");
+  });
+
+  it("node starters report the way the agent reads it", () => {
+    expect(starter("script", "node")).toContain('console.log("##NC " + JSON.stringify({ event: "progress", fraction }))');
+    for (const k of ["script", "batch", "sweep"] as const) expect(starter(k, "node")).toContain('"/nc/out/result.json"');
+    for (const r of ["python", "node", "bash"] as const) expect(isStarter(datasetStarter(r))).toBe(true);
   });
 
   it("has starter code for every kind and runtime it offers", () => {

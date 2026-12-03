@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Button, Card, Field, Grid, inputClass, Notice, Page, Tag, Toggle } from "../components/ui";
 import { api, AgentError } from "../lib/api";
 import { bytes, GiB } from "../lib/format";
+import { NODE_IMAGE, PYTHON_IMAGE, PYTORCH_CPU_IMAGE } from "../lib/jobRuntimes";
 import { useAgent } from "../lib/store";
 import type { SharingPolicy, StoreStatus } from "../lib/types";
 
@@ -246,6 +247,14 @@ export function Sharing() {
                 onChange={(e) => set((p) => (p.workloads.allowed_images = e.target.value.split("\n").map((x) => x.trim()).filter(Boolean)))}
               />
             </Field>
+            {STANDARD_IMAGES.some((s) => !imageAllowed(policy.workloads.allowed_images, s.sample)) && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs text-ink-3">Not allowed here yet:</span>
+                {STANDARD_IMAGES.filter((s) => !imageAllowed(policy.workloads.allowed_images, s.sample)).map((s) => (
+                  <Button key={s.pattern} variant="ghost" onClick={() => set((p) => p.workloads.allowed_images.push(s.pattern))}>Allow {s.label} jobs</Button>
+                ))}
+              </div>
+            )}
           </div>
         </Card>
       </Grid>
@@ -324,4 +333,16 @@ function OwnerUseCard({ policy, set }: { policy: SharingPolicy; set: (f: (p: Sha
       </div>
     </Card>
   );
+}
+
+/** The standard job environments, for allowing one in a click. */
+const STANDARD_IMAGES = [
+  { pattern: "ncompute/worker-python:*", sample: PYTHON_IMAGE, label: "Python and Bash" },
+  { pattern: "ncompute/worker-node:*", sample: NODE_IMAGE, label: "Node.js" },
+  { pattern: "ncompute/worker-pytorch:*", sample: PYTORCH_CPU_IMAGE, label: "PyTorch" },
+];
+
+/** The agent's rule (nc-core `image_allowed`): exact, or a prefix before a trailing `*`. */
+function imageAllowed(patterns: string[], image: string): boolean {
+  return patterns.some((p) => (p.endsWith("*") ? image.startsWith(p.slice(0, -1)) : image === p));
 }

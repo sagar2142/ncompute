@@ -16,6 +16,9 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 ### Added
 - Bash jobs: write a shell script instead of Python for a script, batch or sweep. Choose PyTorch on the CPU as a
   runtime too. Each runtime shows on how many online computers it is ready.
+- JavaScript jobs on Node.js 26 LTS (`ncompute/worker-node:26`): scripts, batches, sweeps, and project folders
+  with a `.js`, `.mjs` or `.cjs` entry script. Computers get the environment from another one in their group,
+  and new members allow it by default.
 - Find your way in five sections: Home, Run jobs, My group, This PC and Settings, with each section's pages as tabs.
 - See in plain language why a job is waiting, computer by computer, and who can change it.
 - Game mode: no new shared work starts while a game or other full-screen app is open, and running shared work moves

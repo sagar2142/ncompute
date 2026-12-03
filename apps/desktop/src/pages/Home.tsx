@@ -28,7 +28,9 @@ export function Home({ go }: { go: (p: string) => void }) {
   const room = rooms.data?.[0];
   const images = (engine.data?.images ?? []).filter((i) => i.state !== "not_needed");
   const imagesReady = images.filter((i) => i.state === "ready").length;
-  const fetching = images.filter((i) => i.state !== "ready");
+  // Only environments on their way (or stuck): one no computer in the group has yet waits
+  // quietly on This PC → Engine instead of showing an endless bar here.
+  const fetching = images.filter((i) => i.state === "preparing" || i.state === "downloading" || i.state === "loading" || i.state === "failed");
   const running = tasks.data ?? [];
   const live = new Map((devices.data ?? []).map((d) => [d.id, d]));
 

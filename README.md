@@ -39,7 +39,8 @@ Use the [Linux worker kit](docs/runbooks/linux-worker.md) to add CPU cores and R
 
 ## Run and revisit jobs
 
-- **Project folder**. Choose or drop a folder, review the files to share with your group, and pick a Python entry script. Read project files from `/nc/in/project` or relative to your script's `__file__`.
+- **Runtimes**. Write a job in Python 3.12, JavaScript (Node.js 26 LTS) or Bash, or run PyTorch on the CPU or on a CUDA GPU. Python reports through the `ncompute` SDK. Other languages print a `##NC {"event":"progress","fraction":0.5}` line for progress and write their result to `/nc/out/result.json`. Each runtime shows on how many online computers it is ready. A computer gets the Node.js environment from another one in its group that has it.
+- **Project folder**. Choose or drop a folder, review the files to share with your group, and pick a Python or JavaScript (`.js`, `.mjs`, `.cjs`) entry script. Read project files from `/nc/in/project` or relative to your script.
 - **Batch job**. Use a folder of files or a CSV with column names on the first row. Each selected file or CSV row runs and retries independently. Python can read the input as JSON with `json.loads(os.environ["NC_BATCH_ITEM"])`.
 - **Experiment sweep**. Enter JSON lists for the parameters. Ncompute runs every combination and shows the results side by side. Python can read the trial parameters with `json.loads(os.environ["NC_PARAMETERS"])` and report metrics with `ncompute.result(...)`.
 - **Job history**. Open a run to download reviewed inputs, saved outputs, or the log tail. Open an individual batch item or trial to see its own files. **Rerun** opens an editable copy and reuses the saved inputs until you select new ones.

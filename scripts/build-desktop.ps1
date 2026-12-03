@@ -27,9 +27,12 @@ if ($RebuildEngine -or -not (Test-Path "$tauri\resources\engine\engine-rootfs.ta
     if ($LASTEXITCODE -ne 0) { Fail "engine build failed" }
 }
 
-Write-Host "3/4 image lock, Python worker and egress proxy"
+Write-Host "3/4 image lock, Python and Node.js workers, egress proxy"
 docker build --file "$repo\deploy\docker\worker-python\Dockerfile" --tag "ncompute/worker-python:3.12-cpu" $repo
 if ($LASTEXITCODE -ne 0) { Fail "Python worker image build failed" }
+# Not bundled: pinned in the image lock, and computers get it from one in their group that has it.
+docker build --file "$repo\deploy\docker\worker-node\Dockerfile" --tag "ncompute/worker-node:26" $repo
+if ($LASTEXITCODE -ne 0) { Fail "Node.js worker image build failed" }
 docker build --file "$repo\deploy\docker\egress-proxy\Dockerfile" --tag "ncompute/egress-proxy:1" $repo
 if ($LASTEXITCODE -ne 0) { Fail "egress proxy image build failed" }
 try {

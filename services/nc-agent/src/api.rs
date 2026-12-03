@@ -457,6 +457,7 @@ fn group_defaults(s: &Shared, share_gpu: bool) -> SharingPolicy {
     p.workloads.allowed_images = vec![
         "ncompute/worker-python:*".into(),
         "ncompute/worker-pytorch:*".into(),
+        "ncompute/worker-node:*".into(),
     ];
     if share_gpu && let Some(g) = inv.gpus.first() {
         p.workloads.allow_gpu = true;

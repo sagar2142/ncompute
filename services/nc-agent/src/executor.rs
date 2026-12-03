@@ -21,7 +21,7 @@ use nc_api::control::{
 };
 use nc_cas::files::{DirExt, open_root};
 use nc_core::health::Severity;
-use nc_core::job::{JobSpec, PYTORCH_CUDA_IMAGE};
+use nc_core::job::{JobSpec, NODE_IMAGE, PYTORCH_CUDA_IMAGE};
 use nc_core::{Epoch, JobId};
 use nc_executor::{EngineInfo, Sandbox, SandboxSpec, TaskEvent, WorkloadEvent};
 use nc_resources::CapacityInputs;
@@ -46,6 +46,7 @@ const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(180);
 const STANDARD_IMAGES: &[&str] = &[
     "ncompute/worker-python:3.12-cpu",
     "ncompute/worker-pytorch:2.5-cpu",
+    NODE_IMAGE,
     "ncompute/worker-pytorch:2.5-cu121",
     PYTORCH_CUDA_IMAGE,
     nc_executor::EGRESS_IMAGE,

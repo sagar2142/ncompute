@@ -265,33 +265,37 @@ function StartGallery({ canSubmit, onDraft, onRecipe, onDatasets, onSchedules }:
     );
   }
   const code: Tile[] = [
-    { icon: RUNTIME_ICON.python(17), title: "Python script", text: "Write a script; it runs on the best available computer.", tags: ["Python 3.12", "CPU"], go: () => onDraft({ kind: "script", runtime: "python" }) },
-    { icon: RUNTIME_ICON.bash(17), title: "Bash script", text: "Shell commands with coreutils, awk and python3.", tags: ["Bash 5.2", "CPU"], go: () => onDraft({ kind: "script", runtime: "bash" }) },
-    { icon: RUNTIME_ICON.pytorch(17), title: "PyTorch on the CPU", text: "Train or run a model without a graphics card.", tags: ["PyTorch 2.5", "CPU"], go: () => onDraft({ kind: "script", runtime: "pytorch" }) },
-    { icon: RUNTIME_ICON.cuda(17), title: "PyTorch on a GPU", text: "CUDA training with checkpoints that survive a move.", tags: ["PyTorch 2.14", "CUDA 13"], go: () => onDraft({ kind: "script", runtime: "cuda" }) },
+    { icon: RUNTIME_ICON.python(17), title: "Python script", text: "Standard library, Pillow and the Ncompute SDK.", tags: ["Python 3.12"], go: () => onDraft({ kind: "script", runtime: "python" }) },
+    { icon: RUNTIME_ICON.node(17), title: "JavaScript", text: "An ES module with Node's built-in modules.", tags: ["Node.js 26"], go: () => onDraft({ kind: "script", runtime: "node" }) },
+    { icon: RUNTIME_ICON.bash(17), title: "Shell script", text: "Shell commands with coreutils, awk and python3.", tags: ["Bash 5.2"], go: () => onDraft({ kind: "script", runtime: "bash" }) },
+  ];
+  const learn: Tile[] = [
+    { icon: RUNTIME_ICON.pytorch(17), title: "PyTorch on the CPU", text: "Train or run a model without a graphics card.", tags: ["PyTorch 2.5"], go: () => onDraft({ kind: "script", runtime: "pytorch" }) },
+    { icon: RUNTIME_ICON.cuda(17), title: "PyTorch on a GPU", text: "CUDA training with checkpoints that survive a move.", tags: ["CUDA 13"], go: () => onDraft({ kind: "script", runtime: "cuda" }) },
+    { icon: <Icon.Network size={17} />, title: "Multi-PC training", text: "One model trained on 2–8 GPU computers at once.", tags: ["CUDA 13"], go: () => onDraft({ kind: "training" }) },
   ];
   const scale: Tile[] = [
-    { icon: <Icon.Folder size={17} />, title: "Project folder", text: "Share a folder and run its entry script.", tags: ["Python"], go: () => onDraft({ kind: "project" }) },
-    { icon: <Icon.Layers size={17} />, title: "Batch", text: "One run per file or CSV row, spread across computers.", tags: ["Python", "Bash"], go: () => onDraft({ kind: "batch" }) },
-    { icon: <Icon.Grid size={17} />, title: "Parameter sweep", text: "One trial per combination of values; compare results.", tags: ["Python", "Bash"], go: () => onDraft({ kind: "sweep" }) },
-    { icon: <Icon.Network size={17} />, title: "Multi-PC training", text: "One PyTorch model trained on 2–8 GPU computers.", tags: ["CUDA"], go: () => onDraft({ kind: "training" }) },
+    { icon: <Icon.Folder size={17} />, title: "Project folder", text: "Share a folder and run its entry script.", tags: ["Python", "Node.js"], go: () => onDraft({ kind: "project" }) },
+    { icon: <Icon.Layers size={17} />, title: "Batch", text: "One run per file or CSV row, spread across computers.", tags: ["Any runtime"], go: () => onDraft({ kind: "batch" }) },
+    { icon: <Icon.Grid size={17} />, title: "Parameter sweep", text: "One trial per combination of values; compare results.", tags: ["Any runtime"], go: () => onDraft({ kind: "sweep" }) },
   ];
   const ready: Tile[] = [
     { icon: <Icon.Table size={17} />, title: RECIPES.csv.title, text: RECIPES.csv.description, tags: ["No code"], go: () => onRecipe("csv") },
     { icon: <Icon.Image size={17} />, title: RECIPES.images.title, text: RECIPES.images.description, tags: ["No code"], go: () => onRecipe("images") },
     { icon: <Icon.Database size={17} />, title: "Use a dataset", text: "Run a job over a folder the group host keeps.", tags: ["Datasets"], go: onDatasets },
-    { icon: <Icon.Calendar size={17} />, title: "Schedule a job", text: "Repeat a completed job or chain jobs into a workflow.", tags: ["Schedules"], go: onSchedules },
   ];
   return (
     <section className="panel min-w-0">
       <div className="flex min-h-12 items-center justify-between gap-3 border-b border-line/40 px-5 py-2">
         <h2 className="text-[13px] font-semibold text-ink">Start a job</h2>
-        <span className="text-xs text-ink-3">Runtime and settings can be changed before you submit</span>
+        <button type="button" onClick={onSchedules} className="flex items-center gap-1.5 text-xs font-medium text-accent hover:underline"><Icon.Calendar size={13} /> Schedule a job</button>
       </div>
-      <div className="flex flex-col gap-5 p-5">
+      <div className="@container flex flex-col gap-5 p-5">
         <TileGroup label="Write code" tiles={code} />
+        <TileGroup label="Machine learning" tiles={learn} />
         <TileGroup label="Scale out" tiles={scale} />
         <TileGroup label="Without code" tiles={ready} />
+        <p className="text-xs text-ink-3">The runtime, resources and placement can be changed before you submit.</p>
       </div>
     </section>
   );
@@ -303,17 +307,16 @@ function TileGroup({ label, tiles }: { label: string; tiles: Tile[] }) {
   return (
     <div className="flex flex-col gap-2">
       <h3 className="text-[11px] font-medium uppercase tracking-[0.06em] text-ink-3">{label}</h3>
-      <div className="grid gap-2.5 md:grid-cols-2">
+      {/* Three across once the pane is wide enough; every group has three, so rows stay full. */}
+      <div className="grid gap-2.5 @2xl:grid-cols-3">
         {tiles.map((t) => (
           <button key={t.title} type="button" onClick={t.go}
             className="group flex min-w-0 items-start gap-3 rounded-[8px] bg-surface-2 p-3 text-left transition-colors hover:bg-surface-3">
             <span className="flex size-9 shrink-0 items-center justify-center rounded-[6px] bg-surface text-ink-2 transition-colors group-hover:bg-accent group-hover:text-accent-fg">{t.icon}</span>
-            <span className="min-w-0 flex-1">
-              <span className="flex items-center gap-2">
-                <span className="min-w-0 truncate text-[13px] font-semibold text-ink">{t.title}</span>
-                <span className="ml-auto flex shrink-0 gap-1">{t.tags.map((tag) => <Tag key={tag}>{tag}</Tag>)}</span>
-              </span>
+            <span className="flex min-w-0 flex-1 flex-col self-stretch">
+              <span className="truncate text-[13px] font-semibold text-ink">{t.title}</span>
               <span className="mt-0.5 block text-xs leading-relaxed text-ink-2">{t.text}</span>
+              <span className="mt-auto flex flex-wrap gap-1 pt-2">{t.tags.map((tag) => <Tag key={tag}>{tag}</Tag>)}</span>
             </span>
           </button>
         ))}

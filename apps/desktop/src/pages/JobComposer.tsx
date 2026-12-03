@@ -7,7 +7,7 @@ import { Button, Card, cx, Field, inputClass, Notice } from "../components/ui";
 import { AgentError, api } from "../lib/api";
 import { bytes } from "../lib/format";
 import {
-  commandFor, CUDA_IMAGE, cudaScript, datasetBash, datasetPython, isStarter, kind as kindOf, KINDS, PYTHON_IMAGE,
+  commandFor, CUDA_IMAGE, cudaScript, datasetStarter, defaultEntry, entryScripts, isStarter, kind as kindOf, KINDS, PYTHON_IMAGE,
   runtime as runtimeById, runtimeOf, RUNTIMES, starter, type JobKind, type RuntimeId,
 } from "../lib/jobRuntimes";
 import { csvItems, droppedFiles, encodeFiles, folderFiles, MAX_FILES, MAX_FILE_BYTES, MAX_ITEMS, sweepPlan } from "../lib/jobWorkspace";
@@ -37,6 +37,7 @@ const KIND_ICON: Record<JobKind, (size: number) => ReactNode> = {
 
 export const RUNTIME_ICON: Record<RuntimeId, (size: number) => ReactNode> = {
   python: (s) => <Icon.Code size={s} />,
+  node: (s) => <Icon.Braces size={s} />,
   bash: (s) => <Icon.Terminal size={s} />,
   pytorch: (s) => <Icon.Chip size={s} />,
   cuda: (s) => <Icon.Gpu size={s} />,
@@ -54,7 +55,7 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
   const originalRuntime = original ? runtimeOf(original) : null;
   const firstMode: JobKind = original ? (original.plan?.kind ?? (original.project?.entry ? "project" : "script")) : initialKind ?? "script";
   const firstRuntime: RuntimeId = originalRuntime ?? (firstMode === "training" ? "cuda" : initialRuntime && kindOf(firstMode).runtimes.includes(initialRuntime) ? initialRuntime : "python");
-  const exampleFor = (k: JobKind, r: RuntimeId) => (dataset && k !== "training" ? (r === "bash" ? datasetBash : datasetPython) : starter(k, r));
+  const exampleFor = (k: JobKind, r: RuntimeId) => (dataset && k !== "training" ? datasetStarter(r) : starter(k, r));
   const [mode, setMode] = useState<JobKind>(firstMode);
   const [rt, setRt] = useState<RuntimeId>(firstRuntime);
   const [name, setName] = useState(original ? base.name : dataset ? "Inspect dataset" : defaultName(firstMode, firstRuntime));
@@ -95,7 +96,7 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
   const selected = folder?.reviewed.filter(file => !exclude.has(file.path)) ?? [];
   const selectedBytes = selected.reduce((sum, { file }) => sum + file.size, 0);
   const paths = folder ? selected.map(file => file.path) : dataset?.files.map(file => file.path) ?? saved.data?.project.map(file => file.path) ?? [];
-  const scripts = paths.filter(path => path.endsWith(".py"));
+  const scripts = entryScripts(paths, rt);
   const overLimit = selected.length > MAX_FILES || selectedBytes > MAX_FILE_BYTES;
   const fileReview = folder?.reviewed ?? [];
   const sharesEnoughVram = (gpu: GpuCapacity) =>
@@ -135,6 +136,7 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
     if (next === rt) return;
     if (isStarter(script) || !script.trim()) setScript(exampleFor(mode, next));
     fitRuntime(next, mode);
+    if (mode === "project" && !runtimeById(next).entries.some(ext => entry.endsWith(ext))) setEntry(defaultEntry(paths, next));
     if (name === defaultName(mode, rt)) setName(defaultName(mode, next));
     setRt(next);
   }
@@ -151,7 +153,7 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
     setError(null);
     setFolder(null);
     setExclude(new Set());
-    setEntry(next === "project" && dataset ? scripts.find(path => path === "main.py") ?? scripts[0] ?? "" : next === firstMode ? original?.project?.entry ?? "" : "");
+    setEntry(next === "project" && dataset ? defaultEntry(paths, nextRt) : next === firstMode ? original?.project?.entry ?? "" : "");
   }
 
   function showFolder(next: PickedFolder) {
@@ -159,8 +161,7 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
     if (next.reviewed.length > 4096) throw new Error("Choose a folder with fewer files.");
     setFolder(next);
     setExclude(new Set());
-    const python = next.reviewed.filter(file => file.path.endsWith(".py"));
-    setEntry(python.find(file => file.path === "main.py")?.path ?? python[0]?.path ?? "");
+    setEntry(defaultEntry(next.reviewed.map(file => file.path), rt));
   }
 
   function pickFolder(event: ChangeEvent<HTMLInputElement>) {
@@ -220,7 +221,7 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
       if (needsFolder) {
         const snapshot = folder ? null : dataset?.id ?? original?.project?.snapshot ?? null;
         if (!snapshot && !selected.length) throw new Error("Choose the project or batch folder first.");
-        if (mode === "project" && !scripts.includes(entry)) throw new Error("Select an included Python entry script.");
+        if (mode === "project" && !scripts.includes(entry)) throw new Error(`Select an included ${r.language} entry script.`);
         project = { snapshot, entry: mode === "project" ? entry : null };
       }
       if (mode === "batch") {
@@ -237,7 +238,8 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
       if (plan && new TextEncoder().encode(JSON.stringify(plan)).length > 128 * 1024) throw new Error("Reduce the batch or sweep settings to 128 KiB.");
       if (mode === "training" && dataset && entry) project = { snapshot: dataset.id, entry };
       const partitioned = !!plan || count > 1;
-      const { ["main.py"]: _main, ["run.sh"]: _sh, ...otherFiles } = base.inline_files;
+      // The editor's file replaces any runtime's script from the job being rerun.
+      const otherFiles = Object.fromEntries(Object.entries(base.inline_files).filter(([path]) => !RUNTIMES.some(item => item.file === path)));
       const spec: JobSpec = {
         ...base, name: name.trim(), image, project, plan, collect_outputs: true, command,
         resources: { ...base.resources, cpu_millicores: Math.round(cores * 1000), memory_bytes: Math.round(memMiB * 2 ** 20), gpu: gpuResources() },
@@ -350,9 +352,9 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
                 language={`${r.language}${r.id === "bash" ? " · runs in the Python 3.12 image" : ""}`}
                 value={script}
                 onChange={setScript}
-                indent={r.id === "bash" ? 2 : 4}
+                indent={r.language === "Python" ? 4 : 2}
                 aside={!isStarter(script) && <Button variant="ghost" onClick={() => setScript(exampleFor(mode, rt))}>Reset to example</Button>}
-                hint={mode === "batch" ? "NC_BATCH_ITEM holds this run's input." : mode === "sweep" ? "NC_PARAMETERS holds this trial's values." : mode === "training" ? "Use ncompute.training.run_round to combine updates." : r.id === "bash" ? "Report progress with a ##NC line; write /nc/out/result.json for the result." : "ncompute.progress() and ncompute.result() report back to the app."}
+                hint={mode === "batch" ? "NC_BATCH_ITEM holds this run's input." : mode === "sweep" ? "NC_PARAMETERS holds this trial's values." : mode === "training" ? "Use ncompute.training.run_round to combine updates." : r.language !== "Python" ? "Report progress with a ##NC line; write /nc/out/result.json for the result." : "ncompute.progress() and ncompute.result() report back to the app."}
               />
             )}
           </div>
@@ -480,7 +482,7 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
         </>}
         {mode === "project" && <Field label="Entry script">
           <select className={inputClass} value={entry} onChange={e => setEntry(e.target.value)} required>
-            <option value="">Choose a .py file</option>
+            <option value="">{!paths.length ? "Choose a folder first" : scripts.length ? "Choose a file" : `No ${r.entries.join(", ")} files in the folder`}</option>
             {scripts.map(path => <option key={path} value={path}>{path}</option>)}
           </select>
         </Field>}
@@ -549,5 +551,5 @@ function defaultName(k: JobKind, r: RuntimeId): string {
   if (k === "project") return "Project run";
   if (k === "batch") return "Batch run";
   if (k === "sweep") return "Parameter sweep";
-  return r === "bash" ? "Bash script" : r === "cuda" ? "GPU training" : r === "pytorch" ? "PyTorch script" : "Python script";
+  return r === "bash" ? "Bash script" : r === "node" ? "Node.js script" : r === "cuda" ? "GPU training" : r === "pytorch" ? "PyTorch script" : "Python script";
 }

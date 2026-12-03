@@ -484,7 +484,8 @@ export function Modal({ title, onClose, children, footer, width = 520 }: { title
 export function imageLabel(ref: string): { name: string; detail: string } {
   if (ref.includes("cu1")) return { name: "PyTorch with CUDA", detail: "GPU jobs" };
   if (ref.includes("worker-pytorch")) return { name: "PyTorch", detail: "CPU machine learning" };
-  if (ref.includes("worker-python")) return { name: "Python", detail: "General jobs" };
+  if (ref.includes("worker-python")) return { name: "Python", detail: "Python and Bash jobs" };
+  if (ref.includes("worker-node")) return { name: "Node.js", detail: "JavaScript jobs" };
   if (ref.includes("egress-proxy")) return { name: "Network gate", detail: "Filters internet access for jobs" };
   return { name: ref, detail: "" };
 }

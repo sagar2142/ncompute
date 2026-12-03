@@ -15,7 +15,8 @@ const MAX_PLAN_BYTES: usize = 128 * 1024;
 pub struct Project {
     /// Set by the control plane when a reviewed snapshot is submitted.
     pub snapshot: Option<JobId>,
-    /// A Python entry point in the project. Data-only projects use inline main.py.
+    /// The project's entry script (`.py`, or `.js`/`.mjs`/`.cjs` for Node.js). Data-only
+    /// projects use an inline script instead.
     pub entry: Option<String>,
 }
 

@@ -58,11 +58,20 @@ def _stop_group(child: subprocess.Popen) -> int:
     return 137
 
 
-def main(argv: list[str]) -> int:
+def command(argv: list[str]) -> list[str]:
+    """The process to start: a script path as the first argument runs in its language's
+    interpreter (``.py`` here; ``.js``, ``.mjs`` and ``.cjs`` in Node.js, which the Node
+    worker image provides), so a project's entry script needs no command."""
     args = argv or ["/nc/in/main.py"]
     if args[0].endswith(".py"):
-        args = [sys.executable, "-u", *args]
-    child = subprocess.Popen(args, start_new_session=True)
+        return [sys.executable, "-u", *args]
+    if args[0].endswith((".js", ".mjs", ".cjs")):
+        return ["node", *args]
+    return args
+
+
+def main(argv: list[str]) -> int:
+    child = subprocess.Popen(command(argv), start_new_session=True)
 
     def forward(signum, _frame):
         try:

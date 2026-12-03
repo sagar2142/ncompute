@@ -15,6 +15,7 @@ if (Test-Path -LiteralPath $Out) {
 $standard = @(
     @{ ref = "ncompute/worker-python:3.12-cpu"; gpu = $false },
     @{ ref = "ncompute/worker-pytorch:2.5-cpu"; gpu = $false },
+    @{ ref = "ncompute/worker-node:26"; gpu = $false },
     @{ ref = "ncompute/egress-proxy:1"; gpu = $false },
     @{ ref = "ncompute/worker-pytorch:2.5-cu121"; gpu = $true },
     @{ ref = $cudaReference; gpu = $true }

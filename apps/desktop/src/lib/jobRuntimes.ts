@@ -5,14 +5,16 @@
  * Bash jobs run in the Python worker image (Debian, bash 5.2, coreutils, awk, Python 3.12):
  * the image's supervisor runs any command, and a script reports progress with a `##NC` line
  * on stdout and its result by writing /nc/out/result.json, as the Python SDK does.
+ * Node.js jobs follow the same protocol in their own image (Node.js LTS plus the supervisor).
  */
 import type { JobSpec } from "./types";
 
 export const PYTHON_IMAGE = "ncompute/worker-python:3.12-cpu";
 export const PYTORCH_CPU_IMAGE = "ncompute/worker-pytorch:2.5-cpu";
 export const CUDA_IMAGE = "ncompute/worker-pytorch:2.14.1-cu130";
+export const NODE_IMAGE = "ncompute/worker-node:26";
 
-export type RuntimeId = "python" | "bash" | "pytorch" | "cuda";
+export type RuntimeId = "python" | "node" | "bash" | "pytorch" | "cuda";
 export type JobKind = "script" | "project" | "batch" | "sweep" | "training";
 
 export interface Runtime {
@@ -21,17 +23,20 @@ export interface Runtime {
   version: string;
   image: string;
   /** The inline file the editor holds. */
-  file: "main.py" | "run.sh";
-  language: "Python" | "Bash";
+  file: "main.py" | "main.mjs" | "run.sh";
+  language: "Python" | "JavaScript" | "Bash";
+  /** Extensions a project folder's entry script may have; none: no project folders. */
+  entries: string[];
   gpu: boolean;
   note: string;
 }
 
 export const RUNTIMES: Runtime[] = [
-  { id: "python", name: "Python", version: "3.12", image: PYTHON_IMAGE, file: "main.py", language: "Python", gpu: false, note: "Standard library, Pillow and the Ncompute SDK" },
-  { id: "bash", name: "Bash", version: "5.2", image: PYTHON_IMAGE, file: "run.sh", language: "Bash", gpu: false, note: "Shell commands with coreutils, awk and python3" },
-  { id: "pytorch", name: "PyTorch", version: "2.5 CPU", image: PYTORCH_CPU_IMAGE, file: "main.py", language: "Python", gpu: false, note: "PyTorch and NumPy on the processor" },
-  { id: "cuda", name: "PyTorch CUDA", version: "2.14 · CUDA 13", image: CUDA_IMAGE, file: "main.py", language: "Python", gpu: true, note: "NVIDIA Turing or newer with a CUDA 13 driver" },
+  { id: "python", name: "Python", version: "3.12", image: PYTHON_IMAGE, file: "main.py", language: "Python", entries: [".py"], gpu: false, note: "Standard library, Pillow and the Ncompute SDK" },
+  { id: "node", name: "Node.js", version: "26 LTS", image: NODE_IMAGE, file: "main.mjs", language: "JavaScript", entries: [".mjs", ".js", ".cjs"], gpu: false, note: "JavaScript with Node's built-in modules" },
+  { id: "bash", name: "Bash", version: "5.2", image: PYTHON_IMAGE, file: "run.sh", language: "Bash", entries: [], gpu: false, note: "Shell commands with coreutils, awk and python3" },
+  { id: "pytorch", name: "PyTorch", version: "2.5 CPU", image: PYTORCH_CPU_IMAGE, file: "main.py", language: "Python", entries: [".py"], gpu: false, note: "PyTorch and NumPy on the processor" },
+  { id: "cuda", name: "PyTorch CUDA", version: "2.14 · CUDA 13", image: CUDA_IMAGE, file: "main.py", language: "Python", entries: [".py"], gpu: true, note: "NVIDIA Turing or newer with a CUDA 13 driver" },
 ];
 
 export const runtime = (id: RuntimeId): Runtime => RUNTIMES.find((r) => r.id === id)!;
@@ -44,10 +49,10 @@ export interface Kind {
 }
 
 export const KINDS: Kind[] = [
-  { id: "script", label: "Script", description: "One script on the best available computer.", runtimes: ["python", "bash", "pytorch", "cuda"] },
-  { id: "project", label: "Project folder", description: "Share a folder and run its Python entry script.", runtimes: ["python", "pytorch", "cuda"] },
-  { id: "batch", label: "Batch", description: "One run per file or CSV row, spread across computers.", runtimes: ["python", "bash", "pytorch", "cuda"] },
-  { id: "sweep", label: "Parameter sweep", description: "One trial per combination of parameter values.", runtimes: ["python", "bash", "pytorch", "cuda"] },
+  { id: "script", label: "Script", description: "One script on the best available computer.", runtimes: ["python", "node", "bash", "pytorch", "cuda"] },
+  { id: "project", label: "Project folder", description: "Share a folder and run its entry script.", runtimes: ["python", "node", "pytorch", "cuda"] },
+  { id: "batch", label: "Batch", description: "One run per file or CSV row, spread across computers.", runtimes: ["python", "node", "bash", "pytorch", "cuda"] },
+  { id: "sweep", label: "Parameter sweep", description: "One trial per combination of parameter values.", runtimes: ["python", "node", "bash", "pytorch", "cuda"] },
   { id: "training", label: "Multi-PC training", description: "Train one PyTorch model across 2–8 GPU computers.", runtimes: ["cuda"] },
 ];
 
@@ -56,6 +61,7 @@ export const kind = (id: JobKind): Kind => KINDS.find((k) => k.id === id)!;
 /** The runtime a submitted job used (for reruns). */
 export function runtimeOf(spec: Pick<JobSpec, "image" | "command" | "resources">): RuntimeId {
   if (spec.command[0] === "bash") return "bash";
+  if (spec.command[0] === "node" || spec.image.startsWith("ncompute/worker-node:")) return "node";
   if (spec.image === CUDA_IMAGE || (spec.image.startsWith("ncompute/worker-pytorch:") && spec.resources.gpu)) return "cuda";
   if (spec.image.startsWith("ncompute/worker-pytorch:")) return "pytorch";
   return "python";
@@ -63,7 +69,20 @@ export function runtimeOf(spec: Pick<JobSpec, "image" | "command" | "resources">
 
 /** The container command for a runtime: the image runs /nc/in/main.py by default. */
 export function commandFor(id: RuntimeId): string[] {
-  return id === "bash" ? ["bash", "/nc/in/run.sh"] : [];
+  return id === "bash" ? ["bash", "/nc/in/run.sh"] : id === "node" ? ["node", "/nc/in/main.mjs"] : [];
+}
+
+/** The files in a project that can be its entry script in a runtime. */
+export function entryScripts(paths: string[], id: RuntimeId): string[] {
+  const ext = runtime(id).entries;
+  return paths.filter((path) => ext.some((e) => path.endsWith(e)));
+}
+
+/** The entry script to preselect: a conventional name at the top, else the first script. */
+export function defaultEntry(paths: string[], id: RuntimeId): string {
+  const scripts = entryScripts(paths, id);
+  const named = id === "node" ? ["index.mjs", "index.js", "main.mjs", "main.js", "index.cjs"] : ["main.py"];
+  return named.find((name) => scripts.includes(name)) ?? scripts[0] ?? "";
 }
 
 const pythonScript = `import hashlib
@@ -212,6 +231,61 @@ sum=$(seq 0 $((n - 1)) | awk '{ s += $1 } END { printf "%d", s }')
 printf '{"n": %d, "sum": %s}\\n' "$n" "$sum" > /nc/out/result.json
 `;
 
+const nodeScript = `// Files written to /nc/out are kept with the job.
+import { createHash } from "node:crypto";
+import { writeFileSync } from "node:fs";
+
+// A "##NC" line on stdout reports progress; /nc/out/result.json is the result.
+const progress = (fraction) => console.log("##NC " + JSON.stringify({ event: "progress", fraction }));
+const result = (value) => writeFileSync("/nc/out/result.json", JSON.stringify(value));
+
+const n = 2_000_000;
+const hash = createHash("sha256");
+const word = Buffer.alloc(8);
+for (let i = 0; i < n; i++) {
+  word.writeBigUInt64LE(BigInt(i));
+  hash.update(word);
+  if (i % 200_000 === 0) progress(i / n);
+}
+
+progress(1);
+result({ sha256: hash.digest("hex"), n });
+`;
+
+const nodeBatch = `// NC_BATCH_ITEM is this run's input as JSON: a file under /nc/in/project or a CSV row.
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+
+const item = JSON.parse(process.env.NC_BATCH_ITEM);
+const result = (value) => writeFileSync("/nc/out/result.json", JSON.stringify(value));
+
+if (item.kind === "file") {
+  const data = readFileSync("/nc/in/project/" + item.path);
+  result({ file: item.path, sha256: createHash("sha256").update(data).digest("hex") });
+} else {
+  result({ row: item.values });
+}
+`;
+
+const nodeSweep = `// NC_PARAMETERS is this trial's values as JSON, for example {"n": 10000}.
+import { writeFileSync } from "node:fs";
+
+const { n } = JSON.parse(process.env.NC_PARAMETERS);
+let sum = 0;
+for (let i = 0; i < n; i++) sum += i;
+writeFileSync("/nc/out/result.json", JSON.stringify({ n, sum }));
+`;
+
+export const datasetNode = `import { readdirSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const files = readdirSync("/nc/in/project", { recursive: true })
+  .map((name) => join("/nc/in/project", name))
+  .filter((path) => statSync(path).isFile());
+const bytes = files.reduce((total, path) => total + statSync(path).size, 0);
+writeFileSync("/nc/out/result.json", JSON.stringify({ files: files.length, bytes }));
+`;
+
 export const datasetPython = `from pathlib import Path
 import ncompute
 
@@ -232,13 +306,19 @@ export function starter(k: JobKind, r: RuntimeId): string {
   if (k === "project") return "";
   if (k === "training") return training;
   if (r === "bash") return k === "batch" ? bashBatch : k === "sweep" ? bashSweep : bashScript;
+  if (r === "node") return k === "batch" ? nodeBatch : k === "sweep" ? nodeSweep : nodeScript;
   if (k === "batch") return pythonBatch;
   if (k === "sweep") return r === "cuda" ? cudaScript : pythonSweep;
   return r === "cuda" ? cudaScript : r === "pytorch" ? pytorchScript : pythonScript;
 }
 
+/** The dataset example in a runtime's language. */
+export function datasetStarter(r: RuntimeId): string {
+  return r === "bash" ? datasetBash : r === "node" ? datasetNode : datasetPython;
+}
+
 /** Every starter, so the composer knows when the editor still holds unchanged example code. */
 export function isStarter(code: string): boolean {
-  if (code === datasetPython || code === datasetBash) return true;
+  if (code === datasetPython || code === datasetBash || code === datasetNode) return true;
   return KINDS.some((k) => k.runtimes.some((r) => starter(k.id, r) === code));
 }
