@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { BrandMark } from "./components/BrandMark";
 import { Icon } from "./components/icons";
 import { Avatar, Button, cx, Dot, Menu, MenuItem, Modal, Notice, StatusBadge, Toggle } from "./components/ui";
 import { api } from "./lib/api";
@@ -58,10 +59,7 @@ const LEGACY: Record<string, PageId> = { dashboard: "capacity" };
 function Logo({ compact }: { compact?: boolean }) {
   return (
     <div className="flex items-center gap-2.5">
-      <svg width="28" height="28" viewBox="0 0 32 32" aria-hidden className="shrink-0">
-        <rect width="32" height="32" rx="7" fill="var(--accent)" />
-        <path d="M9 23V9l14 14V9" stroke="#fff" strokeWidth="3" fill="none" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
+      <BrandMark size={28} />
       {!compact && (
         <div className="leading-tight">
           <div className="text-[14px] font-semibold tracking-[-0.01em] text-side-ink">Ncompute</div>

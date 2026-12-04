@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { BrandMark } from "../components/BrandMark";
 import { NearbyGroups } from "../components/NearbyGroups";
 import { Icon } from "../components/icons";
 import { Button, cx, Field, inputClass, Notice } from "../components/ui";
@@ -146,10 +147,7 @@ export function AuthFrame({ title, subtitle, children }: { title: string; subtit
     <div className="grid h-full grid-cols-1 overflow-hidden md:grid-cols-[minmax(300px,380px)_minmax(0,1fr)]">
       <aside className="hidden flex-col bg-side px-9 py-9 text-side-ink md:flex">
         <div className="flex items-center gap-2.5">
-          <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden>
-            <rect width="32" height="32" rx="7" fill="var(--accent)" />
-            <path d="M9 23V9l14 14V9" stroke="#fff" strokeWidth="3" fill="none" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
+          <BrandMark size={30} />
           <div className="text-[16px] font-semibold tracking-[-0.01em]">Ncompute</div>
         </div>
         <div className="mt-14 text-[22px] font-semibold leading-snug tracking-[-0.015em]">Spare computing power, shared with people you trust.</div>

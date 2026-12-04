@@ -12,6 +12,7 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 - Jobs is a workspace: your group's jobs in a searchable list on the left, the open job on the right with Overview,
   Output, Files, Placement and per-trial tabs. New jobs open in an editor with line numbers next to their runtime,
   resources and placement settings. Datasets and Schedules have their own tabs under Run jobs.
+- New app logo: an N drawn as four linked computers, one of them chosen. Brand files are in `docs/brand`.
 - The job editor's **Run on** and **Where** settings became **Computers**: any computer, or the ones you choose.
   The estimate for a batch, sweep or split job now shows where its runs would go.
 
