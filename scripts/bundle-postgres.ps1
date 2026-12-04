@@ -24,7 +24,12 @@ $files = @(
     'pgsql/bin/*.dll', 'pgsql/bin/postgres.exe', 'pgsql/bin/initdb.exe', 'pgsql/bin/pg_ctl.exe',
     'pgsql/lib', 'pgsql/share', 'pgsql/server_license.txt', 'pgsql/commandlinetools_3rd_party_licenses.txt'
 )
-tar.exe -xf $zip -C $out --strip-components 1 @files
+# Extract next to the cache, then copy only what changed: a group host started from this
+# checkout keeps these files open, and identical files need no copy.
+$staging = Join-Path $cache "staging"
+if (Test-Path $staging) { Remove-Item -Recurse -Force $staging }
+New-Item -ItemType Directory -Force $staging | Out-Null
+tar.exe -xf $zip -C $staging --strip-components 1 @files
 if ($LASTEXITCODE -ne 0) { throw "Could not extract the PostgreSQL runtime" }
 
 # The server's Visual C++ runtime must be available on a fresh Windows install.
@@ -35,4 +40,17 @@ $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory |
     Sort-Object { [version]$_.Parent.Parent.Name } -Descending |
     Select-Object -First 1
 if (-not $crt) { throw "Could not find the x64 Visual C++ redistributable files in Visual Studio Build Tools" }
-Copy-Item (Join-Path $crt.FullName "*.dll") (Join-Path $out "bin") -Force
+Copy-Item (Join-Path $crt.FullName "*.dll") (Join-Path $staging "bin") -Force
+
+$copied = 0
+foreach ($file in Get-ChildItem $staging -Recurse -File) {
+    $target = Join-Path $out $file.FullName.Substring($staging.Length + 1)
+    $current = Get-Item -LiteralPath $target -ErrorAction SilentlyContinue
+    if ($current -and $current.Length -eq $file.Length -and $current.LastWriteTimeUtc -eq $file.LastWriteTimeUtc) { continue }
+    New-Item -ItemType Directory -Force (Split-Path -Parent $target) | Out-Null
+    try { Copy-Item -LiteralPath $file.FullName -Destination $target -Force }
+    catch { throw "Could not update $target. Stop the group host that runs from this checkout (scripts\lan-host.ps1 -Down) and build again." }
+    $copied++
+}
+Remove-Item -Recurse -Force $staging
+Write-Host "PostgreSQL runtime staged ($copied files updated)"

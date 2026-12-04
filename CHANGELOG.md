@@ -5,6 +5,12 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-04
+
+### Security
+- Releases are signed with a new update key (the previous one was lost). Computers with 0.3.0 or older cannot
+  update themselves to 0.4.0: download and run the 0.4.0 installer once on each. Later versions update themselves.
+
 ### Changed
 - Desktop app on React 19, Vite 8, TypeScript 7, Tailwind CSS 4.3 and Tauri 2.13. Building it needs Node.js 22.12 or newer.
 - Calmer look: status badges, tags, switches, buttons and fields have no outlines, only a soft fill. Cards side
@@ -47,10 +53,6 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 - Python SDK: `@ncompute.remote` runs a function from your own Python code on your group's computers
   through the Ncompute app, with `.submit()` and `.map()` for several calls at once. Arguments and
   results are JSON only.
-- Run reviewed Python project folders. Each run keeps a group-scoped snapshot and downloadable outputs.
-- Run image or CSV batches with independent retries. Compare experiment sweep results by parameter combination.
-- Browse job history, download files and log tails, and rerun with editable settings and saved inputs.
-- Keep a group online from the Windows system tray and use the tray to invite computers or pause sharing.
 
 ### Fixed
 - Updating the app's engine keeps its job environments (no second import of the PyTorch archive,
@@ -58,6 +60,16 @@ versioning: SemVer (pre-1.0, minor bumps may break).
   installed fresh as before.
 - Control-plane lease tests no longer depend on a 2-second wall clock and pass on a busy machine.
 - Development dependencies: vitest 5; Tailwind 4.3 no longer pulls in tar (npm audit reports no vulnerabilities).
+
+## [0.3.0] and earlier
+
+### Added
+- Run reviewed Python project folders. Each run keeps a group-scoped snapshot and downloadable outputs.
+- Run image or CSV batches with independent retries. Compare experiment sweep results by parameter combination.
+- Browse job history, download files and log tails, and rerun with editable settings and saved inputs.
+- Keep a group online from the Windows system tray and use the tray to invite computers or pause sharing.
+
+### Fixed
 - Require live job assignments for worker inputs and reject cross-group object references and expired execution leases.
 - Keep checkpoint and output access inside the worker workspace, and cap workload logs in memory and on disk.
 - Protect the browser development bridge with a preview token and reject redirects or invalid TLS pins on control-plane connections.

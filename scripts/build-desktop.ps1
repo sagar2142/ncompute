@@ -54,7 +54,8 @@ $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = [Runtime.InteropServices.Marshal]::Ptr
 [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
 if ($env:NC_UPDATE_URL) { Write-Host "  online update address: $env:NC_UPDATE_URL" } else { Write-Host "  online updates: GitHub releases of sagar2142/ncompute-releases (default), plus the group host" }
 Push-Location "$repo\apps\desktop"
-npm run tauri -- build --config src-tauri/tauri.bundle.json
+# npx, not "npm run tauri --": PowerShell 7's npm.ps1 drops the "--", and npm then takes --config itself.
+npx tauri build --config src-tauri/tauri.bundle.json
 $code = $LASTEXITCODE
 Pop-Location
 Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY, Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue

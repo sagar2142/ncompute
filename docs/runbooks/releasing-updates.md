@@ -20,7 +20,7 @@ New users download the installer from the release page.
 ## Release a new version
 
 ```powershell
-cd C:\dev\ncompute
+cd C:\Users\sagar\ncompute
 Set-ExecutionPolicy -Scope Process Bypass -Force
 . .\scripts\dev-env.ps1
 .\scripts\release.ps1 -Version 0.1.5 -Notes "What changed, in one or two sentences"
@@ -60,6 +60,8 @@ update, checks your signature, moves running jobs to other computers, installs a
   releases not signed with this key.
 - If it is lost: installed apps can no longer be updated; everyone installs a build with a
   new key by hand once.
+- Key history: the first key (`759CD7E6CA90C90A`) signed 0.1.7 to 0.3.0 and was lost when this
+  PC was set up again. The current key (`6427FEBC14FA80B4`, made 2026-12-04) signs 0.4.0 and later.
 
 ## Accounts in your MongoDB
 
