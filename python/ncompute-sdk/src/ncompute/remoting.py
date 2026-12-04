@@ -193,7 +193,8 @@ class RemoteJob:
 
 class RemoteFunction:
     def __init__(self, fn: Callable, *, group: str | None, cpu: float, memory: int | str, gpu: bool | int | str,
-                 image: str | None, retries: int, runtime_s: int | None, agent: Agent | None):
+                 image: str | None, retries: int, runtime_s: int | None, agent: Agent | None,
+                 computers: Iterable[str] | None = None):
         self.fn = fn
         self.__name__ = fn.__name__
         self.__doc__ = fn.__doc__
@@ -210,6 +211,11 @@ class RemoteFunction:
         self._image = image or (GPU_IMAGE if gpu_bytes else CPU_IMAGE)
         self._retries = retries
         self._runtime_s = runtime_s
+        if isinstance(computers, str):
+            computers = [computers]
+        self._computers = None if computers is None else list(computers)
+        if self._computers is not None and not self._computers:
+            raise RemoteError("Name at least one computer, or leave computers out to use any of them")
 
     def __repr__(self) -> str:
         return f"<remote function {self.fn.__module__}.{self.fn.__qualname__}>"
@@ -223,19 +229,42 @@ class RemoteFunction:
             self._agent = Agent()
         return self._agent
 
-    def _group_id(self, agent: Agent) -> str:
+    def _find_group(self, agent: Agent) -> dict:
         groups = agent.groups()
         if self._group is None:
             if len(groups) == 1:
-                return groups[0]["id"]
+                return groups[0]
             names = ", ".join(g["name"] for g in groups) or "none"
             raise RemoteError(f"Say which group to use: @ncompute.remote(group=...). Your groups: {names}")
         for g in groups:
             if self._group in (g["id"], g["name"]):
-                return g["id"]
+                return g
         raise RemoteError(f"No group named {self._group!r}. Your groups: {', '.join(g['name'] for g in groups)}")
 
-    def _spec(self, args: tuple, kwargs: dict) -> dict:
+    def _placement(self, group: dict) -> dict:
+        """Any computer, or only the named ones (by name, case-insensitive, or id)."""
+        if self._computers is None:
+            return {"prefer_device": None, "avoid_devices": [], "pin_device": None}
+        members = [d for d in group.get("devices", []) if not d.get("revoked")]
+        chosen: list[str] = []
+        for want in self._computers:
+            match = [d["id"] for d in members if want == d["id"] or want.casefold() == str(d.get("name", "")).casefold()]
+            if len(match) != 1:
+                names = ", ".join(d.get("name", d["id"]) for d in members) or "none"
+                problem = "No computer" if not match else "More than one computer"
+                raise RemoteError(f"{problem} named {want!r} in {group['name']}. Its computers: {names}")
+            if match[0] not in chosen:
+                chosen.append(match[0])
+        # One chosen computer is also pinned and the others avoided, so a group host older than
+        # this SDK (which ignores only_devices) keeps the job on the chosen computers as well.
+        return {
+            "prefer_device": None,
+            "only_devices": chosen,
+            "pin_device": chosen[0] if len(chosen) == 1 else None,
+            "avoid_devices": [d["id"] for d in members if d["id"] not in chosen],
+        }
+
+    def _spec(self, args: tuple, kwargs: dict, group: dict | None = None) -> dict:
         try:
             call = json.dumps({"args": list(args), "kwargs": kwargs})
         except (TypeError, ValueError) as e:
@@ -251,7 +280,7 @@ class RemoteFunction:
             "checkpoint": {"adapter": "none", "interval_seconds": None, "replicas": 2},
             "inputs": [],
             "mode": "AUTO",
-            "placement": {"prefer_device": None, "avoid_devices": [], "pin_device": None},
+            "placement": self._placement(group or {"name": "the group", "devices": []}),
             "estimate": {"class": "python-remote", "reference_runtime_s": self._runtime_s,
                          "work_units": None, "long_running": False},
             "max_retries": self._retries,
@@ -263,9 +292,10 @@ class RemoteFunction:
     def submit(self, *args: Any, **kwargs: Any) -> RemoteJob:
         """Start the call in the group and return at once."""
         agent = self._agent_or_default()
-        spec = self._spec(args, kwargs)
+        group = self._find_group(agent)
+        spec = self._spec(args, kwargs, group)
         try:
-            job = agent.submit(self._group_id(agent), spec)
+            job = agent.submit(group["id"], spec)
         except AgentError as e:
             raise RemoteError(f"Could not submit {self.fn.__name__}: {e}") from None
         return RemoteJob(agent, job)
@@ -281,7 +311,8 @@ class RemoteFunction:
 
 def remote(fn: Callable | None = None, *, group: str | None = None, cpu: float = 1.0,
            memory: int | str = "1 GiB", gpu: bool | int | str = False, image: str | None = None,
-           retries: int = 2, runtime_s: int | None = None, agent: Agent | None = None):
+           retries: int = 2, runtime_s: int | None = None, computers: Iterable[str] | None = None,
+           agent: Agent | None = None):
     """Decorator: run the function on your group's computers. See the module docs for the rules.
 
     group      group name or id (needed when you are in several groups)
@@ -291,10 +322,12 @@ def remote(fn: Callable | None = None, *, group: str | None = None, cpu: float =
     image      a job environment from the group's list (default: Python 3.12 CPU)
     retries    times to run again after the computer running it goes away
     runtime_s  rough runtime on a typical computer, to help placement
+    computers  run only on these computers of the group (names or ids); default: any of them.
+               If none of them can take a call, it waits instead of running elsewhere.
     """
 
     def wrap(f: Callable) -> RemoteFunction:
         return RemoteFunction(f, group=group, cpu=cpu, memory=memory, gpu=gpu, image=image,
-                              retries=retries, runtime_s=runtime_s, agent=agent)
+                              retries=retries, runtime_s=runtime_s, agent=agent, computers=computers)
 
     return wrap(fn) if fn is not None else wrap

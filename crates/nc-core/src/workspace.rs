@@ -35,6 +35,10 @@ pub enum JobPlan {
     },
     Sweep {
         parameters: BTreeMap<String, Vec<Value>>,
+        /// Only these combinations (indices into the full grid, ascending), e.g. rerunning the
+        /// trials that failed. Partition `i` runs combination `trials[i]`. Absent: all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trials: Option<Vec<u32>>,
     },
 }
 
@@ -50,7 +54,7 @@ impl JobPlan {
                 }
                 items.len()
             }
-            Self::Sweep { parameters } => {
+            Self::Sweep { parameters, trials } => {
                 if parameters.is_empty() || parameters.len() > 16 {
                     return Err("A sweep needs 1–16 parameters.".into());
                 }
@@ -70,7 +74,19 @@ impl JobPlan {
                     }
                     count = count.saturating_mul(values.len());
                 }
-                count
+                match trials {
+                    None => count,
+                    Some(chosen) => {
+                        if count > limit
+                            || chosen.is_empty()
+                            || !chosen.windows(2).all(|w| w[0] < w[1])
+                            || chosen.iter().any(|&i| i as usize >= count)
+                        {
+                            return Err("Choose distinct trials of the sweep, in order.".into());
+                        }
+                        chosen.len()
+                    }
+                }
             }
         };
         if !(1..=limit).contains(&count) {
@@ -89,8 +105,14 @@ impl JobPlan {
                 .get(partition as usize)
                 .and_then(|item| serde_json::to_value(item).ok())
                 .unwrap_or(Value::Null),
-            Self::Sweep { parameters } => {
-                let mut index = partition as usize;
+            Self::Sweep { parameters, trials } => {
+                let mut index = match trials {
+                    Some(chosen) => match chosen.get(partition as usize) {
+                        Some(&i) => i as usize,
+                        None => return Value::Null,
+                    },
+                    None => partition as usize,
+                };
                 let mut values = serde_json::Map::new();
                 for (key, options) in parameters.iter().rev() {
                     if options.is_empty() {
@@ -199,6 +221,7 @@ mod tests {
                 ("rate".into(), vec![json!(0.1), json!(0.2)]),
                 ("batch".into(), vec![json!(4), json!(8)]),
             ]),
+            trials: None,
         };
         assert_eq!(plan.count(), Ok(4));
         assert_eq!(plan.item(0), json!({ "batch": 4, "rate": 0.1 }));
@@ -206,8 +229,38 @@ mod tests {
         assert_eq!(plan.item(2), json!({ "batch": 8, "rate": 0.1 }));
         let single = JobPlan::Sweep {
             parameters: BTreeMap::from([("n".into(), vec![json!(1)])]),
+            trials: None,
         };
         assert_eq!(single.count(), Ok(1));
         assert_eq!(single.item(0), json!({ "n": 1 }));
+    }
+
+    #[test]
+    fn a_sweep_can_rerun_chosen_trials_only() {
+        let parameters = BTreeMap::from([
+            ("rate".into(), vec![json!(0.1), json!(0.2)]),
+            ("batch".into(), vec![json!(4), json!(8)]),
+        ]);
+        let plan = JobPlan::Sweep {
+            parameters: parameters.clone(),
+            trials: Some(vec![1, 3]),
+        };
+        assert_eq!(plan.count(), Ok(2));
+        assert_eq!(plan.item(0), json!({ "batch": 4, "rate": 0.2 }));
+        assert_eq!(plan.item(1), json!({ "batch": 8, "rate": 0.2 }));
+        assert_eq!(plan.item(2), Value::Null);
+        for bad in [vec![], vec![3, 1], vec![1, 1], vec![4]] {
+            let plan = JobPlan::Sweep {
+                parameters: parameters.clone(),
+                trials: Some(bad.clone()),
+            };
+            assert!(plan.count().is_err(), "{bad:?}");
+        }
+        // Older clients send no `trials`; it is not written back either.
+        let parsed: JobPlan =
+            serde_json::from_value(json!({ "kind": "sweep", "parameters": { "n": [1, 2] } }))
+                .unwrap();
+        assert_eq!(parsed.count(), Ok(2));
+        assert!(!serde_json::to_string(&parsed).unwrap().contains("trials"));
     }
 }

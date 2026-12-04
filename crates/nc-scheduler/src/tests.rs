@@ -177,6 +177,40 @@ fn prefers_less_loaded_and_healthier_devices() {
 }
 
 #[test]
+fn only_the_chosen_computers_run_the_job() {
+    let a = candidate("a");
+    let b = candidate("b");
+    let c = candidate("c");
+    let mut s = spec();
+    s.placement.only_devices = vec![b.device_id, c.device_id];
+    let d = place(&req(&s), &[a.clone(), b.clone(), c.clone()]);
+    assert!(d.chosen == Some(b.device_id) || d.chosen == Some(c.device_id));
+    let rejected = d
+        .candidates
+        .iter()
+        .find(|x| x.device_id == a.device_id)
+        .unwrap();
+    assert!(!rejected.eligible);
+    assert_eq!(
+        rejected.rejections,
+        vec!["not one of the computers chosen for this job".to_string()]
+    );
+    // Not chosen and also on the avoid list (a fallback older hosts honour): one reason.
+    s.placement.avoid_devices = vec![a.device_id];
+    let d = place(&req(&s), &[a.clone(), b.clone()]);
+    assert_eq!(d.chosen, Some(b.device_id));
+    let rejected = d
+        .candidates
+        .iter()
+        .find(|x| x.device_id == a.device_id)
+        .unwrap();
+    assert_eq!(rejected.rejections.len(), 1);
+    // No chosen computer is eligible: the job waits instead of running elsewhere.
+    s.placement.only_devices = vec![c.device_id];
+    assert_eq!(place(&req(&s), &[a, b]).chosen, None);
+}
+
+#[test]
 fn pin_and_modes() {
     let a = candidate("a");
     let b = candidate("b");

@@ -156,7 +156,10 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
     if req.excluded.contains(&c.device_id) {
         why.push("excluded after a previous rejection or failure".into());
     }
-    if spec.placement.avoid_devices.contains(&c.device_id) {
+    let only = &spec.placement.only_devices;
+    if !only.is_empty() && !only.contains(&c.device_id) {
+        why.push("not one of the computers chosen for this job".into());
+    } else if spec.placement.avoid_devices.contains(&c.device_id) {
         why.push("avoided by submitter".into());
     }
     if let Some(pin) = spec.placement.pin_device {

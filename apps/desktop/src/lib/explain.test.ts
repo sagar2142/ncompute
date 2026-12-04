@@ -17,6 +17,13 @@ describe("explainWaiting", () => {
     expect(e.headline).toMatch(/offline/);
   });
 
+  it("says when only other computers were chosen for the job", () => {
+    const e = explainWaiting("no eligible device among 2: laptop (not one of the computers chosen for this job); desk (offline)");
+    expect(e.devices[0]!.reasons[0]).toMatchObject({ who: "you", text: "is not one of the computers chosen for this job" });
+    // An older group host says the same through the avoid list.
+    expect(explainReason("avoided by submitter").text).toBe("is not one of the computers chosen for this job");
+  });
+
   it("tells the submitter when their settings block the job", () => {
     const e = explainWaiting("no eligible device among 1: desk (memory: requested 17179869184 B > schedulable 8589934592 B)");
     expect(e.devices[0]!.reasons[0]).toMatchObject({ who: "you", text: "has 8.0 GB of memory free, the job asks for 16.0 GB" });

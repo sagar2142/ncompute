@@ -39,10 +39,12 @@ type Rule = [RegExp, (m: RegExpMatchArray) => Reason];
 const RULES: Rule[] = [
   [/^offline$/, () => ({ text: "is offline", fix: "Ask its owner to open Ncompute on it.", who: "owner" })],
   [/^excluded after a previous rejection or failure$/, () => ({ text: "failed this job before, so it is skipped", fix: "Rerun the job to give it another try.", who: "you" })],
-  [/^avoided by submitter$/, () => ({ text: "is on this job's avoid list", fix: "Remove it from the avoid list in the job's placement settings.", who: "you" })],
-  [/^job is pinned to another device$/, () => ({ text: "is not the computer this job is pinned to", fix: "Unpin the job to let any computer run it.", who: "you" })],
-  [/^LOCAL mode: not the submitting device$/, () => ({ text: "is not your computer, and the job is set to run only on yours", fix: "Set placement to Automatic.", who: "you" })],
-  [/^REMOTE mode: submitting device excluded$/, () => ({ text: "is your own computer, and the job is set to run only on others", fix: "Set placement to Automatic.", who: "you" })],
+  [/^not one of the computers chosen for this job$/, () => ({ text: "is not one of the computers chosen for this job", fix: "Rerun the job and tick it under Computers, or choose Any computer.", who: "you" })],
+  // A group host older than the app keeps a job on its chosen computers by avoiding the others.
+  [/^avoided by submitter$/, () => ({ text: "is not one of the computers chosen for this job", fix: "Rerun the job and tick it under Computers, or choose Any computer.", who: "you" })],
+  [/^job is pinned to another device$/, () => ({ text: "is not the computer chosen for this job", fix: "Rerun the job and tick it under Computers, or choose Any computer.", who: "you" })],
+  [/^LOCAL mode: not the submitting device$/, () => ({ text: "is not your computer, and the job is set to run only on yours", fix: "Rerun the job with Any computer under Computers.", who: "you" })],
+  [/^REMOTE mode: submitting device excluded$/, () => ({ text: "is your own computer, and the job is set to run only on others", fix: "Rerun the job with Any computer under Computers.", who: "you" })],
   [/^(owner has sharing disabled|sharing is disabled by the owner)$/, () => ({ text: "has sharing paused", fix: "Its owner can turn sharing on from the top bar.", who: "owner" })],
   [/^outside the owner's availability window$/, () => ({ text: "is outside the hours its owner shares", fix: "It starts by itself when the sharing window opens.", who: "wait" })],
   [/^image (.+) not in owner allow-list$/, () => ({ text: "does not allow this job environment", fix: "Its owner can allow it under This PC → Sharing.", who: "owner" })],

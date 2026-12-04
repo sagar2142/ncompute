@@ -167,6 +167,27 @@ def test_groups_are_chosen_by_name_or_id(tmp_path):
         a.close()
 
 
+def test_calls_can_be_kept_on_chosen_computers(tmp_path):
+    devices = [{"id": "d1", "name": "DESK"}, {"id": "d2", "name": "Laptop"}, {"id": "d3", "name": "Old", "revoked": True}]
+    a = FakeAgent(tmp_path, [{"id": "g1", "name": "Lab", "devices": devices}])
+    try:
+        assert ncompute.remote(count_primes, computers=["desk"], agent=Agent(a.endpoint))(10) == 4
+        placement = a.specs[-1][1]["placement"]
+        assert placement["only_devices"] == ["d1"] and placement["pin_device"] == "d1"
+        assert placement["avoid_devices"] == ["d2"]
+        ncompute.remote(count_primes, computers=["DESK", "d2"], agent=Agent(a.endpoint))(10)
+        placement = a.specs[-1][1]["placement"]
+        assert placement["only_devices"] == ["d1", "d2"] and placement["pin_device"] is None
+        assert "only_devices" not in ncompute.remote(count_primes, agent=Agent(a.endpoint))._spec((1,), {})["placement"]
+        for wrong in (["Tower"], ["Old"]):
+            with pytest.raises(RemoteError, match="No computer named .* Its computers: DESK, Laptop"):
+                ncompute.remote(count_primes, computers=wrong, agent=Agent(a.endpoint))(10)
+        with pytest.raises(RemoteError, match="at least one computer"):
+            ncompute.remote(count_primes, computers=[])
+    finally:
+        a.close()
+
+
 def test_only_json_crosses_computers(agent):
     f = ncompute.remote(count_primes, agent=Agent(agent.endpoint))
     with pytest.raises(RemoteError, match="JSON"):

@@ -12,8 +12,8 @@ import {
 } from "../lib/jobRuntimes";
 import { csvItems, droppedFiles, encodeFiles, folderFiles, MAX_FILES, MAX_FILE_BYTES, MAX_ITEMS, sweepPlan } from "../lib/jobWorkspace";
 import type { DraftFile, ParameterDraft } from "../lib/jobWorkspace";
-import { usePoll } from "../lib/store";
-import type { BatchItem, Dataset, ExecutionMode, GpuCapacity, JobPlan, JobSpec, JobView, RoomView } from "../lib/types";
+import { useAgent, usePoll } from "../lib/store";
+import type { BatchItem, Dataset, GpuCapacity, JobPlan, JobSpec, JobView, RoomView } from "../lib/types";
 
 const cudaDriverMajor = 13;
 const cudaRequirements = { min_compute_capability: { major: 7, minor: 5 }, min_cuda_driver: `${cudaDriverMajor}.0` };
@@ -46,8 +46,11 @@ export const RUNTIME_ICON: Record<RuntimeId, (size: number) => ReactNode> = {
 type PickedFolder = { reviewed: DraftFile[]; skipped: number };
 
 /** The job editor: what to run (kind, code, inputs) on the left, how and where on the right. */
-export function JobComposer({ room, replay, dataset, initialKind, initialRuntime, onCancel, onSubmitted, onTrainingSubmitted }: {
-  room: RoomView; replay: JobView | null; dataset?: Dataset | null; initialKind?: JobKind; initialRuntime?: RuntimeId;
+/** A rerun of only the items or trials of a batch or sweep that did not succeed. */
+export type RerunSubset = { count: number; total: number; noun: "item" | "trial" };
+
+export function JobComposer({ room, replay, subset, dataset, initialKind, initialRuntime, onCancel, onSubmitted, onTrainingSubmitted }: {
+  room: RoomView; replay: JobView | null; subset?: RerunSubset | null; dataset?: Dataset | null; initialKind?: JobKind; initialRuntime?: RuntimeId;
   onCancel: () => void; onSubmitted: (id: string) => void; onTrainingSubmitted: () => void;
 }) {
   const original = replay?.spec;
@@ -66,8 +69,20 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
   const [rounds, setRounds] = useState(8);
   const [cores, setCores] = useState(original ? base.resources.cpu_millicores / 1000 : firstRuntime === "cuda" || firstRuntime === "pytorch" ? 1 : 0.25);
   const [memMiB, setMemMiB] = useState(original ? base.resources.memory_bytes / 2 ** 20 : firstRuntime === "cuda" ? 2048 : firstRuntime === "pytorch" ? 1024 : 256);
-  const [placement, setPlacement] = useState<ExecutionMode>(base.mode);
-  const [pin, setPin] = useState(base.placement.pin_device ?? "");
+  const me = useAgent().status?.device_id ?? null;
+  const members = room.devices.filter(device => !device.revoked);
+  // The computers this job may run on: a rerun keeps its earlier choice, including the older
+  // "pinned", "this computer only" and "another computer only" settings.
+  const [only, setOnly] = useState<string[]>(() => {
+    const p = base.placement;
+    if (p.only_devices?.length) return p.only_devices;
+    if (p.pin_device) return [p.pin_device];
+    if (base.mode === "LOCAL" && me) return [me];
+    if (base.mode === "REMOTE" && me) return members.filter(device => device.id !== me).map(device => device.id);
+    return [];
+  });
+  const [choose, setChoose] = useState(only.length > 0);
+  const chosen = choose ? only.filter(id => members.some(device => device.id === id)) : [];
   const [estimate, setEstimate] = useState(base.estimate.reference_runtime_s?.toString() ?? "");
   const [retries, setRetries] = useState(base.max_retries);
   const [parts, setParts] = useState(base.plan ? 1 : (base.partitions ?? 1));
@@ -77,9 +92,13 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
   const [items, setItems] = useState<BatchItem[] | null>(initialItems);
   const [csvName, setCsvName] = useState(initialItems?.[0]?.kind === "row" ? "Saved CSV rows" : "");
   const [batchPrefix, setBatchPrefix] = useState("");
-  const [params, setParams] = useState<ParameterDraft[]>(original?.plan?.kind === "sweep"
+  const initialParams: ParameterDraft[] = original?.plan?.kind === "sweep"
     ? Object.entries(original.plan.parameters).map(([name, values]) => ({ name, values: JSON.stringify(values) }))
-    : firstRuntime === "cuda" ? [{ name: "learning_rate", values: "[0.003, 0.01, 0.03]" }] : [{ name: "n", values: "[10000, 50000, 100000]" }]);
+    : firstRuntime === "cuda" ? [{ name: "learning_rate", values: "[0.003, 0.01, 0.03]" }] : [{ name: "n", values: "[10000, 50000, 100000]" }];
+  const [params, setParams] = useState<ParameterDraft[]>(initialParams);
+  // A rerun of some trials keeps to them until a value changes.
+  const originalTrials = original?.plan?.kind === "sweep" ? original.plan.trials ?? null : null;
+  const trialsSubset = originalTrials && JSON.stringify(params) === JSON.stringify(initialParams) ? originalTrials : null;
   const [folder, setFolder] = useState<PickedFolder | null>(null);
   const [exclude, setExclude] = useState<Set<string>>(new Set());
   const [entry, setEntry] = useState(original?.project?.entry ?? "");
@@ -199,6 +218,15 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
     finally { setReading(false); }
   }
 
+  /** Where the job may run. One chosen computer is also pinned, and the others avoided, so a
+   *  group host older than this app (which ignores `only_devices`) keeps to the choice too. */
+  const placementHints = (): JobSpec["placement"] => ({
+    ...base.placement,
+    only_devices: mode === "training" ? [] : chosen,
+    pin_device: mode !== "training" && chosen.length === 1 ? chosen[0]! : null,
+    avoid_devices: mode !== "training" && chosen.length ? members.filter(device => !chosen.includes(device.id)).map(device => device.id) : [],
+  });
+
   const gpuResources = () => usesCuda ? {
     ...base.resources.gpu,
     vram_bytes: Math.round(vramMiB * 2 ** 20),
@@ -214,6 +242,7 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
     setError(null);
     try {
       if (overLimit) throw new Error("Reduce the selected inputs to the displayed limits.");
+      if (choose && !chosen.length && mode !== "training") throw new Error("Choose at least one computer, or let any computer run the job.");
       let plan: JobPlan | null = null;
       let count = parts;
       let project: JobSpec["project"] = !folder && dataset ? { snapshot: dataset.id, entry: null }
@@ -234,6 +263,10 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
         count = batch.length;
       } else if (mode === "sweep") {
         ({ plan, count } = sweepPlan(params));
+        if (trialsSubset && plan.kind === "sweep") {
+          plan = { ...plan, trials: trialsSubset };
+          count = trialsSubset.length;
+        }
       }
       if (plan && new TextEncoder().encode(JSON.stringify(plan)).length > 128 * 1024) throw new Error("Reduce the batch or sweep settings to 128 KiB.");
       if (mode === "training" && dataset && entry) project = { snapshot: dataset.id, entry };
@@ -244,9 +277,9 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
         ...base, name: name.trim(), image, project, plan, collect_outputs: true, command,
         resources: { ...base.resources, cpu_millicores: Math.round(cores * 1000), memory_bytes: Math.round(memMiB * 2 ** 20), gpu: gpuResources() },
         checkpoint: { ...base.checkpoint, adapter: checkpoint, interval_seconds: checkpoint === "pytorch" ? base.checkpoint.interval_seconds ?? 60 : base.checkpoint.interval_seconds },
-        placement: { ...base.placement, pin_device: pin || null },
+        placement: placementHints(),
         estimate: { ...base.estimate, class: estimateClass, reference_runtime_s: estimate === "" ? null : +estimate },
-        mode: partitioned ? "DISTRIBUTED" : placement === "DISTRIBUTED" ? "AUTO" : placement,
+        mode: partitioned ? "DISTRIBUTED" : "AUTO",
         max_retries: retries, partitions: partitioned ? count : null, reduce: !plan && count > 1 && reduce,
         inline_files: mode === "project" || (mode === "training" && project?.entry) ? base.inline_files : { ...otherFiles, [r.file]: script },
       };
@@ -282,16 +315,16 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
   // decide where the job runs).
   const tasks = mode === "batch"
     ? (source === "csv" ? items?.filter(item => item.kind === "row").length ?? 0 : paths.filter(path => path.startsWith(batchPrefix.trim())).length)
-    : mode === "sweep" ? (() => { try { return sweepPlan(params).count; } catch { return 0; } })()
+    : mode === "sweep" ? trialsSubset?.length ?? (() => { try { return sweepPlan(params).count; } catch { return 0; } })()
     : parts;
   const fanOut = Math.min(tasks, 256);
   const estimateSpec: JobSpec | null = mode === "training" || !Number.isFinite(cores) || cores <= 0 || memMiB < 32 ? null : {
     ...base, name: name.trim() || "Estimate", image, command, project: null, plan: null, collect_outputs: false, objects: [],
     inline_files: { [r.file]: "" },
     resources: { ...base.resources, cpu_millicores: Math.round(cores * 1000), memory_bytes: Math.round(memMiB * 2 ** 20), gpu: gpuResources() },
-    placement: { ...base.placement, pin_device: pin || null },
+    placement: placementHints(),
     estimate: { ...base.estimate, class: estimateClass, reference_runtime_s: estimate === "" ? null : +estimate },
-    mode: fanOut >= 2 ? "DISTRIBUTED" : placement === "DISTRIBUTED" ? "AUTO" : placement,
+    mode: fanOut >= 2 ? "DISTRIBUTED" : "AUTO",
     partitions: fanOut >= 2 ? fanOut : null, reduce: false, max_retries: retries,
   };
   const k = kindOf(mode);
@@ -309,7 +342,7 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
               className="h-8 w-full max-w-[480px] rounded-[6px] bg-transparent px-2 -ml-2 text-[15px] font-semibold text-ink transition-colors hover:bg-surface-3 focus:bg-surface-3 focus:outline-none focus:ring-2 focus:ring-accent/40"
               value={name} onChange={e => setName(e.target.value)} maxLength={120} required
             />
-            <div className="text-[11px] text-ink-3">{replay ? `Rerun of ${replay.name} · ` : ""}{k.label} · {r.name} {r.version} · {room.name}</div>
+            <div className="text-[11px] text-ink-3">{replay ? `Rerun of ${replay.name}${subset ? ` (${subset.count} failed ${subset.noun}${subset.count === 1 ? "" : "s"})` : ""} · ` : ""}{k.label} · {r.name} {r.version} · {room.name}</div>
           </div>
           <div className="flex items-center gap-2">
             <Button variant="ghost" onClick={onCancel} disabled={busy}>Cancel</Button>
@@ -337,6 +370,7 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
               </div>
               <div className="flex flex-col gap-4 p-5">
                 <p className="text-xs text-ink-2">{k.description}{mode === "project" ? " Files are available under /nc/in/project." : ""}</p>
+                {subset && mode === "batch" && mode === firstMode && <Notice>Runs only the {subset.count} of {subset.total} items that did not succeed. You can change the code and settings first.</Notice>}
                 {dataset && !folder && <Notice>{dataset.name} · {dataset.files.length} files available under <code>/nc/in/project</code></Notice>}
                 {mode === "batch" && batchInputs()}
                 {needsFolder && folderInputs()}
@@ -399,13 +433,7 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
 
             <Card title="Placement">
               <div className="flex flex-col gap-3">
-                {mode !== "training" && <Field label="Run on"><select className={inputClass} value={pin} onChange={e => setPin(e.target.value)}>
-                  <option value="">Best available computer</option>
-                  {room.devices.filter(device => !device.revoked).map(device => <option key={device.id} value={device.id}>{device.name}{device.online ? "" : " (offline)"}</option>)}
-                </select></Field>}
-                {mode === "script" && !pin && <Field label="Where"><select className={inputClass} value={placement === "DISTRIBUTED" ? "AUTO" : placement} onChange={e => setPlacement(e.target.value as ExecutionMode)}>
-                  <option value="AUTO">Any computer</option><option value="LOCAL">This computer only</option><option value="REMOTE">Another computer only</option>
-                </select></Field>}
+                {mode !== "training" && computerInputs()}
                 <div className="grid grid-cols-2 gap-3">
                   <Field label="Retries"><input type="number" min={0} max={10} className={inputClass} value={retries} onChange={e => setRetries(+e.target.value)} required /></Field>
                   <Field label="Expected time (s)"><input type="number" min={1} className={inputClass} value={estimate} onChange={e => setEstimate(e.target.value)} placeholder="unknown" /></Field>
@@ -490,9 +518,58 @@ export function JobComposer({ room, replay, dataset, initialKind, initialRuntime
     );
   }
 
+  function computerInputs() {
+    const pick = (ids: string[]) => setOnly(ids);
+    return (
+      <div className="flex flex-col gap-2">
+        <span className="text-xs font-medium text-ink">Computers</span>
+        <div className="inline-flex w-fit rounded-[6px] bg-surface-3 p-0.5" role="radiogroup" aria-label="Computers">
+          {([[false, "Any computer"], [true, "Choose computers"]] as const).map(([value, label]) => (
+            <button key={label} type="button" role="radio" aria-checked={choose === value}
+              onClick={() => { setChoose(value); if (value && !only.length) setOnly(me ? [me] : []); }}
+              className={cx("h-7 rounded-[4px] px-3 text-xs font-medium transition-colors", choose === value ? "bg-raised text-ink shadow-sm" : "text-ink-3 hover:text-ink")}>{label}</button>
+          ))}
+        </div>
+        {!choose ? (
+          <p className="text-[11px] leading-relaxed text-ink-3">The scheduler picks the best computer{fanOut >= 2 ? " for each run and spreads the runs out" : ""}.</p>
+        ) : (
+          <>
+            <div className="flex max-h-56 flex-col overflow-auto rounded-[6px] bg-surface-2 py-1">
+              {members.map(device => {
+                const ready = device.summary?.cached_images?.includes(image);
+                return (
+                  <label key={device.id} className="flex items-center gap-2.5 px-3 py-1.5 text-[13px] hover:bg-surface-3">
+                    <input type="checkbox" className="size-4 shrink-0 accent-[var(--accent)]" checked={only.includes(device.id)}
+                      onChange={e => setOnly(old => e.target.checked ? [...old.filter(id => id !== device.id), device.id] : old.filter(id => id !== device.id))} />
+                    <span className="min-w-0 flex-1 truncate text-ink">{device.name}{device.id === me && <span className="text-ink-3"> · this PC</span>}</span>
+                    <span className={cx("shrink-0 text-[11px]", !device.online ? "text-ink-3" : ready ? "text-ok" : "text-warm")}>
+                      {!device.online ? "offline" : ready ? "ready" : "no environment"}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+            <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-medium">
+              {me && <button type="button" className="text-accent hover:underline" onClick={() => pick([me])}>This PC only</button>}
+              {me && members.length > 1 && <button type="button" className="text-accent hover:underline" onClick={() => pick(members.filter(device => device.id !== me).map(device => device.id))}>Other computers</button>}
+              <button type="button" className="text-accent hover:underline" onClick={() => pick(members.map(device => device.id))}>All</button>
+            </div>
+            <p className={cx("text-[11px] leading-relaxed", chosen.length ? "text-ink-3" : "text-warm")}>
+              {!chosen.length ? "Choose at least one computer."
+                : fanOut >= 2 ? (chosen.length === 1 ? `All ${fanOut} runs go to the chosen computer.` : `The ${fanOut} runs are spread over the ${chosen.length} chosen computers.`)
+                : `Runs on ${chosen.length === 1 ? "the chosen computer" : "the best of the chosen computers"}.`}
+              {chosen.length > 0 && " If none can take it, the job waits instead of running elsewhere."}
+            </p>
+          </>
+        )}
+      </div>
+    );
+  }
+
   function sweepInputs() {
     return (
       <div className="flex flex-col gap-2">
+        {trialsSubset && <Notice>Runs only {trialsSubset.length} of the combinations{subset ? ", the trials that did not succeed" : ""}. Change a value to run every combination.</Notice>}
         <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_32px] gap-2 text-xs font-medium text-ink">
           <span>Parameter</span><span>Values (JSON list)</span><span />
         </div>

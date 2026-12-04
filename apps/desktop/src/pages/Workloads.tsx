@@ -7,9 +7,10 @@ import { explainReason } from "../lib/explain";
 import { ago, bytes, duration, shortId } from "../lib/format";
 import { useJobAlertsSetting } from "../lib/jobAlerts";
 import { runtime as runtimeById, runtimeOf, type JobKind, type RuntimeId } from "../lib/jobRuntimes";
+import { failedOnly, pieceCounts, pieces } from "../lib/rerun";
 import { usePoll } from "../lib/store";
 import type { Dataset, JobHistoryItem, JobState, JobView, LocalTask } from "../lib/types";
-import { JobComposer, RUNTIME_ICON } from "./JobComposer";
+import { JobComposer, RUNTIME_ICON, type RerunSubset } from "./JobComposer";
 import { JobRecipes, RECIPES, type Recipe } from "./JobRecipes";
 import { JobFilesPanel, PlanResults, ResultDownload } from "./JobWorkspaceDetail";
 import { datasetHandoff, GroupPicker, noGroupPage, useJobRoom } from "./jobsShared";
@@ -17,7 +18,7 @@ import { datasetHandoff, GroupPicker, noGroupPage, useJobRoom } from "./jobsShar
 const TERMINAL: JobState[] = ["SUCCEEDED", "FAILED", "CANCELLED"];
 const ACTIVE: JobState[] = ["PENDING", "SCHEDULED", "RUNNING", "CHECKPOINTING", "MIGRATING"];
 
-type Draft = { kind?: JobKind; runtime?: RuntimeId; replay?: JobView | null; dataset?: Dataset | null };
+type Draft = { kind?: JobKind; runtime?: RuntimeId; replay?: JobView | null; subset?: RerunSubset | null; dataset?: Dataset | null };
 type Pane = { kind: "start" } | { kind: "job"; id: string } | { kind: "recipe"; recipe: Recipe };
 
 /** Job state chip: always text; color only reinforces (status hues are reserved for outcomes). */
@@ -129,9 +130,9 @@ export function Workloads({ go }: { go: (p: string) => void }) {
 
   if (draft && room && canSubmit) {
     return (
-      <Page wide title={draft.replay ? "Rerun a job" : "New job"} subtitle={`Runs in ${room.name}, inside an isolated container, within each computer owner's limits.`}
+      <Page wide title={draft.subset ? `Rerun failed ${draft.subset.noun}s` : draft.replay ? "Rerun a job" : "New job"} subtitle={`Runs in ${room.name}, inside an isolated container, within each computer owner's limits.`}
         back={<button className="flex items-center gap-1.5 text-xs text-ink-2 hover:text-ink" onClick={() => setDraft(null)}><Icon.Back size={13} /> Jobs</button>}>
-        <JobComposer key={`${room.id}/${draftKey}`} room={room} replay={draft.replay ?? null} dataset={draft.dataset} initialKind={draft.kind} initialRuntime={draft.runtime}
+        <JobComposer key={`${room.id}/${draftKey}`} room={room} replay={draft.replay ?? null} subset={draft.subset} dataset={draft.dataset} initialKind={draft.kind} initialRuntime={draft.runtime}
           onCancel={() => setDraft(null)} onSubmitted={openJob} onTrainingSubmitted={() => go("schedules")} />
       </Page>
     );
@@ -165,6 +166,12 @@ export function Workloads({ go }: { go: (p: string) => void }) {
                 onClose={() => { show({ kind: "start" }); setParent(null); }}
                 onChanged={() => { void jobs.refresh(); void detail.refresh(); }}
                 onRerun={canSubmit && !sel.spec.env.NC_TRAINING_ROUND ? () => startDraft({ replay: sel }) : undefined}
+                onRerunFailed={canSubmit ? () => {
+                  const replay = failedOnly(sel);
+                  const counts = pieceCounts(sel);
+                  if (replay && counts) startDraft({ replay, subset: { count: counts.failed, total: counts.total, noun: counts.noun } });
+                } : undefined}
+                deviceName={(id) => room?.devices.find((d) => d.id === id)?.name ?? "a computer that left the group"}
                 onStage={id => { setParent(sel.id); show({ kind: "job", id }); }} />
           )}
           {pane.kind === "start" && <StartGallery canSubmit={canSubmit} onDraft={startDraft} onRecipe={(recipe) => show({ kind: "recipe", recipe })} onDatasets={() => go("datasets")} onSchedules={() => go("schedules")} />}
@@ -352,9 +359,10 @@ function LocalWork({ tasks }: { tasks: LocalTask[] | null }) {
 
 type Tab = "overview" | "output" | "files" | "results" | "stages" | "placement";
 
-function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, onStage }: {
+function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, onRerunFailed, onStage, deviceName }: {
   job: JobView; parent: string | null; onBackToParent: () => void; onClose: () => void;
-  onChanged: () => void; onRerun?: () => void; onStage: (id: string) => void;
+  onChanged: () => void; onRerun?: () => void; onRerunFailed?: () => void; onStage: (id: string) => void;
+  deviceName: (id: string) => string;
 }) {
   const [err, setErr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -373,6 +381,10 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
   const known = job.spec.image === rt.image || rid === "bash";
   const where = job.lease_holder_name ?? job.executions.at(-1)?.device_name ?? null;
   const ran = job.started_at ? ((job.finished_at ? Date.parse(job.finished_at) : Date.now()) - Date.parse(job.started_at)) / 1000 : null;
+  // A finished batch or sweep: how its items or trials ended, and the ones to run again.
+  const counts = TERMINAL.includes(job.state) ? pieceCounts(job) : null;
+  const rerunFailed = counts && counts.failed > 0 && onRerunFailed && failedOnly(job) ? onRerunFailed : undefined;
+  const only = job.spec.placement.only_devices ?? [];
 
   const copyId = async () => {
     try { await navigator.clipboard.writeText(job.id); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { /* selectable */ }
@@ -397,7 +409,8 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            {onRerun && <Button onClick={onRerun}><Icon.Refresh size={13} /> Rerun</Button>}
+            {rerunFailed && counts && <Button variant="primary" onClick={rerunFailed}><Icon.Refresh size={13} /> Rerun {pieces(counts.failed, counts.noun)}</Button>}
+            {onRerun && <Button onClick={onRerun}><Icon.Refresh size={13} /> {rerunFailed ? "Rerun all" : "Rerun"}</Button>}
             {!TERMINAL.includes(job.state) && <Button variant="danger" onClick={() => api.cancelJob(job.id).then(onChanged).catch((e) => setErr(String(e)))}>Cancel</Button>}
             <button className="flex size-8 items-center justify-center rounded-[6px] text-ink-3 hover:bg-surface-3 hover:text-ink" onClick={onClose} aria-label="Close job" title="Close"><Icon.X size={14} /></button>
           </div>
@@ -420,6 +433,11 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
       </section>
 
       {err && <Notice tone="error">{err}</Notice>}
+      {counts && counts.failed > 0 && (
+        <Notice tone={counts.ok ? "warn" : "error"}>
+          {counts.ok} of {pieces(counts.total, counts.noun)} succeeded; {counts.failed} did not. Their results are kept; open {counts.noun === "trial" ? "Trials" : "Items"} to see why the others failed{rerunFailed ? `, then rerun only those ${counts.failed === 1 ? "one" : counts.failed}` : ""}.
+        </Notice>
+      )}
       {job.waiting_reason && !TERMINAL.includes(job.state) && <WaitingExplainer reason={job.waiting_reason} />}
 
       {tab === "overview" && (
@@ -428,6 +446,7 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
             <KV rows={[
               ["Runtime", known ? `${rt.name} ${rt.version}` : job.spec.image],
               ["Runs", job.spec.project?.entry ?? (job.spec.command.join(" ") || "main.py")],
+              ["Computers", only.length ? only.map(deviceName).join(", ") : job.spec.placement.pin_device ? deviceName(job.spec.placement.pin_device) : "Any in the group"],
               ["Resources", `${job.spec.resources.cpu_millicores / 1000} ${job.spec.resources.cpu_millicores === 1000 ? "core" : "cores"} · ${bytes(job.spec.resources.memory_bytes, 0)}${job.spec.resources.gpu ? ` · ${bytes(job.spec.resources.gpu.vram_bytes, 0)} GPU memory` : ""}`],
               ["Attempt", `${job.attempts} of ${job.max_retries + 1} · epoch ${job.epoch}`],
               ["Started", job.started_at ? new Date(job.started_at).toLocaleString([], { dateStyle: "medium", timeStyle: "medium" }) : "—"],

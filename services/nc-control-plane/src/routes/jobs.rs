@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use nc_api::codes;
 use nc_api::control::*;
-use nc_core::job::JobState;
+use nc_core::job::{JobKind, JobState};
 use nc_core::{AccountId, DeviceId, Epoch, JobId, RoomId};
 use serde::Deserialize;
 use sqlx::Row;
@@ -128,12 +128,19 @@ pub async fn estimate(
             .map(|_| d),
         None => None,
     };
+    // A split job is never placed itself: estimate one of its pieces, which carry its
+    // resources and its choice of computers.
+    let spec = if req.spec.partitions.is_some() {
+        req.spec.stage(JobKind::Partition, 0)
+    } else {
+        req.spec.clone()
+    };
     let mut tx = s.pool.begin().await?;
-    let candidates = placement::load_candidates(&mut tx, &s, room, &req.spec, None).await?;
+    let candidates = placement::load_candidates(&mut tx, &s, room, &spec, None).await?;
     tx.rollback().await?;
     let decision = nc_scheduler::place(
         &nc_scheduler::JobRequest {
-            spec: &req.spec,
+            spec: &spec,
             excluded: &[],
             submitter_device: submitter,
             input_bytes: 0,

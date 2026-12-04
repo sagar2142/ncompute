@@ -348,7 +348,8 @@ export interface JobSpec {
   checkpoint: { adapter: "none" | "app_protocol" | "pytorch" | "criu"; interval_seconds: number | null; replicas: number };
   inputs: unknown[];
   mode: ExecutionMode;
-  placement: { prefer_device: string | null; avoid_devices: string[]; pin_device: string | null };
+  /** `only_devices`: run only on these computers, every piece of a split job included; empty or absent: any. */
+  placement: { prefer_device: string | null; avoid_devices: string[]; pin_device: string | null; only_devices?: string[] };
   estimate: { class: string; reference_runtime_s: number | null; work_units: number | null; long_running: boolean };
   max_retries: number;
   network: boolean;
@@ -367,7 +368,8 @@ export type BatchItem = { kind: "file"; path: string } | { kind: "row"; values: 
 export type ParameterValue = string | number | boolean | null;
 export type JobPlan =
   | { kind: "batch"; items: BatchItem[] }
-  | { kind: "sweep"; parameters: Record<string, ParameterValue[]> };
+  /** `trials`: only these combinations (indices into the full grid, ascending); absent: all. */
+  | { kind: "sweep"; parameters: Record<string, ParameterValue[]>; trials?: number[] };
 export type JobFileInfo = { path: string; bytes: number };
 export type DatasetFile = JobFileInfo & { chunks: string[] };
 export type Dataset = {

@@ -26,4 +26,20 @@ describe("newlyFinished", () => {
   it("words each outcome", () => {
     expect(alertText({ id: "1", name: "resize", state: "FAILED" }).title).toBe("Job failed");
   });
+
+  it("marks batches and sweeps so their items can be counted", () => {
+    const seen = new Map<string, JobState>();
+    newlyFinished(seen, [{ ...job("d", "RUNNING"), plan_kind: "batch" }], "me@x.org");
+    expect(newlyFinished(seen, [{ ...job("d", "FAILED"), plan_kind: "batch" }], "me@x.org")[0]!.plan).toBe(true);
+  });
+
+  it("says how many items or trials succeeded", () => {
+    const base = { id: "1", name: "resize", state: "FAILED" as const };
+    const partly = alertText({ ...base, counts: { ok: 23, failed: 1, total: 24, noun: "item" } });
+    expect(partly.title).toBe("Job finished, 1 item failed");
+    expect(partly.body).toBe("resize: 23 of 24 items succeeded. Open the job to rerun the one that failed.");
+    expect(alertText({ ...base, counts: { ok: 0, failed: 3, total: 3, noun: "trial" } }).body).toContain("none of the 3 trials");
+    expect(alertText({ ...base, state: "SUCCEEDED", counts: { ok: 1, failed: 0, total: 1, noun: "trial" } }).body).toBe("resize: the trial succeeded.");
+    expect(alertText({ ...base, state: "CANCELLED", counts: { ok: 1, failed: 2, total: 3, noun: "item" } }).title).toBe("Job cancelled");
+  });
 });

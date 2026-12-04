@@ -216,7 +216,14 @@ pub struct PlacementHints {
     /// Hard constraint: run only on this device (still subject to every safety filter).
     #[serde(default)]
     pub pin_device: Option<DeviceId>,
+    /// Hard constraint: run only on these devices, every stage of a split job included
+    /// (still subject to every safety filter). Empty: any device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only_devices: Vec<DeviceId>,
 }
+
+/// Most devices a job may be limited to (`PlacementHints::only_devices`).
+pub const MAX_ONLY_DEVICES: usize = 256;
 
 /// Total size limit for inline input files (`JobSpec::inline_files`).
 pub const MAX_INLINE_BYTES: usize = 256 * 1024;
@@ -291,6 +298,18 @@ impl JobSpec {
         }
         if self.resources.cpu_millicores == 0 || self.resources.memory_bytes < 32 * 1024 * 1024 {
             return Err("requests must include cpu > 0 and memory ≥ 32 MiB".into());
+        }
+        let only = &self.placement.only_devices;
+        if only.len() > MAX_ONLY_DEVICES {
+            return Err(format!(
+                "A job can be limited to at most {MAX_ONLY_DEVICES} computers."
+            ));
+        }
+        if let Some(pin) = self.placement.pin_device
+            && !only.is_empty()
+            && !only.contains(&pin)
+        {
+            return Err("The pinned computer must be one of the job's computers.".into());
         }
         let total: usize = self.inline_files.values().map(String::len).sum();
         if total > MAX_INLINE_BYTES {
@@ -444,6 +463,40 @@ mod tests {
             spec.inline_files = BTreeMap::from([(bad.to_string(), String::new())]);
             assert!(spec.validate().is_err(), "{bad:?} accepted");
         }
+    }
+
+    #[test]
+    fn chosen_computers_are_bounded_and_include_the_pinned_one() {
+        let mut spec: JobSpec = serde_json::from_value(serde_json::json!({
+            "name": "p", "image": "img", "command": [], "env": {},
+            "resources": { "cpu_millicores": 1000, "memory_bytes": 67108864u64, "storage_bytes": 0, "gpu": null },
+            "checkpoint": { "adapter": "none", "interval_seconds": null, "replicas": 1 }, "inputs": [],
+            "mode": "AUTO", "placement": { "prefer_device": null, "avoid_devices": [], "pin_device": null },
+            "estimate": { "class": "c", "reference_runtime_s": null, "work_units": null, "long_running": false },
+            "max_retries": 1, "network": false, "partitions": null, "inline_files": {}
+        }))
+        .unwrap();
+        assert!(
+            spec.placement.only_devices.is_empty(),
+            "older clients omit it"
+        );
+        let a = DeviceId(uuid::Uuid::new_v4());
+        let b = DeviceId(uuid::Uuid::new_v4());
+        spec.placement.only_devices = vec![a, b];
+        assert!(spec.validate().is_ok());
+        // Every piece of a split job, and its reduce stage, keeps the same computers.
+        for kind in [JobKind::Partition, JobKind::Reduce] {
+            assert_eq!(spec.stage(kind, 0).placement.only_devices, vec![a, b]);
+        }
+        spec.placement.pin_device = Some(b);
+        assert!(spec.validate().is_ok());
+        spec.placement.pin_device = Some(DeviceId(uuid::Uuid::new_v4()));
+        assert!(spec.validate().is_err());
+        spec.placement.pin_device = None;
+        spec.placement.only_devices = (0..=MAX_ONLY_DEVICES)
+            .map(|_| DeviceId(uuid::Uuid::new_v4()))
+            .collect();
+        assert!(spec.validate().is_err());
     }
 
     #[test]

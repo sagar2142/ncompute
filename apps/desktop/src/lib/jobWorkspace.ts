@@ -141,10 +141,13 @@ export function planLabel(plan: JobPlan, index: number): string {
   if (plan.kind === "batch") {
     const item = plan.items[index];
     if (item?.kind === "file") return item.path;
-    return `Row ${index + 1}`;
+    // The row's first values identify it, also in a rerun of some rows.
+    const values = item ? Object.entries(item.values).slice(0, 2).map(([name, value]) => `${name} = ${value}`).join(", ") : "";
+    return values || `Row ${index + 1}`;
   }
   const names = Object.keys(plan.parameters).sort();
   const labels: string[] = [];
+  if (plan.trials) index = plan.trials[index] ?? index;
   for (const name of names.reverse()) {
     const values = plan.parameters[name]!;
     labels.unshift(`${name} = ${JSON.stringify(values[index % values.length])}`);

@@ -12,6 +12,8 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 - Jobs is a workspace: your group's jobs in a searchable list on the left, the open job on the right with Overview,
   Output, Files, Placement and per-trial tabs. New jobs open in an editor with line numbers next to their runtime,
   resources and placement settings. Datasets and Schedules have their own tabs under Run jobs.
+- The job editor's **Run on** and **Where** settings became **Computers**: any computer, or the ones you choose.
+  The estimate for a batch, sweep or split job now shows where its runs would go.
 
 ### Added
 - Bash jobs: write a shell script instead of Python for a script, batch or sweep. Choose PyTorch on the CPU as a
@@ -19,6 +21,12 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 - JavaScript jobs on Node.js 26 LTS (`ncompute/worker-node:26`): scripts, batches, sweeps, and project folders
   with a `.js`, `.mjs` or `.cjs` entry script. Computers get the environment from another one in their group,
   and new members allow it by default.
+- Choose the computers a job runs on: **Computers → Choose computers** in the job editor, with quick picks for
+  this PC only, the other computers, or all of them. A batch or sweep spreads its runs over the chosen ones, and
+  a job none of them can take waits instead of running elsewhere. Python: `@ncompute.remote(computers=["desk"])`.
+- Rerun only what failed: a batch or sweep with failed items or trials says how many succeeded and offers
+  **Rerun N items**, which keeps the same settings and runs only those. The finish notification says how many
+  items or trials succeeded.
 - Find your way in five sections: Home, Run jobs, My group, This PC and Settings, with each section's pages as tabs.
 - See in plain language why a job is waiting, computer by computer, and who can change it.
 - Game mode: no new shared work starts while a game or other full-screen app is open, and running shared work moves

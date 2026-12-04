@@ -43,7 +43,8 @@ Use the [Linux worker kit](docs/runbooks/linux-worker.md) to add CPU cores and R
 - **Project folder**. Choose or drop a folder, review the files to share with your group, and pick a Python or JavaScript (`.js`, `.mjs`, `.cjs`) entry script. Read project files from `/nc/in/project` or relative to your script.
 - **Batch job**. Use a folder of files or a CSV with column names on the first row. Each selected file or CSV row runs and retries independently. Python can read the input as JSON with `json.loads(os.environ["NC_BATCH_ITEM"])`.
 - **Experiment sweep**. Enter JSON lists for the parameters. Ncompute runs every combination and shows the results side by side. Python can read the trial parameters with `json.loads(os.environ["NC_PARAMETERS"])` and report metrics with `ncompute.result(...)`.
-- **Job history**. Open a run to download reviewed inputs, saved outputs, or the log tail. Open an individual batch item or trial to see its own files. **Rerun** opens an editable copy and reuses the saved inputs until you select new ones.
+- **Computers**. A job runs on any computer in the group by default. Choose **Computers → Choose computers** to keep it on this PC, on the other computers, or on the ones you tick. A batch or sweep spreads its runs over them. If none of them can take the job, it waits.
+- **Job history**. Open a run to download reviewed inputs, saved outputs, or the log tail. Open an individual batch item or trial to see its own files. **Rerun** opens an editable copy and reuses the saved inputs until you select new ones. When some items or trials of a batch or sweep fail, the job says how many succeeded and **Rerun N items** runs only the failed ones. The results of the others stay with the first run.
 
 Project snapshots and per-run outputs each support up to 512 files and 8 MiB total. Batches and sweeps support up to 256 items or trials. Write downloadable files under `/nc/out`.
 
@@ -64,7 +65,7 @@ jobs = count_primes.map([10_000, 20_000])  # one job each, all at once
 print([job.result() for job in jobs])
 ```
 
-Arguments and return values must be JSON, because they come back from another computer. The function must be self-contained: import what it needs, and pass everything else as arguments (the decorator says what is missing). Use `group="Name"` when you are in several groups and `gpu="4 GiB"` for the PyTorch CUDA environment. Failures raise `ncompute.RemoteError` with the job's log tail.
+Arguments and return values must be JSON, because they come back from another computer. The function must be self-contained: import what it needs, and pass everything else as arguments (the decorator says what is missing). Use `group="Name"` when you are in several groups, `computers=["desk", "laptop"]` to run only on those computers, and `gpu="4 GiB"` for the PyTorch CUDA environment. Failures raise `ncompute.RemoteError` with the job's log tail.
 
 ### Ready-to-run jobs and workflows
 

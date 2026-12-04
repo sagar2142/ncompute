@@ -1525,6 +1525,39 @@ async fn estimate_is_a_read_only_dry_run_for_members() {
         "{body}"
     );
 
+    // A split job is estimated by one of its pieces, which keep its choice of computers.
+    let split = |only: Vec<String>| {
+        let mut req = job_spec("estimate split");
+        req["spec"]["mode"] = json!("DISTRIBUTED");
+        req["spec"]["partitions"] = json!(4);
+        req["spec"]["placement"]["only_devices"] = json!(only);
+        c.http
+            .post(format!("{}/v1/rooms/{}/jobs/estimate", c.base, c.room))
+            .bearer_auth(c.user.clone())
+            .json(&req)
+            .send()
+    };
+    let body: serde_json::Value = split(vec![]).await.unwrap().json().await.unwrap();
+    assert_eq!(
+        body["decision"]["chosen"],
+        json!(c.device.to_string()),
+        "{body}"
+    );
+    assert_eq!(body["tasks"], json!(4));
+    let elsewhere = uuid::Uuid::new_v4().to_string();
+    let body: serde_json::Value = split(vec![elsewhere]).await.unwrap().json().await.unwrap();
+    assert_eq!(
+        body["decision"]["chosen"],
+        serde_json::Value::Null,
+        "{body}"
+    );
+    assert!(
+        body["decision"]["candidates"][0]["rejections"]
+            .to_string()
+            .contains("not one of the computers chosen"),
+        "{body}"
+    );
+
     // Nothing was submitted, reserved or audited.
     let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs")
         .fetch_one(&db.pool)

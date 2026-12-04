@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import { pieceCounts, pieces, type PieceCounts } from "./rerun";
 import type { JobHistoryItem, JobState } from "./types";
 
 /**
@@ -15,25 +16,37 @@ export interface Finished {
   id: string;
   name: string;
   state: JobState;
+  /** A batch or sweep: its items or trials are counted before the alert. */
+  plan?: boolean;
+  counts?: PieceCounts | null;
 }
 
 /**
  * Jobs of `me` that were seen unfinished before and are finished now. `seen` is updated in place.
  * Jobs seen for the first time are only recorded, so opening the app never replays old results.
  */
-export function newlyFinished(seen: Map<string, JobState>, jobs: Pick<JobHistoryItem, "id" | "name" | "state" | "submitter_email">[], me: string): Finished[] {
+export function newlyFinished(seen: Map<string, JobState>, jobs: (Pick<JobHistoryItem, "id" | "name" | "state" | "submitter_email"> & { plan_kind?: string | null })[], me: string): Finished[] {
   const out: Finished[] = [];
   const mine = me.toLowerCase();
   for (const j of jobs) {
     if (j.submitter_email.toLowerCase() !== mine) continue;
     const before = seen.get(j.id);
     seen.set(j.id, j.state);
-    if (before && !TERMINAL.includes(before) && TERMINAL.includes(j.state)) out.push({ id: j.id, name: j.name, state: j.state });
+    if (before && !TERMINAL.includes(before) && TERMINAL.includes(j.state)) out.push({ id: j.id, name: j.name, state: j.state, plan: !!j.plan_kind });
   }
   return out;
 }
 
 export function alertText(f: Finished): { title: string; body: string } {
+  const c = f.counts;
+  if (c && f.state !== "CANCELLED") {
+    if (c.ok === c.total) return { title: "Job finished", body: `${f.name}: ${c.total === 1 ? `the ${c.noun}` : `all ${pieces(c.total, c.noun)}`} succeeded.` };
+    if (c.ok === 0) return { title: "Job failed", body: `${f.name}: none of the ${pieces(c.total, c.noun)} succeeded. Open Run jobs to see why.` };
+    return {
+      title: `Job finished, ${pieces(c.failed, c.noun)} failed`,
+      body: `${f.name}: ${c.ok} of ${pieces(c.total, c.noun)} succeeded. Open the job to rerun the ${c.failed === 1 ? "one" : `${c.failed}`} that failed.`,
+    };
+  }
   if (f.state === "SUCCEEDED") return { title: "Job finished", body: `${f.name} finished. Open Run jobs to see results.` };
   if (f.state === "FAILED") return { title: "Job failed", body: `${f.name} failed. Open Run jobs to see the log.` };
   return { title: "Job cancelled", body: `${f.name} was cancelled.` };
@@ -99,7 +112,11 @@ export function useJobAlerts(me: string | null | undefined) {
         const rooms = await api.rooms();
         for (const r of rooms) {
           const jobs = await api.jobHistory(r.id);
-          for (const f of newlyFinished(seen.current, jobs, me)) await notify(f);
+          for (const f of newlyFinished(seen.current, jobs, me)) {
+            // A batch or sweep says how many of its items or trials succeeded.
+            if (f.plan) f.counts = await api.job(f.id).then(pieceCounts).catch(() => null);
+            await notify(f);
+          }
         }
       } catch {
         /* agent restarting or offline: try again on the next tick */
