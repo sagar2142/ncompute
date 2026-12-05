@@ -46,6 +46,7 @@ The same runs nightly in CI (`.github/workflows/nightly-e2e.yml`).
 | `15-distributed-map.mjs` | Phase 5: Σx² split into 4 partitions over both agents plus a reduce stage; exact closed-form total, every element once, partitions in parallel |
 | `16-gpu-migration.mjs` | Phase 6: PyTorch training on the GPU (`TRAIN_DEVICE=cuda`, `worker-pytorch:2.5-cu121`), migrated mid-run; bitwise identical to an uninterrupted GPU run. Needs an NVIDIA GPU; `run-all` runs it with `NC_E2E_GPU=1` |
 | `17-objects.mjs` | Phase 12: two partitions on different agents publish 4 MiB objects; the reduce stage receives both (one over the network), read-only, byte-identical |
+| `18-workspace-jobs.mjs` | 0.4.0 jobs through the live group: Bash and Node.js scripts (results recomputed locally, non-root, Node.js 26); a Node.js sweep limited to B (`only_devices`) with every trial on B and its own parameters; a Bash batch over CSV rows where two rows fail, then a rerun of only those rows; a Python sweep rerun of its failed trial and a rerun of that rerun (trial numbers stay on the full grid); Python `@ncompute.remote` through A's local API limited to B by name, with `.map` and a raised exception named in `RemoteError`. Needs `ncompute/worker-node:26` and Python 3.10+ (`NC_E2E_PYTHON`) |
 
 `<digest,loss>` is the reference result printed by `05-migration.mjs`.
 
