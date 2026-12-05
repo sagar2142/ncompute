@@ -3,7 +3,7 @@
 // replicated checkpoint, and finish bitwise identical.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { agent, A_DIR, follow, sleep, spec, killPid, C_DIR } from "./agent.mjs";
+import { agent, A_DIR, follow, sleep, spec, killPid, C_DIR, sharedCores } from "./agent.mjs";
 
 const REF = process.argv[2].split(",");
 const A = agent(A_DIR);
@@ -13,7 +13,7 @@ const room = (await A.get("/v1/rooms"))[0];
 // C joins: signed in as bob (room member), shares itself with test limits.
 await C.post("/v1/account/sign-in", { control_plane_url: "http://127.0.0.1:47700", email: "bob@ncompute.local", password: "device-b-dev-password", create_account: false });
 const p = await C.get("/v1/sharing");
-await C.put("/v1/sharing", { ...p, enabled: true, cpu: { max_cores: 4, max_utilization_pct: 100 }, memory: { max_bytes: 4 * 2 ** 30 }, storage: { max_bytes: 4 * 2 ** 30 }, power: { allow_on_battery: true, min_battery_pct: 40 }, workloads: { ...p.workloads, allowed_images: ["ncompute/worker-python:*", "ncompute/worker-pytorch:*"] } });
+await C.put("/v1/sharing", { ...p, enabled: true, cpu: { max_cores: await sharedCores(api), max_utilization_pct: 100 }, memory: { max_bytes: 4 * 2 ** 30 }, storage: { max_bytes: 4 * 2 ** 30 }, power: { allow_on_battery: true, min_battery_pct: 40 }, workloads: { ...p.workloads, allowed_images: ["ncompute/worker-python:*", "ncompute/worker-pytorch:*"] } });
 await C.post(`/v1/rooms/${room.id}/share-this-device`);
 await sleep(8000);
 const cId = (await A.get(`/v1/rooms`))[0].devices.find((d) => d.name === "agent-c").id;

@@ -10,7 +10,7 @@
 //
 // EXPECT_RELAY=1: agents run with --force-relay and the control plane offers nc-relay; every
 // link must then be relayed (and still pinned end to end).
-import { agent, A_DIR, B_DIR, sleep } from "./agent.mjs";
+import { agent, A_DIR, B_DIR, sleep, sharedCores } from "./agent.mjs";
 
 const agents = { A: agent(A_DIR), B: agent(B_DIR) };
 for (const api of Object.values(agents)) {
@@ -18,7 +18,7 @@ for (const api of Object.values(agents)) {
   await api.put("/v1/sharing", {
     ...p,
     enabled: true,
-    cpu: { max_cores: 4, max_utilization_pct: 100 },
+    cpu: { max_cores: await sharedCores(api), max_utilization_pct: 100 },
     memory: { max_bytes: 4 * 2 ** 30 },
     storage: { max_bytes: 4 * 2 ** 30 },
     power: { allow_on_battery: true, min_battery_pct: 40 },

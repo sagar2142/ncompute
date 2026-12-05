@@ -11,7 +11,7 @@
 // Agent A: --enable-fault-injection.
 // Usage: node 10-auto-migration.mjs [<digest,loss> of an uninterrupted reference run]
 import { readFileSync } from "node:fs";
-import { A_DIR, agent, B_DIR, B_NAME, follow, sleep, spec } from "./agent.mjs";
+import { A_DIR, agent, B_DIR, B_NAME, follow, sleep, spec, sharedCores } from "./agent.mjs";
 
 const A = agent(A_DIR);
 const B = agent(B_DIR);
@@ -24,7 +24,7 @@ for (const api of [A, B]) {
   await api.put("/v1/sharing", {
     ...p,
     enabled: true,
-    cpu: { max_cores: 4, max_utilization_pct: 100 },
+    cpu: { max_cores: await sharedCores(api), max_utilization_pct: 100 },
     memory: { max_bytes: 4 * 2 ** 30 },
     storage: { max_bytes: 4 * 2 ** 30 },
     power: { allow_on_battery: true, min_battery_pct: 40 },

@@ -86,13 +86,23 @@ export async function waitSchedulable(api, name = "device", timeoutMs = 120000) 
   }
 }
 
+/**
+ * Cores a test device shares: `wanted`, but at most what the machine has. The agent refuses a
+ * policy above its logical cores, and CI runners have only 2.
+ */
+export async function sharedCores(api, wanted = 4) {
+  if (api.remote) return wanted;
+  const hw = await api.get("/v1/hardware");
+  return Math.max(1, Math.min(wanted, hw?.cpu?.logical_cores ?? wanted));
+}
+
 /** Owner opt-in used by the test devices (laptop may be on battery: allowed only ≥ 40%). */
 export async function shareForTest(api, cores = 4, gib = 4) {
   const p = await api.get("/v1/sharing");
   return api.put("/v1/sharing", {
     ...p,
     enabled: true,
-    cpu: { max_cores: cores, max_utilization_pct: 100 },
+    cpu: { max_cores: await sharedCores(api, cores), max_utilization_pct: 100 },
     memory: { max_bytes: gib * 2 ** 30 },
     storage: { max_bytes: 2 * 2 ** 30 },
     power: { allow_on_battery: true, min_battery_pct: 40 },
@@ -135,6 +145,37 @@ export async function follow(api, jobId, { timeoutMs = 180000, onTick } = {}) {
     if (onTick) await onTick(j);
     if (["SUCCEEDED", "FAILED", "CANCELLED"].includes(j.state)) return j;
     if (Date.now() - t0 > timeoutMs) throw new Error(`timeout; last state ${j.state}`);
+    await sleep(500);
+  }
+}
+
+/**
+ * Start agent B again as scripts/e2e-up.* do (same data directory, ports and name), after a
+ * scenario killed it, and wait until its local API answers and it reaches the control plane.
+ * Later scenarios in `run-all` need B.
+ */
+export async function restartB(timeoutMs = 90000) {
+  const bin = process.env.NC_E2E_AGENT_BIN ?? join(REPO, "target", "debug", WINDOWS ? "nc-agent.exe" : "nc-agent");
+  const fd = openSync(join(E2E_ROOT, "logs", `${B_NAME}.log`), "a");
+  const child = spawn(bin, ["--data-dir", B_DIR, "--api-port", "47613", "--quic-bind", "127.0.0.1:47623", "--device-name", B_NAME], {
+    detached: true,
+    stdio: ["ignore", fd, fd],
+    windowsHide: true,
+    env: { ...process.env, RUST_LOG: process.env.RUST_LOG ?? "info" },
+  });
+  child.unref();
+  const t0 = Date.now();
+  for (;;) {
+    try {
+      const ep = JSON.parse(readFileSync(join(B_DIR, "agent.json"), "utf8"));
+      if (ep.pid === child.pid) {
+        const st = await agent(B_DIR).get("/v1/status");
+        if (st.control_plane?.registered) return child.pid;
+      }
+    } catch {
+      // not up yet
+    }
+    if (Date.now() - t0 > timeoutMs) throw new Error(`agent B did not come back; see ${join(E2E_ROOT, "logs")}`);
     await sleep(500);
   }
 }
