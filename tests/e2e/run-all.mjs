@@ -12,7 +12,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { agent, A_DIR, B_REMOTE, C_DIR, controlPlane } from "./agent.mjs";
+import { agent, A_DIR, B_DIR, B_REMOTE, C_DIR, controlPlane, restartB } from "./agent.mjs";
 
 const REBALANCER = "--rebalance-interval-s 3 --throttle-sustain-s 15 --migration-budget-min-per-hour 10";
 const BASE_CP_ARGS = process.env.NC_E2E_CP_ARGS ?? "--lease-ttl-s 15 --lease-grace-s 5";
@@ -44,6 +44,20 @@ const selected = SCENARIOS.filter((s) => {
   const n = s.file.slice(0, 2);
   return (only.length === 0 || only.includes(n)) && !skip.includes(n);
 });
+
+/**
+ * Scenarios 02 and 07 kill agent B on purpose (and one that fails may leave it down): start it
+ * again before the next scenario, which expects both agents.
+ */
+async function ensureB() {
+  if (B_REMOTE) return;
+  try {
+    await agent(B_DIR).get("/v1/status");
+  } catch {
+    console.log("agent B is down (a scenario stopped it): starting it again");
+    await restartB();
+  }
+}
 
 async function restartControlPlane(args) {
   controlPlane.stop();
@@ -83,6 +97,7 @@ for (const s of selected) {
     results.push({ file: s.file, verdict: "skipped", why: "no reference result (run 05 first or set NC_E2E_REF)" });
     continue;
   }
+  await ensureB();
   if (s.cpArgs) await restartControlPlane(s.cpArgs);
   const { code, out } = await run(s.file, s.ref ? [ref] : [], s.cpArgs ? { NC_E2E_CP_ARGS: s.cpArgs } : {});
   if (s.cpArgs) await restartControlPlane(BASE_CP_ARGS);

@@ -151,7 +151,7 @@ export async function follow(api, jobId, { timeoutMs = 180000, onTick } = {}) {
 
 /**
  * Start agent B again as scripts/e2e-up.* do (same data directory, ports and name), after a
- * scenario killed it, and wait until its local API answers and it reaches the control plane.
+ * scenario killed it, and wait until the group sees it online again (a fresh heartbeat).
  * Later scenarios in `run-all` need B.
  */
 export async function restartB(timeoutMs = 90000) {
@@ -165,12 +165,14 @@ export async function restartB(timeoutMs = 90000) {
   });
   child.unref();
   const t0 = Date.now();
+  const started = t0;
   for (;;) {
     try {
       const ep = JSON.parse(readFileSync(join(B_DIR, "agent.json"), "utf8"));
       if (ep.pid === child.pid) {
-        const st = await agent(B_DIR).get("/v1/status");
-        if (st.control_plane?.registered) return child.pid;
+        // Online in the group's view: its heartbeat clears "suspected failed" after the kill.
+        const b = (await agent(A_DIR).get("/v1/devices")).find((d) => d.name === B_NAME);
+        if (b?.online && Date.parse(b.last_seen_at ?? 0) > started) return child.pid;
       }
     } catch {
       // not up yet
