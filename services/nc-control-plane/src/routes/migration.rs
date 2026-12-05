@@ -824,6 +824,9 @@ pub(crate) async fn start_migration(
     if !data.holders.contains(&src) {
         data.holders.push(src);
     }
+    // The destination's capacity is reserved in this transaction (DEST_RESERVED): count it
+    // against grants made at the same moment.
+    crate::placement::lock_capacity(&mut tx).await?;
     let candidates =
         crate::placement::load_candidates(&mut tx, s, room, &spec, Some(&data)).await?;
     let decision = nc_scheduler::place(

@@ -42,6 +42,7 @@ fn candidate(name: &str) -> Candidate {
         relative_speed: None,
         reliability: 1.0,
         suspect: None,
+        declined: None,
         active_jobs: 0,
         local_time: NaiveDate::from_ymd_opt(2026, 11, 23)
             .unwrap()

@@ -73,6 +73,9 @@ pub struct Candidate {
     pub reliability: f32,
     /// Set when the device recently lost a lease and has not been heard from since.
     pub suspect: Option<String>,
+    /// Set when this device turned this job down a moment ago for a passing reason (no room
+    /// right now, owner busy): it is asked again once the back-off ends.
+    pub declined: Option<String>,
     /// Executions currently granted to this device.
     pub active_jobs: u32,
     /// Device-local wall clock, for availability windows.
@@ -155,6 +158,9 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
     }
     if req.excluded.contains(&c.device_id) {
         why.push("excluded after a previous rejection or failure".into());
+    }
+    if let Some(declined) = &c.declined {
+        why.push(declined.clone());
     }
     let only = &spec.placement.only_devices;
     if !only.is_empty() && !only.contains(&c.device_id) {

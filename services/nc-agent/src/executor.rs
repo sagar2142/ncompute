@@ -56,8 +56,11 @@ const STANDARD_IMAGES: &[&str] = &[
 enum StopReason {
     /// The control plane no longer considers this execution current. Do not report.
     Fenced,
-    /// This device stopped the work (emergency stop, owner revocation, critical health).
+    /// This device stopped the work (owner revocation, critical health, game mode).
     Local,
+    /// This device stopped all of its work and stopped sharing for now (emergency stop, the
+    /// app closing, the engine removed). The job may come back once it shares again.
+    Paused,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +128,10 @@ pub struct Executor {
     engine: parking_lot::RwLock<Option<EngineInfo>>,
     unavailable_reason: parking_lot::RwLock<Option<String>>,
     tasks: Mutex<HashMap<JobId, Task>>,
+    /// Granted jobs between the assignment poll and their entry in `tasks` (admission is
+    /// async). Without it, the next poll would see the job in neither and start it twice,
+    /// in the same work directory.
+    starting: Mutex<HashSet<JobId>>,
     known_images: Mutex<HashSet<String>>,
     work_root: PathBuf,
     /// Owner label for containers (device fingerprint).
@@ -139,6 +146,7 @@ impl Executor {
             engine: parking_lot::RwLock::new(None),
             unavailable_reason: parking_lot::RwLock::new(Some(reason.to_string())),
             tasks: Mutex::new(HashMap::new()),
+            starting: Mutex::new(HashSet::new()),
             known_images: Mutex::new(HashSet::new()),
             work_root: data_dir.join("work"),
             owner,
@@ -270,17 +278,25 @@ impl Executor {
         true
     }
 
-    /// Stop every task (emergency stop / critical health). Returns how many were stopped.
+    /// Stop every task because this device stops sharing for now (emergency stop, the app
+    /// closing, the engine removed). Returns how many were stopped.
     pub fn stop_all_local(&self, msg: &str) -> u32 {
         let mut stopped = 0;
         for task in self.tasks.lock().values_mut() {
             if task.stop_reason.is_none() {
-                task.stop_reason = Some((StopReason::Local, msg.to_owned()));
+                task.stop_reason = Some((StopReason::Paused, msg.to_owned()));
                 stopped += 1;
             }
             task.stop.cancel();
         }
         stopped
+    }
+
+    /// Claim a granted job for starting: false if it already runs here or is being started
+    /// (an earlier poll's admission has not finished yet).
+    fn claim_start(&self, job: JobId) -> bool {
+        let tasks = self.tasks.lock();
+        !tasks.contains_key(&job) && self.starting.lock().insert(job)
     }
 
     /// Every task on this device.
@@ -505,7 +521,7 @@ pub async fn assignment_loop(s: Shared, cancel: CancellationToken) {
             }
         }
         for a in resp.assignments {
-            if s.executor.tasks.lock().contains_key(&a.job_id) {
+            if !s.executor.claim_start(a.job_id) {
                 continue;
             }
             let s2 = s.clone();
@@ -535,43 +551,74 @@ pub async fn assignment_loop(s: Shared, cancel: CancellationToken) {
 
 // ---------------------------------------------------------------- admission
 
+/// Why this device will not run a granted job, and whether that may change soon.
+#[derive(Debug, Clone)]
+struct Refusal {
+    reason: String,
+    /// A passing condition (no room right now, owner busy, health, sharing paused): the
+    /// control plane asks again later instead of excluding this device from the job.
+    retry_later: bool,
+}
+
+impl Refusal {
+    fn later(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            retry_later: true,
+        }
+    }
+
+    fn never(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            retry_later: false,
+        }
+    }
+}
+
 async fn admit(
     s: &Shared,
     job: JobId,
     epoch: Epoch,
     spec: &JobSpec,
-) -> Result<nc_resources::Reservation, String> {
+) -> Result<nc_resources::Reservation, Refusal> {
     if !s.executor.available() {
-        return Err(format!(
+        return Err(Refusal::later(format!(
             "sandbox unavailable: {}",
             s.executor
                 .unavailable_reason()
                 .as_deref()
                 .unwrap_or("engine not reachable")
-        ));
+        )));
     }
-    spec.validate()?;
+    spec.validate().map_err(Refusal::never)?;
     let policy = s.policy.read().clone();
     if !policy.enabled {
-        return Err("owner has sharing disabled".into());
+        return Err(Refusal::later("owner has sharing disabled"));
     }
     if !policy
         .availability
         .is_open(chrono::Local::now().naive_local())
     {
-        return Err("outside the owner's availability window".into());
+        return Err(Refusal::later("outside the owner's availability window"));
     }
     if let Some(why) = crate::control::owner_busy(s) {
-        return Err(why.into());
+        return Err(Refusal::later(why));
     }
     if !policy.workloads.image_allowed(&spec.image) {
-        return Err(format!("image {} not allowed by owner", spec.image));
+        return Err(Refusal::never(format!(
+            "image {} not allowed by owner",
+            spec.image
+        )));
     }
     if spec.network && !policy.workloads.allow_network {
-        return Err("owner does not allow network access".into());
+        return Err(Refusal::never("owner does not allow network access"));
     }
     if spec.network {
-        let sb = s.executor.sandbox().ok_or("sandbox unavailable")?;
+        let sb = s
+            .executor
+            .sandbox()
+            .ok_or_else(|| Refusal::later("sandbox unavailable"))?;
         let installed = sb.image_id(nc_executor::EGRESS_IMAGE).await;
         let expected = s.images.lock.as_ref().and_then(|lock| {
             lock.images
@@ -581,20 +628,24 @@ async fn admit(
         if installed.is_none()
             || expected.is_some_and(|image| installed.as_deref() != Some(image.id.as_str()))
         {
-            return Err("network access needs the current egress proxy image".into());
+            return Err(Refusal::never(
+                "network access needs the current egress proxy image",
+            ));
         }
     }
     if spec.requires_gpu() && !policy.workloads.allow_gpu {
-        return Err("owner does not allow GPU workloads".into());
+        return Err(Refusal::never("owner does not allow GPU workloads"));
     }
     let live = s.live.read();
-    let l = live.as_ref().ok_or("no telemetry yet")?;
+    let l = live
+        .as_ref()
+        .ok_or_else(|| Refusal::later("no telemetry yet"))?;
     let adm = &l.health.admission;
     if !adm.allow_new_work {
-        return Err(format!(
+        return Err(Refusal::later(format!(
             "hardware health {} blocks new work",
             l.health.overall
-        ));
+        )));
     }
     if adm.only_checkpointable {
         let short = match (adm.max_new_job_minutes, spec.estimate.reference_runtime_s) {
@@ -602,7 +653,9 @@ async fn admit(
             _ => false,
         };
         if !spec.checkpoint.adapter.is_migratable() && !short {
-            return Err("health admits only checkpointable or short jobs right now".into());
+            return Err(Refusal::later(
+                "health admits only checkpointable or short jobs right now",
+            ));
         }
     }
     let inv = s.inventory.read();
@@ -623,7 +676,8 @@ async fn admit(
             Utc::now(),
             None,
         )
-        .map_err(|e| e.to_string())
+        // No room right now: other work ends, or the owner's own use drops.
+        .map_err(|e| Refusal::later(e.to_string()))
 }
 
 // ---------------------------------------------------------------- execution
@@ -668,14 +722,17 @@ async fn run(
             Ok(reservation)
         } else {
             s.ledger.lock().release(reservation.id);
-            Err("owner has sharing disabled".into())
+            Err(Refusal::later("owner has sharing disabled"))
         }
     });
     let reservation = match admission {
         Ok(r) => r,
-        Err(why) => {
+        Err(Refusal {
+            reason: why,
+            retry_later,
+        }) => {
             drop(policy_update);
-            tracing::info!(%job, reason = %why, "refusing work");
+            tracing::info!(%job, reason = %why, retry_later, "refusing work");
             let _ =
                 s.db.audit(
                     "exec.reject",
@@ -695,10 +752,21 @@ async fn run(
                     .await
                 }
                 None => {
-                    let _: Result<serde_json::Value, _> =
-                        post_json(&s, &http, &path("reject"), &RejectRequest { reason: why }).await;
+                    let _: Result<serde_json::Value, _> = post_json(
+                        &s,
+                        &http,
+                        &path("reject"),
+                        &RejectRequest {
+                            reason: why,
+                            retry_later,
+                        },
+                    )
+                    .await;
                 }
             }
+            // Only now: until the control plane has the refusal, its polls still list the
+            // grant, and a released claim would admit (and refuse) it again.
+            s.executor.starting.lock().remove(&job);
             return;
         }
     };
@@ -733,6 +801,7 @@ async fn run(
             fail_cmd: prepared_cmd,
         },
     );
+    s.executor.starting.lock().remove(&job);
     drop(policy_update);
     let outcome = execute(&s, &http, job, epoch, &spec, gpu_index, &mode, &ws, stop).await;
     let (reason, was_held, fail_cmd) = s
@@ -770,15 +839,26 @@ async fn run(
                 )
                 .await;
         }
-        (Some((StopReason::Local, msg)), _) => {
+        (Some((why @ (StopReason::Local | StopReason::Paused), msg)), _) => {
             let _ =
                 s.db.audit(
                     "exec.stopped_locally",
                     serde_json::json!({ "job": job, "epoch": epoch, "reason": msg }),
                 )
                 .await;
-            let _: Result<serde_json::Value, _> =
-                post_json(&s, &http, &path("reject"), &RejectRequest { reason: msg }).await;
+            // Paused: sharing is off or the device goes offline, which the control plane sees
+            // and waits out; the job need not leave this device for good.
+            let retry_later = why == StopReason::Paused;
+            let _: Result<serde_json::Value, _> = post_json(
+                &s,
+                &http,
+                &path("reject"),
+                &RejectRequest {
+                    reason: msg,
+                    retry_later,
+                },
+            )
+            .await;
         }
         (None, Ok(done)) => {
             let r: Result<serde_json::Value, _> =
@@ -1994,5 +2074,27 @@ pub async fn usage_loop(s: Shared, cancel: CancellationToken) {
         let mut util = s.utilization.write();
         util.cpu_millicores = cpu;
         util.memory_bytes = mem;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A grant seen by two polls before its admission finished starts once: the second poll
+    /// finds the claim (the job is in neither `tasks` nor running yet).
+    #[test]
+    fn a_grant_is_claimed_for_starting_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Executor::new(dir.path(), "owner".into(), "test");
+        let job = JobId::new();
+        assert!(e.claim_start(job), "first poll starts it");
+        assert!(
+            !e.claim_start(job),
+            "a second poll during admission does not"
+        );
+        // Admission refused it: the claim ends and a later grant may start it again.
+        e.starting.lock().remove(&job);
+        assert!(e.claim_start(job));
     }
 }

@@ -590,6 +590,11 @@ pub struct CompleteRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RejectRequest {
     pub reason: String,
+    /// The device cannot take the job *right now* (full, busy owner, health, sharing paused)
+    /// but may later: the control plane waits a little before asking it again instead of
+    /// excluding it for good. Older agents omit it (exclusion).
+    #[serde(default)]
+    pub retry_later: bool,
 }
 
 // ---------------------------------------------------------------- checkpoints & migration
