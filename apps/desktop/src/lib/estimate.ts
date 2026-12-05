@@ -7,6 +7,17 @@ export interface EstimateResponse {
   decision: Decision;
   runtime_known: boolean;
   tasks: number;
+  /** Automatic split: how many partitions the job would run as now (1: not split). */
+  split?: SplitChoice;
+}
+
+export interface SplitChoice {
+  partitions: number;
+  /** Estimated completion on the best single computer; null when none can take it now. */
+  ect_one_s: number | null;
+  ect_s: number | null;
+  computers: number;
+  summary: string;
 }
 
 export interface EstimateSummary {
@@ -23,6 +34,7 @@ export interface EstimateSummary {
  */
 export function summarizeEstimate(r: EstimateResponse, tasks: number): EstimateSummary {
   const d = r.decision;
+  if (r.split) return summarizeSplit(r.split, d);
   if (!d.chosen) return { ok: false, headline: explainWaiting(d.summary).headline, detail: "Submitting now would wait until a computer can take it." };
   const eligible = d.candidates.filter((c) => c.eligible && c.terms).sort((a, b) => a.terms!.ect_s - b.terms!.ect_s);
   const best = eligible.find((c) => c.device_id === d.chosen) ?? eligible[0]!;
@@ -47,4 +59,18 @@ export function summarizeEstimate(r: EstimateResponse, tasks: number): EstimateS
     return { ok: true, headline: `${where}. Starts in about ${duration(t.queue_s + t.transfer_s + t.startup_s)}.`, detail: "Add an expected runtime to see when it finishes." };
   }
   return { ok: true, headline: `${where}. Done in about ${duration(t.ect_s)}.`, detail: `${pool}.` };
+}
+
+/** An automatic split, in the scheduler's numbers (06-scheduling.md: split only if ≥ 20% faster). */
+function summarizeSplit(c: SplitChoice, d: Decision): EstimateSummary {
+  const eligible = d.candidates.filter((x) => x.eligible).length;
+  const pool = `${eligible} of ${d.candidates.length} ${d.candidates.length === 1 ? "computer" : "computers"} can run a partition`;
+  if (c.ect_one_s == null || c.ect_s == null) {
+    return { ok: false, headline: `No computer can take it right now: it would split into ${c.partitions}, one per computer.`, detail: "Submitting now would wait until a computer can take a partition." };
+  }
+  if (c.partitions > 1) {
+    const on = c.computers === 1 ? "1 computer" : `${c.computers} computers`;
+    return { ok: true, headline: `Splits into ${c.partitions} partitions on ${on}. Done in about ${duration(c.ect_s)} instead of ${duration(c.ect_one_s)} on one.`, detail: `${pool}.` };
+  }
+  return { ok: true, headline: `Runs as one partition: splitting would not be at least 20% faster. Done in about ${duration(c.ect_one_s)}.`, detail: `${pool}.` };
 }

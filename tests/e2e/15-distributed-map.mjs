@@ -2,6 +2,7 @@
 // partitions (ncompute.shard_range), spread over agents A and B, each in its own sandbox;
 // a reduce stage sums the partial results (ncompute.partials). Verifies the total against
 // the closed form, that partitions ran on both devices, and that they ran in parallel.
+// Then the same job with an automatic split (max_partitions) instead of a fixed 4.
 import { A_DIR, agent, B_DIR, B_NAME, follow, shareForTest, sleep, spec, waitSchedulable } from "./agent.mjs";
 
 const A = agent(A_DIR);
@@ -68,4 +69,26 @@ check(g.result?.total === Number(expected), `total Σx² = ${expected} (closed f
 check(g.result?.covered === N, "the partitions covered every element exactly once");
 check(devices.size === 2, `partitions ran on both devices (${[...devices].join(", ")})`);
 check(overlap, "partitions ran in parallel (all were running at one moment)");
+
+// Automatic split (max_partitions): the group host chooses how many partitions from both
+// agents' free capacity and the expected time (120 s on one computer: worth splitting).
+console.log("\nautomatic split (up to 8 partitions)");
+let auto = await A.post(`/v1/rooms/${room.id}/jobs`, spec("sum-of-squares-auto", script, {
+  mode: "DISTRIBUTED",
+  partitions: null,
+  max_partitions: 8,
+  reduce: true,
+  estimate: { class: "cpu-batch", reference_runtime_s: 120, work_units: null, long_running: false },
+}));
+console.log(`submitted group ${auto.id}: ${auto.spec.partitions} partitions chosen`);
+auto = await follow(A, auto.id, { timeoutMs: 300000 });
+const why = auto.decision?.summary ?? "";
+const autoParts = (await Promise.all(auto.children.map((c) => A.get(`/v1/jobs/${c.id}`)))).filter((x) => x.kind === "partition");
+const autoDevices = new Set(autoParts.map((p) => p.executions.find((e) => e.state === "SUCCEEDED")?.device_name));
+console.log(`  ${why}; ran on ${[...autoDevices].join(", ")}`);
+check(auto.state === "SUCCEEDED" && auto.result?.total === Number(expected), "the automatically split job computed the same total");
+check(auto.result?.covered === N, "its partitions covered every element exactly once");
+check(auto.spec.partitions >= 2 && autoParts.length === auto.spec.partitions && why.startsWith("Split into"),
+  `it was split (${auto.spec.partitions} partitions) and the group says why`);
+check(autoDevices.size === 2, "its partitions ran on both devices");
 if (!ok) process.exit(1);

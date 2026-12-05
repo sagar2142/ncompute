@@ -104,6 +104,37 @@ pub struct EstimateResponse {
     pub runtime_known: bool,
     /// Partitions, batch items or trials the job fans out to (0 = one task).
     pub tasks: u32,
+    /// For an automatic split: how many partitions it would run as now, and why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split: Option<nc_scheduler::SplitChoice>,
+}
+
+/// An automatic split (`max_partitions` without `partitions`): choose the number of
+/// partitions from the room's computers as they are now. `None` for every other job.
+async fn choose_split(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    s: &AppState,
+    room: uuid::Uuid,
+    spec: &nc_core::job::JobSpec,
+    submitter: Option<DeviceId>,
+) -> anyhow::Result<Option<nc_scheduler::SplitChoice>> {
+    let Some(max) = spec.max_partitions.filter(|_| spec.partitions.is_none()) else {
+        return Ok(None);
+    };
+    // One partition's resources and choice of computers, with the whole job's runtime.
+    let one = spec.stage(JobKind::Partition, 0);
+    let candidates = placement::load_candidates(tx, s, room, &one, None).await?;
+    Ok(Some(nc_scheduler::choose_partitions(
+        &nc_scheduler::JobRequest {
+            spec: &one,
+            excluded: &[],
+            submitter_device: submitter,
+            input_bytes: 0,
+        },
+        &candidates,
+        max,
+        spec.reduce,
+    )))
 }
 
 /// Dry-run placement for the job composer. Read-only: it writes nothing, reserves nothing
@@ -130,13 +161,14 @@ pub async fn estimate(
     };
     // A split job is never placed itself: estimate one of its pieces, which carry its
     // resources and its choice of computers.
-    let spec = if req.spec.partitions.is_some() {
+    let spec = if req.spec.partitions.is_some() || req.spec.max_partitions.is_some() {
         req.spec.stage(JobKind::Partition, 0)
     } else {
         req.spec.clone()
     };
     let mut tx = s.pool.begin().await?;
     let candidates = placement::load_candidates(&mut tx, &s, room, &spec, None).await?;
+    let split = choose_split(&mut tx, &s, room, &req.spec, submitter).await?;
     tx.rollback().await?;
     let decision = nc_scheduler::place(
         &nc_scheduler::JobRequest {
@@ -150,7 +182,10 @@ pub async fn estimate(
     Ok(Json(EstimateResponse {
         decision,
         runtime_known: req.spec.estimate.reference_runtime_s.is_some(),
-        tasks: req.spec.partitions.unwrap_or(0),
+        tasks: split
+            .as_ref()
+            .map_or(req.spec.partitions.unwrap_or(0), |c| c.partitions),
+        split,
     }))
 }
 
@@ -196,9 +231,14 @@ pub(crate) async fn submit_with_workers(
     let mut tx = s.pool.begin().await?;
     crate::objects::validate_scopes(&mut tx, room, &req.spec).await?;
     crate::workspaces::prepare(&mut tx, room, id, &mut req.spec, &req.files).await?;
+    // An automatic split is decided now; the stored job carries the chosen `partitions`.
+    let split = choose_split(&mut tx, s, room, &req.spec, req.submitter_device).await?;
+    if let Some(c) = &split {
+        req.spec.partitions = Some(c.partitions);
+    }
     // A DISTRIBUTED job becomes a group (never placed) and one ordinary job per partition.
     let partitions = req.spec.partitions.unwrap_or(0);
-    let group = partitions >= 2 || req.spec.plan.is_some();
+    let group = partitions >= 2 || req.spec.plan.is_some() || req.spec.max_partitions.is_some();
     let inserted = sqlx::query(
         "INSERT INTO jobs(id, room_id, submitter_id, submitter_device, name, spec, state, max_retries, kind, started_at)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9, CASE WHEN $9 = 'group' THEN now() END)
@@ -223,6 +263,21 @@ pub(crate) async fn submit_with_workers(
             .ok_or_else(|| AppError::conflict("The submission ID is already in use."));
     }
     crate::workspaces::save_project(&mut tx, room, id, &req.files).await?;
+    if let Some(c) = &split {
+        // Shown as the group's decision: how many partitions, and why.
+        let decision = nc_scheduler::Decision {
+            chosen: None,
+            gpu_index: None,
+            mode: nc_core::job::ExecutionMode::Distributed,
+            summary: c.summary.clone(),
+            candidates: Vec::new(),
+        };
+        sqlx::query("INSERT INTO scheduler_decisions(job_id, chosen_device, decision, latency_us) VALUES($1, NULL, $2, 0)")
+            .bind(id.0)
+            .bind(serde_json::to_value(&decision).map_err(anyhow::Error::from)?)
+            .execute(&mut *tx)
+            .await?;
+    }
     let mut stages = Vec::new();
     for i in 0..if group { partitions } else { 0 } {
         stages.push(
@@ -247,7 +302,7 @@ pub(crate) async fn submit_with_workers(
             actor_device: req.submitter_device,
             action: "job.submit",
             target: Some(format!("room:{room}")),
-            detail: serde_json::json!({ "job": id, "image": req.spec.image }),
+            detail: serde_json::json!({ "job": id, "image": req.spec.image, "partitions": req.spec.partitions }),
         },
     )
     .await?;

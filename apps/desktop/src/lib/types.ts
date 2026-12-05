@@ -354,6 +354,11 @@ export interface JobSpec {
   max_retries: number;
   network: boolean;
   partitions: number | null;
+  /**
+   * Automatic split: with mode DISTRIBUTED and no `partitions`, the group host chooses 1 to this
+   * many when the job is submitted (needs `estimate.reference_runtime_s`).
+   */
+  max_partitions?: number | null;
   /** With partitions: run a reduce stage over all partition results. */
   reduce?: boolean;
   /** Objects of other jobs, mounted at /nc/in/objects/<name>. */

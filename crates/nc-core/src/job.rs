@@ -262,6 +262,12 @@ pub struct JobSpec {
     /// For DISTRIBUTED map jobs: number of independent partitions (2..=256). Each runs as
     /// its own job with `NC_PARTITION` (0-based) and `NC_PARTITIONS` set.
     pub partitions: Option<u32>,
+    /// Automatic split: a DISTRIBUTED job with no `partitions` lets the control plane choose
+    /// 1..=this many from the group's computers when it is submitted (`06-scheduling.md` §3:
+    /// split into k only if that is estimated to finish in under 0.8 × the time on one
+    /// computer). Needs `estimate.reference_runtime_s`. The stored job has `partitions` set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_partitions: Option<u32>,
     /// With `partitions`: run a reduce stage after every partition succeeded. It gets the
     /// partition results as `/nc/in/partials.json` (a JSON array, in partition order) and
     /// `NC_REDUCE=1`; its result becomes the job's result.
@@ -344,11 +350,32 @@ impl JobSpec {
                 return Err("A batch or sweep needs one partition per item or trial.".into());
             }
         }
+        let auto = self.max_partitions.is_some();
+        if let Some(max) = self.max_partitions {
+            if !(2..=MAX_PARTITIONS).contains(&max) {
+                return Err(format!("max_partitions must be 2..={MAX_PARTITIONS}"));
+            }
+            if self.mode != ExecutionMode::Distributed || self.plan.is_some() {
+                return Err(
+                    "Automatic splitting is for DISTRIBUTED jobs, not batches or sweeps.".into(),
+                );
+            }
+            if self.estimate.reference_runtime_s.is_none() {
+                return Err(
+                    "Automatic splitting needs the job's expected time on one computer.".into(),
+                );
+            }
+            if self.partitions.is_some_and(|k| k > max) {
+                return Err("partitions exceed max_partitions".into());
+            }
+        }
         match self.partitions {
-            Some(1) if self.plan.is_some() => {}
+            // A batch or sweep of one, or an automatic split that chose not to split.
+            Some(1) if self.plan.is_some() || auto => {}
             Some(p) if !(2..=MAX_PARTITIONS).contains(&p) => {
                 return Err(format!("partitions must be 2..={MAX_PARTITIONS}"));
             }
+            None if auto => {}
             None if self.mode == ExecutionMode::Distributed => {
                 return Err("DISTRIBUTED jobs need partitions (2 or more)".into());
             }
@@ -385,6 +412,7 @@ impl JobSpec {
         let k = self.partitions.unwrap_or(1);
         let mut s = self.clone();
         s.partitions = None;
+        s.max_partitions = None;
         s.reduce = false;
         s.plan = None;
         if s.mode == ExecutionMode::Distributed {
@@ -456,6 +484,7 @@ mod tests {
             inline_files: BTreeMap::from([("main.py".to_string(), "print(1)".to_string())]),
             project: None,
             plan: None,
+            max_partitions: None,
             collect_outputs: false,
         };
         assert!(spec.validate().is_ok());
@@ -524,6 +553,52 @@ mod tests {
             });
             assert!(spec.validate().is_err(), "{bad} accepted");
         }
+    }
+
+    #[test]
+    fn automatic_splits_validate_before_and_after_the_choice() {
+        let mut spec: JobSpec = serde_json::from_value(serde_json::json!({
+            "name": "auto", "image": "img", "command": [], "env": {},
+            "resources": { "cpu_millicores": 1000, "memory_bytes": 67108864u64, "storage_bytes": 0, "gpu": null },
+            "checkpoint": { "adapter": "none", "interval_seconds": null, "replicas": 1 }, "inputs": [],
+            "mode": "DISTRIBUTED", "placement": { "prefer_device": null, "avoid_devices": [], "pin_device": null },
+            "estimate": { "class": "c", "reference_runtime_s": 120, "work_units": null, "long_running": false },
+            "max_retries": 1, "network": false, "partitions": null, "max_partitions": 8, "reduce": true,
+            "inline_files": {}
+        }))
+        .unwrap();
+        assert!(spec.validate().is_ok(), "as submitted: no partitions yet");
+        for k in [1, 2, 8] {
+            spec.partitions = Some(k);
+            assert!(spec.validate().is_ok(), "chosen {k}");
+        }
+        spec.partitions = Some(9);
+        assert!(spec.validate().is_err(), "more than the maximum");
+        spec.partitions = None;
+
+        let stage = spec.stage(JobKind::Partition, 0);
+        assert_eq!(stage.max_partitions, None, "a partition is an ordinary job");
+        assert!(stage.validate().is_ok());
+
+        let mut no_time = spec.clone();
+        no_time.estimate.reference_runtime_s = None;
+        assert!(no_time.validate().unwrap_err().contains("expected time"));
+        let mut not_distributed = spec.clone();
+        not_distributed.mode = ExecutionMode::Auto;
+        assert!(not_distributed.validate().is_err());
+        for bad in [0, 1, MAX_PARTITIONS + 1] {
+            let mut s = spec.clone();
+            s.max_partitions = Some(bad);
+            assert!(s.validate().is_err(), "max {bad}");
+        }
+        // Older clients never send it, and it is not written back for them.
+        spec.max_partitions = None;
+        spec.partitions = Some(2);
+        assert!(
+            !serde_json::to_string(&spec)
+                .unwrap()
+                .contains("max_partitions")
+        );
     }
 
     #[test]

@@ -1705,3 +1705,85 @@ async fn a_passing_refusal_waits_then_asks_the_same_device_again() {
     );
     db.drop().await;
 }
+
+/// Automatic split (`max_partitions`): the control plane chooses the number of partitions
+/// at submission from the room's computers (here one sharing 8 cores, 1-core partitions)
+/// and the expected time, and shows why as the group's decision. A long job splits over the
+/// free slots; a short one stays one partition and still runs (and finishes) as a group.
+#[tokio::test]
+async fn automatic_splits_choose_partitions_from_the_room() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let auto = |name: &str, secs: u64| {
+        let mut body = job_spec(name);
+        body["spec"]["mode"] = json!("DISTRIBUTED");
+        body["spec"]["max_partitions"] = json!(8);
+        body["spec"]["estimate"]["reference_runtime_s"] = json!(secs);
+        body
+    };
+    let post = |path: &str, body: serde_json::Value| {
+        c.http
+            .post(format!("{}/v1/rooms/{}/{path}", c.base, c.room))
+            .bearer_auth(&c.user)
+            .json(&body)
+            .send()
+    };
+
+    // The estimate shows the choice before anything is submitted.
+    let e: serde_json::Value = post("jobs/estimate", auto("long", 120))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(e["split"]["partitions"], 8, "{e}");
+    assert_eq!(e["tasks"], 8);
+
+    // 2 s of work: not worth splitting, but still a group of one that completes.
+    let g: JobView = post("jobs", auto("short", 2))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!((g.spec.partitions, g.children.len()), (Some(1), 1));
+    let summary = |v: JobView| {
+        v.decision
+            .and_then(|d| d["summary"].as_str().map(String::from))
+            .unwrap_or_default()
+    };
+    let why = summary(job(&c, g.id).await);
+    assert!(why.starts_with("Not split"), "{why}");
+    let only = g.children[0].id;
+    wait_holder(&c, only).await;
+    assert_eq!(exec(&c, only, 1, "start", json!({})).await, 200);
+    assert_eq!(
+        exec(&c, only, 1, "complete", done(json!({ "n": 1 }), 0)).await,
+        200
+    );
+    let v = wait_group(&c, g.id, |v| v.state.is_terminal()).await;
+    assert_eq!(v.state, JobState::Succeeded);
+    assert_eq!(v.result, Some(json!({ "partitions": [{ "n": 1 }] })));
+
+    // 120 s of work: 8 one-core partitions on the 8 free cores.
+    let g: JobView = post("jobs", auto("long", 120))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        g.spec.partitions,
+        Some(8),
+        "the stored job carries the choice"
+    );
+    assert_eq!(g.children.len(), 8);
+    let why = summary(job(&c, g.id).await);
+    assert!(
+        why.starts_with("Split into 8 partitions over 1 computer"),
+        "{why}"
+    );
+    db.drop().await;
+}

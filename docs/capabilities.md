@@ -127,7 +127,7 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Active link probes (4 MiB, lowest priority, 15 min, rate-limited by the holder) | ✅ |
 | Temperature-aware placement: < 10 °C headroom to critical filtered; graded penalty below 25 °C | ✅ (CPU + the granted GPU; devices without temperatures get no headroom penalty) |
 | Distributed CPU jobs (map over `partitions`, each an ordinary leased/fenced/migratable job), result aggregation, optional reduce stage | ✅ Phase 5 (real Docker run: `15-distributed-map.mjs`) |
-| Automatic choice of the number of partitions from ECT | ⏳ (the submitter declares `partitions`) |
+| Automatic choice of the number of partitions from ECT (`max_partitions`, job editor **Choose automatically**) | ✅ the control plane chooses 1 to `max_partitions` at submission: list scheduling of k equal parts over the eligible computers' free slots, taken only if ECT_k < 0.8 × ECT on the best single computer; the group's decision says why, and the editor's estimate shows the same choice. Scheduler, control plane and live-group tests (`15-distributed-map.mjs`) |
 | Synchronous PyTorch rounds across selected PCs | 🧪 workers publish gradients and a reducer applies one weighted optimizer update. CPU reference and host coordination tests pass. The new CUDA archive still needs a two-PC run |
 | PyTorch DDP/FSDP collectives across devices | ❌ requires a separate job-scoped collective transport |
 | Models and datasets in desktop Jobs | ✅ 2 GiB per dataset version, resumable upload, chunk-verified worker inputs, and native streaming artifact downloads |

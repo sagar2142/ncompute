@@ -413,5 +413,8 @@ pub fn place(req: &JobRequest<'_>, candidates: &[Candidate]) -> Decision {
     }
 }
 
+mod split;
+pub use split::{PER_PARTITION_S, SPLIT_MARGIN, SplitChoice, choose_partitions};
+
 #[cfg(test)]
 mod tests;
