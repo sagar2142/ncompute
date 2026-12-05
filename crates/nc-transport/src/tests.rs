@@ -513,13 +513,28 @@ async fn network_change_closes_only_connections_that_stopped_answering() {
     assert!(closed.is_empty());
     assert!(a.fabric.is_connected(peer));
 
-    // No answer within the deadline (a path that died with the old network): closed now,
-    // instead of after the 30 s idle timeout, so the next sync dials again.
-    let closed = a.fabric.recheck_after_network_change(Duration::ZERO).await;
+    // The peer stops answering (its path died with the old network): B moves to another
+    // socket, so A's packets reach nobody and nothing closes the connection. A zero deadline
+    // is not enough to simulate this: Tokio polls the ping before the timer, and with coarse
+    // Windows timers a loopback ping could answer first (flaky on CI).
+    b.fabric
+        .endpoint
+        .rebind(std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .unwrap();
+    // Closed now, instead of after the 30 s idle timeout, so the next sync dials again.
+    let closed = a
+        .fabric
+        .recheck_after_network_change(Duration::from_millis(300))
+        .await;
     assert_eq!(closed, vec![peer]);
     assert!(!a.fabric.is_connected(peer));
 
-    // Dialing again works straight away.
-    a.fabric.connect(&b.info).await.unwrap();
+    // A learns B's new address (as from the control plane): dialing works straight away.
+    let moved = PeerInfo {
+        candidates: vec![b.fabric.local_addr().unwrap()],
+        ..b.info.clone()
+    };
+    a.fabric.set_peers(std::slice::from_ref(&moved));
+    a.fabric.connect(&moved).await.unwrap();
     a.fabric.ping(peer).await.unwrap();
 }
