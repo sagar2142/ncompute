@@ -18,6 +18,9 @@ const REBALANCER = "--rebalance-interval-s 3 --throttle-sustain-s 15 --migration
 const BASE_CP_ARGS = process.env.NC_E2E_CP_ARGS ?? "--lease-ttl-s 15 --lease-grace-s 5";
 const SCENARIOS = [
   { file: "01-remote-run.mjs" },
+  // Before 02 and 07 restart agent B: a holder answers a peer's link probe once per 15 min, so
+  // a restarted B could not measure its link to A again within this scenario's 60 s.
+  { file: "12-links.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
   { file: "02-device-failure.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
   { file: "03-revocation-cancel-pressure.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
   { file: "04-control-plane-outage.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
@@ -28,7 +31,6 @@ const SCENARIOS = [
   { file: "09-migration-rollback.mjs", ref: true , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
   { file: "10-auto-migration.mjs", ref: true, cpArgs: `${BASE_CP_ARGS} ${REBALANCER}` },
   { file: "11-drain.mjs", ref: true },
-  { file: "12-links.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
   { file: "13-partition.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
   { file: "14-cp-restart-migration.mjs", ref: true },
   { file: "15-distributed-map.mjs" },
