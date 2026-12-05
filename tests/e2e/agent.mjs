@@ -92,8 +92,10 @@ export async function waitSchedulable(api, name = "device", timeoutMs = 120000) 
  */
 export async function sharedCores(api, wanted = 4) {
   if (api.remote) return wanted;
-  const hw = await api.get("/v1/hardware");
-  return Math.max(1, Math.min(wanted, hw?.cpu?.logical_cores ?? wanted));
+  const { inventory } = await api.get("/v1/hardware");
+  const cores = inventory?.cpu?.logical_cores;
+  if (!Number.isInteger(cores)) throw new Error("GET /v1/hardware: no inventory.cpu.logical_cores");
+  return Math.max(1, Math.min(wanted, cores));
 }
 
 /** Owner opt-in used by the test devices (laptop may be on battery: allowed only ≥ 40%). */
