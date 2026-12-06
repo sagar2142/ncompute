@@ -1109,6 +1109,7 @@ fn summarize(s: &Shared) -> Option<DeviceHeartbeat> {
             // whether it is a game, a presentation or typing. Detail stays in local status.
             owner_busy: owner_busy(s).map(|_| nc_core::policy::OWNER_ACTIVE.into()),
             can_host: s.host.can_host(),
+            admission: Some(l.health.admission.clone()),
         },
         candidates: crate::peers::candidates(s),
         dropped_checkpoints: s.store.lock().dropped.iter().cloned().collect(),

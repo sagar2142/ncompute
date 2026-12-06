@@ -42,6 +42,8 @@ fn candidate(name: &str) -> Candidate {
         relative_speed: None,
         reliability: 1.0,
         suspect: None,
+        declined: None,
+        admission: None,
         active_jobs: 0,
         local_time: NaiveDate::from_ymd_opt(2026, 11, 23)
             .unwrap()
@@ -173,6 +175,61 @@ fn prefers_less_loaded_and_healthier_devices() {
     assert_eq!(
         place(&req(&short), std::slice::from_ref(&warm)).chosen,
         None
+    );
+}
+
+#[test]
+fn the_devices_own_admission_rule_decides_what_it_is_offered() {
+    // HEALTHY, but its CPU temperature cannot be read: the agent takes only checkpointable work
+    // and says so. Placement must not grant it a plain job it would only refuse.
+    let mut blind = candidate("blind");
+    blind.confidence = Confidence::None;
+    blind.admission = Some(nc_core::health::AdmissionPolicy {
+        allow_new_work: true,
+        max_fraction_of_contribution: 0.5,
+        only_checkpointable: true,
+        max_new_job_minutes: None,
+        concurrency_reduction: 0,
+        blocked_gpus: vec![],
+    });
+    let mut plain = spec();
+    plain.estimate.reference_runtime_s = Some(60);
+    let d = place(&req(&plain), std::slice::from_ref(&blind));
+    assert_eq!(d.chosen, None);
+    assert_eq!(
+        d.candidates[0].rejections,
+        vec!["health admits only checkpointable jobs right now".to_string()]
+    );
+    let mut ck = spec();
+    ck.checkpoint.adapter = CheckpointAdapterKind::Pytorch;
+    assert_eq!(
+        place(&req(&ck), std::slice::from_ref(&blind)).chosen,
+        Some(blind.device_id)
+    );
+
+    // A limit on minutes admits short plain jobs, and the reason names the limit.
+    blind.admission.as_mut().unwrap().max_new_job_minutes = Some(10);
+    assert_eq!(
+        place(&req(&plain), std::slice::from_ref(&blind)).chosen,
+        Some(blind.device_id)
+    );
+    plain.estimate.reference_runtime_s = Some(3600);
+    let d = place(&req(&plain), std::slice::from_ref(&blind));
+    assert_eq!(
+        d.candidates[0].rejections,
+        vec!["health admits only checkpointable or short (< 10 min) jobs right now".to_string()]
+    );
+
+    // A reported policy replaces the WARM fallback: this WARM device admits everything.
+    let mut warm = candidate("warm");
+    warm.health = HealthState::Warm;
+    warm.admission = Some(nc_core::health::AdmissionPolicy {
+        only_checkpointable: false,
+        ..blind.admission.clone().unwrap()
+    });
+    assert_eq!(
+        place(&req(&plain), std::slice::from_ref(&warm)).chosen,
+        Some(warm.device_id)
     );
 }
 

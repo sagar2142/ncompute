@@ -701,9 +701,12 @@ pub async fn reject(
     Json(req): Json<RejectRequest>,
 ) -> ApiResult<JobView> {
     let mut tx = s.pool.begin().await?;
+    // A passing refusal (no room right now, owner busy, sharing paused) only holds the device
+    // back for a while; any other refusal excludes it from this job for good.
     let n = sqlx::query(
         "UPDATE jobs SET state = 'PENDING', lease_holder = NULL, lease_expires_at = NULL,
-                attempts = greatest(attempts - 1, 0), excluded_devices = array_append(excluded_devices, $3),
+                attempts = greatest(attempts - 1, 0),
+                excluded_devices = CASE WHEN $6 THEN excluded_devices ELSE array_append(excluded_devices, $3) END,
                 waiting_reason = $4, updated_at = now()
          WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3 AND state IN ('SCHEDULED','RUNNING')
            AND lease_expires_at > clock_timestamp() - $5::interval
@@ -714,11 +717,24 @@ pub async fn reject(
     .bind(dev.device_id.0)
     .bind(format!("rejected by device: {}", req.reason))
     .bind(lease_grace(&s))
+    .bind(req.retry_later)
     .execute(&mut *tx)
     .await?
     .rows_affected();
     if n == 0 {
         return Err(stale());
+    }
+    if req.retry_later {
+        sqlx::query(
+            "INSERT INTO job_declines(job_id, device_id, until, reason) VALUES($1, $2, now() + $3::interval, $4)
+             ON CONFLICT (job_id, device_id) DO UPDATE SET until = excluded.until, reason = excluded.reason",
+        )
+        .bind(p.job)
+        .bind(dev.device_id.0)
+        .bind(format!("{} seconds", s.config.decline_backoff.num_seconds().max(1)))
+        .bind(req.reason.chars().take(200).collect::<String>())
+        .execute(&mut *tx)
+        .await?;
     }
     sqlx::query("UPDATE job_executions SET state = 'REJECTED', ended_at = now(), reason = $3 WHERE job_id = $1 AND epoch = $2")
         .bind(p.job)

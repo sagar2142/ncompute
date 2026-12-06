@@ -35,6 +35,7 @@ const SCENARIOS = [
   { file: "15-distributed-map.mjs" },
   { file: "16-gpu-migration.mjs", needs: () => process.env.NC_E2E_GPU === "1" || "set NC_E2E_GPU=1 (needs an NVIDIA GPU and the CUDA image)" },
   { file: "17-objects.mjs" },
+  { file: "18-workspace-jobs.mjs" },
 ];
 const FAILURE = /MISMATCH|unexpected outcome|did not resume|dead device was re-granted|NOT VERIFIED|NOT EXERCISED|NOT automatic|^FAILED/m;
 

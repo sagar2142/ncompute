@@ -59,6 +59,7 @@ async fn setup_with_scheduler(pool: sqlx::PgPool, start_scheduler: bool) -> Ctx 
         lease_grace: chrono::Duration::seconds(0),
         tick: Duration::from_millis(100),
         long_poll: Duration::from_secs(2),
+        decline_backoff: chrono::Duration::seconds(1),
         retention: RetentionConfig {
             per_job: 2,
             linger: Duration::ZERO,
@@ -203,11 +204,26 @@ async fn heartbeat_full(
     dropped: Vec<String>,
     owner_busy: Option<&str>,
 ) -> HeartbeatResponse {
+    heartbeat_custom(c, dropped, |s| s.owner_busy = owner_busy.map(Into::into)).await
+}
+
+async fn heartbeat_custom(
+    c: &Ctx,
+    dropped: Vec<String>,
+    edit: impl FnOnce(&mut TelemetrySummary),
+) -> HeartbeatResponse {
     let policy = nc_core::policy::SharingPolicy {
         enabled: true,
         version: 1,
         ..Default::default()
     };
+    let mut summary = TelemetrySummary {
+        sandbox_available: true,
+        job_workspaces: c.job_workspaces,
+        dataset_streaming: c.dataset_streaming,
+        ..Default::default()
+    };
+    edit(&mut summary);
     let hb = DeviceHeartbeat {
         at: chrono::Utc::now(),
         agent_version: "t".into(),
@@ -220,13 +236,7 @@ async fn heartbeat_full(
             gpus: vec![],
         },
         policy,
-        summary: TelemetrySummary {
-            sandbox_available: true,
-            job_workspaces: c.job_workspaces,
-            dataset_streaming: c.dataset_streaming,
-            owner_busy: owner_busy.map(Into::into),
-            ..Default::default()
-        },
+        summary,
         candidates: vec![],
         dropped_checkpoints: dropped,
     };
@@ -1585,4 +1595,170 @@ async fn estimate_is_a_read_only_dry_run_for_members() {
         "{rejections}"
     );
     assert!(!rejections.contains("evil"), "{rejections}");
+}
+
+/// Placement from submit requests and from the background loop at the same moment must not
+/// hand one device more than it shares. Four DISTRIBUTED jobs of 8 one-core partitions are
+/// submitted at once to a device sharing 8 cores: exactly 8 partitions are granted, the rest
+/// wait. (Before the capacity lock, each placement counted only the others' committed grants
+/// and the device got more than 8, then refused the extras.)
+#[tokio::test]
+async fn concurrent_placements_never_over_grant_a_device() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let submit_group = |name: String| {
+        let mut body = job_spec(&name);
+        body["spec"]["mode"] = json!("DISTRIBUTED");
+        body["spec"]["partitions"] = json!(8);
+        let request = c
+            .http
+            .post(format!("{}/v1/rooms/{}/jobs", c.base, c.room))
+            .bearer_auth(&c.user)
+            .json(&body);
+        async move {
+            let r = request.send().await.unwrap();
+            assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+        }
+    };
+    futures::future::join_all((0..4).map(|i| submit_group(format!("wide-{i}")))).await;
+    // Let the background loop try the waiting partitions a few times too.
+    for _ in 0..5 {
+        heartbeat(&c).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let (granted, cpu): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), COALESCE(sum((spec->'resources'->>'cpu_millicores')::bigint), 0)::bigint
+         FROM jobs WHERE lease_holder = $1 AND state IN ('SCHEDULED','RUNNING')",
+    )
+    .bind(c.device.0)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (granted, cpu),
+        (8, 8000),
+        "the device shares 8 cores: 8 one-core partitions at a time"
+    );
+    let waiting: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE state = 'PENDING' AND kind = 'partition'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(waiting, 24, "the other partitions wait for room");
+    db.drop().await;
+}
+
+/// A device that turns a job down for a passing reason (here: no room right now) is not
+/// excluded: placement holds it back for the back-off (1 s in these tests), says so in the
+/// waiting reason, and then grants the job to it again. A permanent refusal still excludes.
+#[tokio::test]
+async fn a_passing_refusal_waits_then_asks_the_same_device_again() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let j = submit(&c, "busy-device").await;
+    let v = wait_holder(&c, j.id).await;
+    assert_eq!(v.epoch.0, 1);
+    let full = json!({ "reason": "does not fit: cpu: requested 1000m > schedulable 0m", "retry_later": true });
+    assert_eq!(exec(&c, j.id, 1, "reject", full).await, 200);
+
+    let v = wait_group(&c, j.id, |v| {
+        v.waiting_reason
+            .as_deref()
+            .is_some_and(|w| w.contains("turned this job down a moment ago"))
+            || v.epoch.0 > 1
+    })
+    .await;
+    if v.epoch.0 == 1 {
+        assert_eq!(v.state, JobState::Pending);
+        assert!(
+            v.waiting_reason
+                .as_deref()
+                .unwrap()
+                .contains("does not fit"),
+            "the device's reason is shown: {:?}",
+            v.waiting_reason
+        );
+    }
+    let excluded: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT excluded_devices FROM jobs WHERE id = $1")
+            .bind(j.id.0)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(excluded.is_empty(), "a passing refusal does not exclude");
+
+    // After the back-off the same device gets the job again, under a new epoch.
+    let v = wait_group(&c, j.id, |v| v.epoch.0 == 2 && v.lease_holder.is_some()).await;
+    assert_eq!((v.epoch.0, v.lease_holder), (2, Some(c.device)));
+    let e = v.executions.iter().find(|e| e.epoch.0 == 1).unwrap();
+    assert_eq!(e.state, "REJECTED");
+
+    // A permanent refusal (an older agent sends no flag) excludes the device for good.
+    let never = json!({ "reason": "image not allowed by owner" });
+    assert_eq!(exec(&c, j.id, 2, "reject", never).await, 200);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let v = wait_group(&c, j.id, |v| {
+        v.waiting_reason
+            .as_deref()
+            .is_some_and(|w| w.contains("excluded after a previous rejection"))
+    })
+    .await;
+    assert_eq!(
+        (v.state, v.epoch.0, v.lease_holder),
+        (JobState::Pending, 2, None)
+    );
+    db.drop().await;
+}
+
+/// A device reports what its health admits: here only checkpointable jobs, as when its CPU
+/// temperature cannot be read. Placement keeps a plain job off it and says why, instead of
+/// granting work the device would refuse, and grants a checkpointable job.
+#[tokio::test]
+async fn placement_follows_what_a_devices_health_admits() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    heartbeat_custom(&c, vec![], |s| {
+        s.admission = Some(nc_core::health::AdmissionPolicy {
+            allow_new_work: true,
+            max_fraction_of_contribution: 0.5,
+            only_checkpointable: true,
+            max_new_job_minutes: None,
+            concurrency_reduction: 0,
+            blocked_gpus: vec![],
+        })
+    })
+    .await;
+
+    let plain = submit(&c, "plain").await;
+    let v = wait_group(&c, plain.id, |v| v.waiting_reason.is_some()).await;
+    assert_eq!((v.state, v.lease_holder), (JobState::Pending, None));
+    let why = v.waiting_reason.unwrap();
+    assert!(
+        why.contains("health admits only checkpointable jobs right now"),
+        "{why}"
+    );
+
+    let mut body = job_spec("checkpointed");
+    body["spec"]["checkpoint"]["adapter"] = json!("app_protocol");
+    body["spec"]["checkpoint"]["interval_seconds"] = json!(60);
+    let r = c
+        .http
+        .post(format!("{}/v1/rooms/{}/jobs", c.base, c.room))
+        .bearer_auth(&c.user)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let ck: JobView = r.json().await.unwrap();
+    let v = wait_holder(&c, ck.id).await;
+    assert_eq!(v.lease_holder, Some(c.device));
+    db.drop().await;
 }

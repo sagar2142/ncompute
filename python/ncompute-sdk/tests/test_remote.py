@@ -151,6 +151,8 @@ def test_a_failing_function_raises_with_its_log(agent):
         f(7)
     assert "failed" in str(e.value)
     assert any("bad input 7" in line for line in e.value.logs)
+    # The exception the function raised is in the message, not only in the log.
+    assert "ValueError: bad input 7" in str(e.value)
 
 
 def test_groups_are_chosen_by_name_or_id(tmp_path):
@@ -258,3 +260,19 @@ def test_a_wrong_token_is_refused(agent, tmp_path):
     with pytest.raises(AgentError) as e:
         Agent(wrong).groups()
     assert e.value.status == 401
+
+
+def test_the_raised_exception_is_found_in_the_log():
+    from ncompute.remoting import _raised
+
+    traceback = [
+        "[stdout] working",
+        "[stderr] Traceback (most recent call last):",
+        '[stderr]   File "/nc/in/main.py", line 11, in divide',
+        "[stderr]     return a / b",
+        "[stderr]            ~~^~~",
+        "[stderr] ZeroDivisionError: division by zero",
+    ]
+    assert _raised(traceback) == "ZeroDivisionError: division by zero"
+    assert _raised(["[stderr] Traceback (most recent call last):", "[stderr] KeyboardInterrupt"]) == "KeyboardInterrupt"
+    assert _raised(["[stderr] killed"]) is None, "no traceback: nothing to quote"
