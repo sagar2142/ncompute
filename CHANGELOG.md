@@ -5,6 +5,13 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ## [Unreleased]
 
+### Added
+- Automatic split: tick **Choose automatically** next to Partitions (or send `max_partitions` with no
+  `partitions`) and the group host picks how many partitions to run, from the computers free at that
+  moment and the job's expected time. It splits only when that is at least 20% faster than the best
+  single computer, says why on the job, and the editor's estimate shows the same choice before you
+  submit.
+
 ### Fixed
 - A computer is never given more work than it shares. Two placements at the same moment (a new job
   and the waiting ones) could each hand out the same free cores, so a computer sharing 8 cores got

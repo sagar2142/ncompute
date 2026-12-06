@@ -85,7 +85,9 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
   const chosen = choose ? only.filter(id => members.some(device => device.id === id)) : [];
   const [estimate, setEstimate] = useState(base.estimate.reference_runtime_s?.toString() ?? "");
   const [retries, setRetries] = useState(base.max_retries);
-  const [parts, setParts] = useState(base.plan ? 1 : (base.partitions ?? 1));
+  const [parts, setParts] = useState(base.plan ? 1 : (base.max_partitions ?? base.partitions ?? 1));
+  // Automatic split: `parts` is then the most partitions the group host may choose.
+  const [autoSplit, setAutoSplit] = useState(!base.plan && base.max_partitions != null);
   const [reduce, setReduce] = useState(base.reduce ?? false);
   const initialItems = original?.plan?.kind === "batch" ? original.plan.items : null;
   const [source, setSource] = useState<"images" | "csv">(initialItems?.[0]?.kind === "row" ? "csv" : "images");
@@ -243,6 +245,9 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
     try {
       if (overLimit) throw new Error("Reduce the selected inputs to the displayed limits.");
       if (choose && !chosen.length && mode !== "training") throw new Error("Choose at least one computer, or let any computer run the job.");
+      const auto = mode === "script" && autoSplit;
+      if (auto && estimate === "") throw new Error("Enter the expected time on one computer: an automatic split is chosen from it.");
+      if (auto && (parts < 2 || parts > 256)) throw new Error("Allow from 2 to 256 partitions.");
       let plan: JobPlan | null = null;
       let count = parts;
       let project: JobSpec["project"] = !folder && dataset ? { snapshot: dataset.id, entry: null }
@@ -270,7 +275,7 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
       }
       if (plan && new TextEncoder().encode(JSON.stringify(plan)).length > 128 * 1024) throw new Error("Reduce the batch or sweep settings to 128 KiB.");
       if (mode === "training" && dataset && entry) project = { snapshot: dataset.id, entry };
-      const partitioned = !!plan || count > 1;
+      const partitioned = !!plan || count > 1 || auto;
       // The editor's file replaces any runtime's script from the job being rerun.
       const otherFiles = Object.fromEntries(Object.entries(base.inline_files).filter(([path]) => !RUNTIMES.some(item => item.file === path)));
       const spec: JobSpec = {
@@ -280,7 +285,8 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
         placement: placementHints(),
         estimate: { ...base.estimate, class: estimateClass, reference_runtime_s: estimate === "" ? null : +estimate },
         mode: partitioned ? "DISTRIBUTED" : "AUTO",
-        max_retries: retries, partitions: partitioned ? count : null, reduce: !plan && count > 1 && reduce,
+        max_retries: retries, partitions: auto ? null : partitioned ? count : null, max_partitions: auto ? parts : null,
+        reduce: !plan && (count > 1 || auto) && reduce,
         inline_files: mode === "project" || (mode === "training" && project?.entry) ? base.inline_files : { ...otherFiles, [r.file]: script },
       };
       if (!spec.name || new TextEncoder().encode(spec.name).length > 120) throw new Error("Enter a job name of up to 120 UTF-8 bytes.");
@@ -318,14 +324,17 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
     : mode === "sweep" ? trialsSubset?.length ?? (() => { try { return sweepPlan(params).count; } catch { return 0; } })()
     : parts;
   const fanOut = Math.min(tasks, 256);
+  // The estimate of an automatic split needs the expected time; without it, show the usual one.
+  const splitAuto = mode === "script" && autoSplit && estimate !== "" && parts >= 2;
   const estimateSpec: JobSpec | null = mode === "training" || !Number.isFinite(cores) || cores <= 0 || memMiB < 32 ? null : {
     ...base, name: name.trim() || "Estimate", image, command, project: null, plan: null, collect_outputs: false, objects: [],
     inline_files: { [r.file]: "" },
     resources: { ...base.resources, cpu_millicores: Math.round(cores * 1000), memory_bytes: Math.round(memMiB * 2 ** 20), gpu: gpuResources() },
     placement: placementHints(),
     estimate: { ...base.estimate, class: estimateClass, reference_runtime_s: estimate === "" ? null : +estimate },
-    mode: fanOut >= 2 ? "DISTRIBUTED" : "AUTO",
-    partitions: fanOut >= 2 ? fanOut : null, reduce: false, max_retries: retries,
+    mode: fanOut >= 2 || splitAuto ? "DISTRIBUTED" : "AUTO",
+    partitions: splitAuto ? null : fanOut >= 2 ? fanOut : null, max_partitions: splitAuto ? parts : null,
+    reduce: splitAuto && reduce, max_retries: retries,
   };
   const k = kindOf(mode);
   const submitLabel = busy ? "Submitting…" : reading ? "Reading files…" : mode === "training" ? "Start training" : replay ? "Submit rerun" : fanOut >= 2 && mode !== "script" ? `Submit ${fanOut} runs` : "Submit job";
@@ -437,10 +446,17 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
                 <div className="grid grid-cols-2 gap-3">
                   <Field label="Retries"><input type="number" min={0} max={10} className={inputClass} value={retries} onChange={e => setRetries(+e.target.value)} required /></Field>
                   <Field label="Expected time (s)"><input type="number" min={1} className={inputClass} value={estimate} onChange={e => setEstimate(e.target.value)} placeholder="unknown" /></Field>
-                  {mode === "script" && <Field label="Partitions"><input type="number" min={1} max={256} className={inputClass} value={parts} onChange={e => setParts(+e.target.value)} required /></Field>}
-                  {mode === "script" && <label className={cx("flex items-end gap-2 pb-2 text-xs", parts < 2 ? "text-ink-3" : "text-ink")}>
-                    <input type="checkbox" className="size-4 accent-[var(--accent)]" checked={reduce && parts > 1} onChange={e => setReduce(e.target.checked)} disabled={parts < 2} /> Reduce stage
-                  </label>}
+                  {mode === "script" && <Field label={autoSplit ? "Up to (partitions)" : "Partitions"} hint={autoSplit ? "The group host picks how many when you submit, from the computers free then and the expected time." : undefined}>
+                    <input type="number" min={autoSplit ? 2 : 1} max={256} className={inputClass} value={parts} onChange={e => setParts(+e.target.value)} required />
+                  </Field>}
+                  {mode === "script" && <div className="flex flex-col justify-end gap-2 pb-2 text-xs">
+                    <label className="flex items-center gap-2 text-ink">
+                      <input type="checkbox" className="size-4 accent-[var(--accent)]" checked={autoSplit} onChange={e => { setAutoSplit(e.target.checked); if (e.target.checked && parts < 2) setParts(8); }} /> Choose automatically
+                    </label>
+                    <label className={cx("flex items-center gap-2", parts < 2 && !autoSplit ? "text-ink-3" : "text-ink")}>
+                      <input type="checkbox" className="size-4 accent-[var(--accent)]" checked={reduce && (parts > 1 || autoSplit)} onChange={e => setReduce(e.target.checked)} disabled={parts < 2 && !autoSplit} /> Reduce stage
+                    </label>
+                  </div>}
                 </div>
                 {usesCuda && mode !== "training" && <Field label="Checkpoints" hint="Resume on another computer from the last saved training state.">
                   <select className={inputClass} value={checkpoint} onChange={e => setCheckpoint(e.target.value as JobSpec["checkpoint"]["adapter"])}>

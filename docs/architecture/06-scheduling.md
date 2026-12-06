@@ -117,9 +117,19 @@ with its reason and the top three candidates with every score term, and it is st
   > all succeed the group's result is the ordered list of partition results, or, with `reduce`,
   > the result of a reduce job that gets them as `/nc/in/partials.json`. A partition that fails
   > for good fails the group and cancels the rest (`services/nc-control-plane/src/groups.rs`).
-  > Not implemented: choosing `k` automatically from `ECT_k`, and data-parallel training. The
-  > latter needs workers to exchange tensors every step, which requires network between
-  > sandboxes; workloads are isolated from each other by design (ADR-0015).
+  > **Automatic `k`** (`max_partitions`, `nc-scheduler/src/split.rs`): a DISTRIBUTED job may
+  > leave `partitions` out and give `max_partitions` and its expected time
+  > (`reference_runtime_s`). At submission the control plane evaluates `k = 2..=max`: each of
+  > the k equal parts goes to the eligible computer where it would finish first, given that
+  > computer's queueing, transfer and startup terms, its measured speed and how many parts its
+  > free capacity runs at once (later parts queue behind earlier ones). `ECT_k` is the last
+  > finish plus 0.5 s per partition (each is a job of its own) and the reduce stage's startup.
+  > The lowest `ECT_k` is taken only if it is under `0.8 × ECT_1` (the best single computer);
+  > otherwise the job runs as one partition. With no computer free it splits one per computer
+  > in the group. The choice is stored in the job (`partitions`) and as the group's decision.
+  > Not implemented: data-parallel training. It needs workers to exchange tensors every
+  > step, which requires network between sandboxes; workloads are isolated from each other by
+  > design (ADR-0015).
 - `MIGRATABLE`: a flag, not a placement. It means the job has a checkpoint adapter, which
   qualifies it for WARM devices and for rebalancing.
 
