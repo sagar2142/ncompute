@@ -5,7 +5,7 @@
 // than timing out, and the result stays bitwise identical to an uninterrupted run.
 //   node tests/e2e/14-cp-restart-migration.mjs <digest,loss>     (reference from 05)
 import { readFileSync } from "node:fs";
-import { A_DIR, agent, B_DIR, B_NAME, controlPlane, follow, sleep, spec } from "./agent.mjs";
+import { A_DIR, agent, B_DIR, B_NAME, controlPlane, follow, sleep, spec, sharedCores } from "./agent.mjs";
 
 const REF = process.argv[2]?.split(",");
 if (!REF) throw new Error("usage: 14-cp-restart-migration.mjs <digest,loss>");
@@ -19,7 +19,7 @@ for (const api of [A, B]) {
   await api.put("/v1/sharing", {
     ...p,
     enabled: true,
-    cpu: { max_cores: 4, max_utilization_pct: 100 },
+    cpu: { max_cores: await sharedCores(api), max_utilization_pct: 100 },
     memory: { max_bytes: 4 * 2 ** 30 },
     storage: { max_bytes: 4 * 2 ** 30 },
     power: { allow_on_battery: true, min_battery_pct: 40 },
@@ -43,6 +43,7 @@ const done = await follow(A, job.id, {
       await A.post(`/v1/jobs/${j.id}/migrate`, { dest_device: bId, reason: "e2e: control-plane restart" });
       await sleep(2000);
       controlPlane.stop();
+      await controlPlane.waitDown(A);
       console.log("  control plane killed mid-migration");
       await sleep(4000);
       controlPlane.start();

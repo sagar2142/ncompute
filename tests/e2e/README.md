@@ -21,7 +21,7 @@ node tests\e2e\run-all.mjs                        # all scenarios, or one: node 
 ```
 
 `e2e-up` builds the binaries, creates a fresh `nc_e2e` database, starts the control plane (15 s leases, 5 s
-grace) and agents A (`agent-a`, fault injection enabled) and B (`agent-b`) under `C:\dev\ncompute-e2e`
+grace) and agents A (`agent-a`) and B (`agent-b`), both with fault injection enabled, under `C:\dev\ncompute-e2e`
 (`/tmp/ncompute-e2e`), then runs `00-setup.mjs`: one account each, a room `e2e` with both devices shared.
 `run-all.mjs` passes the reference result of `05` to the scenarios that compare against it, restarts the
 control plane with rebalancer flags for `10`, and prints a summary (`NC_E2E_ONLY=05,13`, `NC_E2E_SKIP=10`).
@@ -36,7 +36,7 @@ The same runs nightly in CI (`.github/workflows/nightly-e2e.yml`).
 | `05-migration.mjs` | PyTorch run migrated mid-training; **bitwise identical** to an uninterrupted reference |
 | `06-migration-ondemand.mjs <digest,loss>` | same, with `replicas: 1` so the transfer happens during the migration |
 | `07-failure-recovery-from-checkpoint.mjs <digest,loss>` | worker killed; resume from the checkpoint replica |
-| `08-failover-fresh-device.mjs <digest,loss>` | dead device is not re-granted; resume from replica (needs agent C, `NC_E2E_C_DIR`) |
+| `08-failover-fresh-device.mjs <digest,loss>` | a fresh device C (started by the scenario, its own account, invited into the room) runs a training job and dies: it is not re-granted the job, which resumes from a replica on A or B; C then leaves the room |
 | `09-migration-rollback.mjs <digest,loss>` | destination refuses mid-migration → rollback, no progress lost |
 | `10-auto-migration.mjs [<digest,loss>]` | SIMULATED sustained CPU throttling on A → the **rebalancer** migrates the job to B unasked; bitwise identical. Needs the control plane started with `--rebalance-interval-s 3 --throttle-sustain-s 15 --migration-budget-min-per-hour 10` (the default budget, 1 per hour for a single running job, holds a second run within the hour: "hourly automatic-migration budget used up") and agent A with `--enable-fault-injection` |
 | `11-drain.mjs <digest,loss> [a or b]` | a) owner revocation on A with no periodic checkpoints → final checkpoint in the 10 s window, resumes on B from it (not zero); b) SIMULATED CRITICAL on A → final checkpoint (last one measured < 5 s), resumes later than the periodic checkpoint. Both bitwise identical. Agent A needs `--enable-fault-injection` |
@@ -51,7 +51,10 @@ The same runs nightly in CI (`.github/workflows/nightly-e2e.yml`).
 
 Environment overrides: `NC_E2E_ROOT`, `NC_E2E_A_DIR`, `NC_E2E_B_DIR`, `NC_E2E_C_DIR`, `NC_E2E_B_NAME` (device
 name of B, default `agent-b`), `NC_E2E_CP_BIN`, `NC_E2E_CP_LOG`, `NC_E2E_CP_ARGS` (add `--tls-dir <dir>` for an
-HTTPS control plane), `NC_DATABASE_URL`. B can run on the Ncompute engine (`nc-agent --engine ncompute`, see
+HTTPS control plane), `NC_DATABASE_URL`, `NC_E2E_SCENARIO_TIMEOUT_S` (default 1200: a scenario still
+running after that is stopped and counted as failed), `NC_E2E_STEADY_CPU_C` (a machine without CPU thermal
+sensors, such as a CI VM: the test agents report this steady temperature, labelled SIMULATED, because an
+agent that cannot read its CPU's heat takes only checkpointable or short work; the nightly sets 55). B can run on the Ncompute engine (`nc-agent --engine ncompute`, see
 `docs/benchmarks/engine.md`). Scenario `10` needs both agents HEALTHY: a laptop on battery
 reports power WARM, so run it plugged in (or skip it).
 

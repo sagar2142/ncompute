@@ -1,6 +1,6 @@
 # Start an isolated system-test environment on this machine: a fresh database, the control
 # plane, and agents A and B with their own data directories (never the real agent's).
-# Agent A has fault injection enabled (test-only telemetry overrides). Then run
+# Both agents have fault injection enabled (test-only telemetry overrides). Then run
 # tests/e2e/00-setup.mjs. Then run the scenarios: node tests/e2e/run-all.mjs (or one by one).
 # Linux/macOS: scripts/e2e-up.sh.
 #
@@ -42,7 +42,7 @@ $fi = @()
 if (-not $NoFaultInjection) { $fi = @("--enable-fault-injection") }
 foreach ($a in @(@{ n = "a"; port = 47612; quic = 47622 }, @{ n = "b"; port = 47613; quic = 47623 })) {
     $args = @("--data-dir", "$Root\agent-$($a.n)", "--api-port", "$($a.port)", "--quic-bind", "127.0.0.1:$($a.quic)",
-              "--device-name", "agent-$($a.n)") + $(if ($a.n -eq "a") { $fi } else { @() })
+              "--device-name", "agent-$($a.n)") + $fi
     Start-Process -FilePath "$repo\target\debug\nc-agent.exe" -ArgumentList $args -WindowStyle Hidden `
         -RedirectStandardOutput "$Root\logs\agent-$($a.n).log" -RedirectStandardError "$Root\logs\agent-$($a.n).err.log"
 }
