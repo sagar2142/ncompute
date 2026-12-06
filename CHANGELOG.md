@@ -5,6 +5,8 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-06
+
 ### Added
 - The device key lives in the computer's security chip (TPM) on Windows when one is ready. It
   cannot be copied off the computer, even by a program running as you. A key kept by an older
