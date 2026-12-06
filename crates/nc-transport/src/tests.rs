@@ -11,6 +11,10 @@ struct Node {
 fn node(name: &str) -> Node {
     let dir = tempfile::tempdir().unwrap();
     let id = Arc::new(DeviceIdentity::load_or_create(dir.path(), name).unwrap());
+    node_with(id, dir)
+}
+
+fn node_with(id: Arc<DeviceIdentity>, dir: tempfile::TempDir) -> Node {
     let device_id = DeviceId::new();
     let fp = id.fingerprint();
     let fabric = Fabric::bind(id, device_id, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
@@ -101,6 +105,42 @@ async fn pinned_mutual_tls_connect_ping_and_heartbeats() {
         .stats;
     assert!(s.samples >= 2, "heartbeat RTT samples: {}", s.samples);
     assert!(s.quic_rtt_ms.is_some());
+}
+
+/// Two agents whose device keys are in the TPM (where this machine has one) complete the
+/// pinned mutual-TLS handshake: rustls signs through the identity, never reading the key.
+#[tokio::test]
+async fn devices_with_keys_in_the_tpm_connect() {
+    let device = |name: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let id = DeviceIdentity::load_or_create_device(dir.path(), name).unwrap();
+        eprintln!("{name}: key storage {}", id.key_storage());
+        node_with(Arc::new(id), dir)
+    };
+    let (a, b) = (device("tpm-a"), device("tpm-b"));
+    let cleanup = |n: &Node| {
+        #[cfg(windows)]
+        let _ = DeviceIdentity::delete_tpm_key(n._dir.path());
+        #[cfg(not(windows))]
+        let _ = n;
+    };
+    let (a, b) = if a.info.device_id < b.info.device_id {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    a.fabric.set_peers(std::slice::from_ref(&b.info));
+    b.fabric.set_peers(std::slice::from_ref(&a.info));
+    a.fabric.spawn_accept(Arc::new(RefuseHandler));
+    b.fabric.spawn_accept(Arc::new(RefuseHandler));
+    let r = async {
+        a.fabric.connect(&b.info).await?;
+        a.fabric.ping(b.info.device_id).await
+    }
+    .await;
+    cleanup(&a);
+    cleanup(&b);
+    r.unwrap();
 }
 
 #[tokio::test]
@@ -480,7 +520,7 @@ fn key_exchange_is_post_quantum_hybrid_with_a_classical_fallback() {
     let old_server = {
         let cert = rustls::pki_types::CertificateDer::from(cp.cert_der().to_vec());
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cp.key_pkcs8_der().to_vec()),
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cp.key_pkcs8_der().unwrap().to_vec()),
         );
         rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),

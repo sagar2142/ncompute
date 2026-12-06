@@ -5,12 +5,13 @@
 //! signatures are still verified cryptographically against the presented certificate.
 
 use nc_core::DeviceId;
-use nc_identity::{DeviceIdentity, Fingerprint, spki_of_cert};
+use nc_identity::{DeviceIdentity, Fingerprint, KeySigner, spki_of_cert};
 use parking_lot::RwLock;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls13_signature};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -157,11 +158,66 @@ impl ClientCertVerifier for PinnedClients {
     }
 }
 
-fn chain(id: &DeviceIdentity) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
-    (
+/// The device's certificate with a signer that asks the identity to sign: the private key
+/// may be in the TPM, where rustls cannot read it. TLS 1.3 with a P-256 key signs with
+/// ecdsa_secp256r1_sha256 (DER), which is what the identity produces.
+fn certified(id: &DeviceIdentity) -> Arc<CertifiedKey> {
+    Arc::new(CertifiedKey::new(
         vec![CertificateDer::from(id.cert_der().to_vec())],
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(id.key_pkcs8_der().to_vec())),
-    )
+        Arc::new(DeviceKey(id.signer())),
+    ))
+}
+
+#[derive(Debug)]
+struct DeviceKey(KeySigner);
+
+impl rustls::sign::SigningKey for DeviceKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn rustls::sign::Signer>> {
+        offered
+            .contains(&SignatureScheme::ECDSA_NISTP256_SHA256)
+            .then(|| Box::new(DeviceSigner(self.0.clone())) as Box<dyn rustls::sign::Signer>)
+    }
+
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        rustls::SignatureAlgorithm::ECDSA
+    }
+}
+
+#[derive(Debug)]
+struct DeviceSigner(KeySigner);
+
+impl rustls::sign::Signer for DeviceSigner {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
+        self.0
+            .sign(message)
+            .map_err(|e| Error::General(format!("device key: {e}")))
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme::ECDSA_NISTP256_SHA256
+    }
+}
+
+/// Always the device's own certificate, on both sides of a handshake.
+#[derive(Debug)]
+struct OwnCert(Arc<CertifiedKey>);
+
+impl rustls::server::ResolvesServerCert for OwnCert {
+    fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
+impl rustls::client::ResolvesClientCert for OwnCert {
+    fn resolve(&self, _: &[&[u8]], schemes: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        schemes
+            .contains(&SignatureScheme::ECDSA_NISTP256_SHA256)
+            .then(|| self.0.clone())
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
 }
 
 pub(crate) fn server_config(
@@ -169,11 +225,10 @@ pub(crate) fn server_config(
     pins: PinSet,
 ) -> Result<rustls::ServerConfig, Error> {
     let p = provider();
-    let (certs, key) = chain(id);
     let mut cfg = rustls::ServerConfig::builder_with_provider(p.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(Arc::new(PinnedClients { pins, provider: p }))
-        .with_single_cert(certs, key)?;
+        .with_cert_resolver(Arc::new(OwnCert(certified(id))));
     cfg.alpn_protocols = vec![nc_proto::ALPN.to_vec()];
     Ok(cfg)
 }
@@ -183,7 +238,6 @@ pub(crate) fn client_config(
     expected: Fingerprint,
 ) -> Result<rustls::ClientConfig, Error> {
     let p = provider();
-    let (certs, key) = chain(id);
     let mut cfg = rustls::ClientConfig::builder_with_provider(p.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
@@ -191,7 +245,7 @@ pub(crate) fn client_config(
             expected,
             provider: p,
         }))
-        .with_client_auth_cert(certs, key)?;
+        .with_client_cert_resolver(Arc::new(OwnCert(certified(id))));
     cfg.alpn_protocols = vec![nc_proto::ALPN.to_vec()];
     Ok(cfg)
 }
@@ -227,11 +281,10 @@ fn https_client_with_verifier(pin: &[u8]) -> rustls::ClientConfig {
 
 /// HTTPS server side for such a control plane: its own key and self-signed certificate.
 pub fn https_server_config(id: &DeviceIdentity) -> Result<rustls::ServerConfig, Error> {
-    let (certs, key) = chain(id);
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+        .with_cert_resolver(Arc::new(OwnCert(certified(id))));
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(cfg)
 }

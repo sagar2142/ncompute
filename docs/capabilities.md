@@ -62,7 +62,7 @@ Legend: ✅ implemented · 🧪 experimental · ⏳ planned · ❌ not supported
 | Device revocation (tokens invalidated immediately) | ✅ |
 | Compute rooms, invites, roles, owner-only device sharing | ✅ |
 | Hash-chained, append-only audit log + verification endpoint | ✅ |
-| Device key protected at rest | ✅ Windows: DPAPI (current user, app entropy), plaintext keys of older builds migrated and scrubbed; Linux: file mode 0600. TPM-backed keys ⏳ |
+| Device key protected at rest | ✅ Windows: in the TPM when one is ready (Platform Crypto Provider, non-exportable; a DPAPI key of an older build is imported once, keeping its fingerprint, and the file copy is destroyed), otherwise DPAPI (current user, app entropy); plaintext keys of older builds migrated and scrubbed; Linux: file mode 0600. Verified on an Intel PTT TPM 2.0: new keys, migration, and a pinned mutual-TLS handshake between two TPM-held keys. A group host's key stays on DPAPI (a backup host must be able to take it over) |
 | Session token protected at rest | ✅ Windows: DPAPI-sealed in the agent database (threat T10) |
 | Peer key trust independent of the control plane | ✅ keys pinned on first use per device ID; a changed key is refused with a critical alert; owners verify safety codes out of band; strict mode connects only verified peers |
 

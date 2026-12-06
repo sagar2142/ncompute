@@ -5,6 +5,20 @@ import { ago, fingerprint } from "../lib/format";
 import { useAgent, usePoll } from "../lib/store";
 import type { PeerTrust } from "../lib/types";
 
+/** Where the device key is kept, in plain words. */
+export function keyProtection(storage: string | undefined): string {
+  switch (storage) {
+    case "tpm":
+      return "Security chip (TPM): cannot be copied off this computer";
+    case "dpapi":
+      return "Encrypted for your Windows account";
+    case "file":
+      return "File readable only by you";
+    default:
+      return "Unknown (older Ncompute)";
+  }
+}
+
 const STATUS: Record<PeerTrust["status"], string> = {
   verified: "Verified",
   first_use: "Pinned on first use (not compared)",
@@ -96,6 +110,7 @@ export function Security() {
                 ["Device name", status.device_name],
                 ["Device ID", status.device_id ?? "not registered"],
                 ["Key fingerprint", <span className="font-mono text-xs" title={status.fingerprint}>{fingerprint(status.fingerprint)}…</span>],
+                ["Key protection", keyProtection(status.key_storage)],
                 ["Agent", `v${status.agent_version} · protocol ${status.protocol_version}`],
                 ["Fault injection", status.fault_injection_enabled ? "ENABLED (test mode)" : "disabled"],
               ]}
@@ -104,7 +119,7 @@ export function Security() {
             <Empty title="Agent not reachable" />
           )}
           <p className="mt-3 text-[11px] text-ink-3">
-            The ECDSA P-256 key never leaves this computer. Other devices verify this fingerprint on every encrypted connection.
+            The ECDSA P-256 key never leaves this computer{status?.key_storage === "tpm" ? ", and is held by its security chip (TPM), which does not hand it out" : ""}. Other devices verify this fingerprint on every encrypted connection.
           </p>
         </Card>
         <Card title="Account and group host">

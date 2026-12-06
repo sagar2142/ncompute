@@ -128,10 +128,13 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(data_dir = %data_dir.display(), version = env!("CARGO_PKG_VERSION"), "starting nc-agent");
 
     let identity = Arc::new(
-        nc_identity::DeviceIdentity::load_or_create(&data_dir.join("identity"), &cfg.device_name)
-            .context("device identity")?,
+        nc_identity::DeviceIdentity::load_or_create_device(
+            &data_dir.join("identity"),
+            &cfg.device_name,
+        )
+        .context("device identity")?,
     );
-    tracing::info!(fingerprint = %identity.fingerprint(), "device identity loaded");
+    tracing::info!(fingerprint = %identity.fingerprint(), key = %identity.key_storage(), "device identity loaded");
 
     let db = db::Db::open(&data_dir).await?;
     let host = host::Host::new(data_dir.join("host"), cli.host_postgres_bin, &db).await?;
