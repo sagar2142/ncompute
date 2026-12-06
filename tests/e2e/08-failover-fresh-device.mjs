@@ -3,14 +3,15 @@
 // replicated checkpoint, and finish bitwise identical.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { agent, A_DIR, follow, sleep, spec, killPid, C_DIR, sharedCores, signIn, startAgent } from "./agent.mjs";
+import { agent, A_DIR, follow, freePorts, sleep, spec, killPid, C_DIR, sharedCores, signIn, startAgent } from "./agent.mjs";
 
 const REF = process.argv[2].split(",");
 const A = agent(A_DIR);
 const room = (await A.get("/v1/rooms"))[0];
 
 // C joins: started here, its own account, invited into the room, shared with test limits.
-await startAgent({ dir: C_DIR, name: "agent-c", apiPort: 47614, quicPort: 47624 });
+const ports = await freePorts();
+await startAgent({ dir: C_DIR, name: "agent-c", apiPort: ports.api, quicPort: ports.quic });
 const C = agent(C_DIR);
 console.log(`agent-c: ${await signIn(C, "owner-c@e2e.test")}`);
 if (!(await C.get("/v1/rooms")).some((r) => r.id === room.id)) {
@@ -27,14 +28,29 @@ for (const t0 = Date.now(); !cId; await sleep(1000)) {
 }
 
 const script = readFileSync(new URL("./train.py", import.meta.url), "utf8");
-// C submits it: its own job runs on it (local, nothing to transfer), as a job on A would run
-// on A. After C dies, the group places it elsewhere; A follows it as a member of the room.
-const job = await C.post(`/v1/rooms/${room.id}/jobs`, spec("train-failover-c", script, {
+const trainSpec = spec("train-failover-c", script, {
   image: "ncompute/worker-pytorch:2.5-cpu",
   resources: { cpu_millicores: 1000, memory_bytes: 1024 * 2 ** 20, storage_bytes: 0, gpu: null },
   checkpoint: { adapter: "pytorch", interval_seconds: 5, replicas: 2 },
   placement: { prefer_device: cId, avoid_devices: [], pin_device: null },
-}));
+});
+
+// A device that just joined is placed only once its health and sharing reached the group:
+// ask for a dry-run placement (as C) until C would be chosen, and say why if it never is.
+for (const t0 = Date.now(); ; await sleep(2000)) {
+  const { decision } = await C.post(`/v1/rooms/${room.id}/jobs/estimate`, trainSpec);
+  if (decision.chosen === cId) break;
+  if (Date.now() - t0 > 90000) {
+    const c = decision.candidates.find((x) => x.device_id === cId);
+    console.log(`NOT EXERCISED: agent-c was never chosen (${c ? c.rejections.join("; ") || "eligible, scored lower" : "not a candidate"})`);
+    process.exit(1);
+  }
+}
+
+// C submits it: its own job runs on it (local, nothing to transfer), as a job on A would run
+// on A. After C dies, the group places it elsewhere; A follows it as a member of the room.
+const job = await C.post(`/v1/rooms/${room.id}/jobs`, trainSpec);
+
 let killedAt = null;
 const done = await follow(A, job.id, {
   timeoutMs: 400000,
