@@ -126,6 +126,24 @@ struct Granted {
     jobs: u32,
 }
 
+/// Serializes everything that hands out device capacity (lease grants, migration
+/// destinations) until the transaction ends. Without it, two placements running at once (the
+/// submit request and the background loop) each count only the other's *committed* grants
+/// and can give one device more work than it shares; the device then refuses the extra job.
+/// Take it after locking the job's row and before any audit append (lock order: job row →
+/// capacity → audit).
+const CAPACITY_LOCK_KEY: i64 = 0x006e_6363_6170_6163; // "nccapac" in ASCII
+
+pub(crate) async fn lock_capacity(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(CAPACITY_LOCK_KEY)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+}
+
 /// Try to place one PENDING/LOST job. Grants a lease when a device is eligible.
 pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<DeviceId>> {
     let mut tx = s.pool.begin().await?;
@@ -176,7 +194,26 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
         Some(d) => Some(d),
         None => crate::objects::data_source(&objects),
     };
-    let candidates = load_candidates(&mut tx, s, room, &spec, data.as_ref()).await?;
+    lock_capacity(&mut tx).await?;
+    let mut candidates = load_candidates(&mut tx, s, room, &spec, data.as_ref()).await?;
+    // Devices that turned this job down a moment ago for a passing reason wait out their
+    // back-off; then they are asked again (their heartbeats meanwhile show the real state).
+    for r in sqlx::query(
+        "SELECT device_id, reason, ceil(extract(epoch FROM until - now()))::bigint
+         FROM job_declines WHERE job_id = $1 AND until > now()",
+    )
+    .bind(job.0)
+    .fetch_all(&mut *tx)
+    .await?
+    {
+        let (device, reason, left): (uuid::Uuid, String, i64) = (r.get(0), r.get(1), r.get(2));
+        if let Some(c) = candidates.iter_mut().find(|c| c.device_id.0 == device) {
+            c.declined = Some(format!(
+                "turned this job down a moment ago ({reason}); asking again in {} s",
+                left.max(1)
+            ));
+        }
+    }
     let t0 = std::time::Instant::now();
     let decision = place(
         &JobRequest {
@@ -488,6 +525,8 @@ pub(crate) async fn load_candidates(
                 .get(&id)
                 .filter(|at| last_seen.is_none_or(|seen| seen <= **at))
                 .map(|_| "suspected failed: lost a lease and not heard from since".to_string()),
+            declined: None,
+            admission: summary.admission.clone(),
             active_jobs: g.jobs,
             local_time: (now + Duration::minutes(i64::from(summary.utc_offset_minutes)))
                 .naive_utc(),

@@ -131,6 +131,18 @@ pub struct AdmissionPolicy {
 }
 
 impl AdmissionPolicy {
+    /// Under `only_checkpointable`, whether `spec` is still admitted: it can move (a migratable
+    /// checkpoint adapter) or is expected to finish within `max_new_job_minutes`. The agent
+    /// applies this to a grant, and placement to the policy the agent reports, so they agree.
+    pub fn admits_job(&self, spec: &crate::job::JobSpec) -> bool {
+        !self.only_checkpointable
+            || spec.checkpoint.adapter.is_migratable()
+            || matches!(
+                (self.max_new_job_minutes, spec.estimate.reference_runtime_s),
+                (Some(max), Some(est)) if est <= u64::from(max) * 60
+            )
+    }
+
     pub fn closed() -> Self {
         Self {
             allow_new_work: false,

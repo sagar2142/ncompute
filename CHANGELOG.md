@@ -11,6 +11,30 @@ versioning: SemVer (pre-1.0, minor bumps may break).
   version moves into the TPM once, so the computer keeps its identity in its groups. Without a
   TPM the key stays encrypted for your Windows account, as before. Security → Device identity
   shows where the key is kept.
+- Automatic split: tick **Choose automatically** next to Partitions (or send `max_partitions` with no
+  `partitions`) and the group host picks how many partitions to run, from the computers free at that
+  moment and the job's expected time. It splits only when that is at least 20% faster than the best
+  single computer, says why on the job, and the editor's estimate shows the same choice before you
+  submit.
+
+### Fixed
+- A computer is never given more work than it shares. Two placements at the same moment (a new job
+  and the waiting ones) could each hand out the same free cores, so a computer sharing 8 cores got
+  up to 12 one-core partitions and refused the extras.
+- A computer that is only busy for now (no room left, its owner using it, its health, sharing
+  paused, the app closing, an emergency stop) is asked again about 10 seconds later instead of
+  being left out of that job for good. A job limited to one computer, or a group with one sharing
+  computer, no longer waits forever after such a refusal. The job's waiting reason says so.
+- A granted job could start twice on the same computer, in the same folder, when two checks for
+  new work arrived before it had started.
+- A computer that cannot read its processor temperature (common in virtual machines) takes only
+  jobs that save checkpoints, but the group kept offering it other jobs, which it turned down
+  every time. Computers now report what their health admits, and the group offers them only
+  that. The waiting reason says why ("cannot read its processor temperature").
+
+### Changed
+- `@ncompute.remote`: a failed call's `RemoteError` names the exception the function raised
+  ("ZeroDivisionError: division by zero"), not only the exit code.
 
 ## [0.4.0] — 2026-12-04
 

@@ -10,30 +10,32 @@
 // A scenario fails if it exits non-zero or prints a failure marker (MISMATCH, FAILED, ...).
 // 02–04 are observational (they print timings); they fail only by throwing.
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { agent, A_DIR, B_REMOTE, C_DIR, controlPlane } from "./agent.mjs";
+import { agent, A_DIR, B_DIR, B_REMOTE, controlPlane, holdSteady, restartB } from "./agent.mjs";
 
 const REBALANCER = "--rebalance-interval-s 3 --throttle-sustain-s 15 --migration-budget-min-per-hour 10";
 const BASE_CP_ARGS = process.env.NC_E2E_CP_ARGS ?? "--lease-ttl-s 15 --lease-grace-s 5";
 const SCENARIOS = [
   { file: "01-remote-run.mjs" },
+  // Before 02 and 07 restart agent B: a holder answers a peer's link probe once per 15 min, so
+  // a restarted B could not measure its link to A again within this scenario's 60 s.
+  { file: "12-links.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
   { file: "02-device-failure.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
   { file: "03-revocation-cancel-pressure.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
   { file: "04-control-plane-outage.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
   { file: "05-migration.mjs" },
   { file: "06-migration-ondemand.mjs", ref: true },
   { file: "07-failure-recovery-from-checkpoint.mjs", ref: true , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
-  { file: "08-failover-fresh-device.mjs", ref: true, needs: () => existsSync(C_DIR) || "agent C not running" },
+  { file: "08-failover-fresh-device.mjs", ref: true },
   { file: "09-migration-rollback.mjs", ref: true , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
   { file: "10-auto-migration.mjs", ref: true, cpArgs: `${BASE_CP_ARGS} ${REBALANCER}` },
   { file: "11-drain.mjs", ref: true },
-  { file: "12-links.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
   { file: "13-partition.mjs" , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
   { file: "14-cp-restart-migration.mjs", ref: true },
   { file: "15-distributed-map.mjs" },
   { file: "16-gpu-migration.mjs", needs: () => process.env.NC_E2E_GPU === "1" || "set NC_E2E_GPU=1 (needs an NVIDIA GPU and the CUDA image)" },
   { file: "17-objects.mjs" },
+  { file: "18-workspace-jobs.mjs" },
 ];
 const FAILURE = /MISMATCH|unexpected outcome|did not resume|dead device was re-granted|NOT VERIFIED|NOT EXERCISED|NOT automatic|^FAILED/m;
 
@@ -45,12 +47,30 @@ const selected = SCENARIOS.filter((s) => {
   return (only.length === 0 || only.includes(n)) && !skip.includes(n);
 });
 
+/**
+ * Scenarios 02 and 07 kill agent B on purpose (and one that fails may leave it down): start it
+ * again before the next scenario, which expects both agents.
+ */
+async function ensureB() {
+  if (B_REMOTE) return;
+  try {
+    await agent(B_DIR).get("/v1/status");
+  } catch {
+    console.log("agent B is down (a scenario stopped it): starting it again");
+    await restartB();
+  }
+}
+
 async function restartControlPlane(args) {
   controlPlane.stop();
+  await controlPlane.waitDown(agent(A_DIR));
   controlPlane.args = args.split(" ").filter(Boolean);
   controlPlane.start();
   await controlPlane.waitUp(agent(A_DIR));
 }
+
+/** A scenario that waits on something that never happens is stopped, so the rest still run. */
+const SCENARIO_TIMEOUT_S = Number(process.env.NC_E2E_SCENARIO_TIMEOUT_S ?? 1200);
 
 function run(file, args, env) {
   return new Promise((resolve) => {
@@ -65,7 +85,16 @@ function run(file, args, env) {
     };
     child.stdout.on("data", tee);
     child.stderr.on("data", tee);
-    child.on("close", (code) => resolve({ code, out }));
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      tee(`FAILED: no result after ${SCENARIO_TIMEOUT_S} s (NC_E2E_SCENARIO_TIMEOUT_S); stopped\n`);
+      child.kill("SIGKILL");
+    }, SCENARIO_TIMEOUT_S * 1000);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code: timedOut ? "timeout" : code, out });
+    });
   });
 }
 
@@ -83,6 +112,11 @@ for (const s of selected) {
     results.push({ file: s.file, verdict: "skipped", why: "no reference result (run 05 first or set NC_E2E_REF)" });
     continue;
   }
+  await ensureB();
+  // A scenario's injected fault is cleared by the scenario itself, but one that failed or was
+  // stopped may leave it: go back to the steady reading (NC_E2E_STEADY_CPU_C) between scenarios.
+  await holdSteady(agent(A_DIR));
+  if (!B_REMOTE) await holdSteady(agent(B_DIR));
   if (s.cpArgs) await restartControlPlane(s.cpArgs);
   const { code, out } = await run(s.file, s.ref ? [ref] : [], s.cpArgs ? { NC_E2E_CP_ARGS: s.cpArgs } : {});
   if (s.cpArgs) await restartControlPlane(BASE_CP_ARGS);
@@ -94,7 +128,7 @@ for (const s of selected) {
     }
   }
   const failed = code !== 0 || FAILURE.test(out);
-  results.push({ file: s.file, verdict: failed ? "FAILED" : "passed", why: code !== 0 ? `exit ${code}` : "", s: (Date.now() - t0) / 1000 });
+  results.push({ file: s.file, verdict: failed ? "FAILED" : "passed", why: code === "timeout" ? `timed out after ${SCENARIO_TIMEOUT_S} s` : code !== 0 ? `exit ${code}` : "", s: (Date.now() - t0) / 1000 });
 }
 
 console.log("\n═══ summary");

@@ -6,7 +6,7 @@
 import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { A_DIR, agent, B_DIR, B_NAME, follow, killPid, sleep, spec } from "./agent.mjs";
+import { A_DIR, agent, B_DIR, B_NAME, follow, killPid, restartB, sleep, spec } from "./agent.mjs";
 
 const A = agent(A_DIR);
 const room = (await A.get("/v1/rooms"))[0];
@@ -61,3 +61,7 @@ console.log(overlap ? "VIOLATION: two executions ran concurrently" : "OK: execut
 console.log(bContainerExitAt && e2 && bContainerExitAt < new Date(e2.granted_at) ? "OK: orphan stopped BEFORE the new grant (fencing order holds)" : "CHECK fencing order");
 const lostLog = execSync(`docker logs nc-${job.id}-e1 2>&1`).toString().split("\n").filter((l) => l.includes("lease")).slice(-1);
 console.log("orphan's last words:", lostLog);
+
+// Bring B back for the scenarios after this one.
+const restarted = await restartB();
+console.log(`agent-b restarted (pid ${restarted})`);

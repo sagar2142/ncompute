@@ -188,7 +188,26 @@ class RemoteJob:
                 raise RemoteError("The job finished without a return value", self.id, logs)
             return result["value"]
         reason = job.get("error") or state.lower()
+        raised = _raised(logs)
+        if raised:
+            reason = f"{raised} ({reason})"
         raise RemoteError(f"The remote call {state.lower()}: {reason}", self.id, logs)
+
+
+_EXCEPTION = re.compile(r"[A-Za-z_][\w.]*(Error|Exception|Exit|Interrupt|Warning)(: .*)?|[A-Za-z_][\w.]*: .*")
+
+
+def _raised(logs: list[str]) -> str | None:
+    """The exception the function raised ("ZeroDivisionError: division by zero"): the last
+    line of the last Python traceback in the job's log, if the log shows one."""
+    lines = [line.removeprefix("[stderr] ").removeprefix("[stdout] ") for line in logs]
+    start = max((i for i, line in enumerate(lines) if line.startswith("Traceback (most recent call last)")), default=None)
+    if start is None:
+        return None
+    for line in reversed(lines[start + 1:]):
+        if line and not line[0].isspace() and _EXCEPTION.fullmatch(line):
+            return line[:300]
+    return None
 
 
 class RemoteFunction:

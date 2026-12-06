@@ -42,6 +42,8 @@ fn candidate(name: &str) -> Candidate {
         relative_speed: None,
         reliability: 1.0,
         suspect: None,
+        declined: None,
+        admission: None,
         active_jobs: 0,
         local_time: NaiveDate::from_ymd_opt(2026, 11, 23)
             .unwrap()
@@ -75,6 +77,7 @@ fn spec() -> JobSpec {
         inline_files: BTreeMap::new(),
         project: None,
         plan: None,
+        max_partitions: None,
         collect_outputs: false,
     }
 }
@@ -173,6 +176,61 @@ fn prefers_less_loaded_and_healthier_devices() {
     assert_eq!(
         place(&req(&short), std::slice::from_ref(&warm)).chosen,
         None
+    );
+}
+
+#[test]
+fn the_devices_own_admission_rule_decides_what_it_is_offered() {
+    // HEALTHY, but its CPU temperature cannot be read: the agent takes only checkpointable work
+    // and says so. Placement must not grant it a plain job it would only refuse.
+    let mut blind = candidate("blind");
+    blind.confidence = Confidence::None;
+    blind.admission = Some(nc_core::health::AdmissionPolicy {
+        allow_new_work: true,
+        max_fraction_of_contribution: 0.5,
+        only_checkpointable: true,
+        max_new_job_minutes: None,
+        concurrency_reduction: 0,
+        blocked_gpus: vec![],
+    });
+    let mut plain = spec();
+    plain.estimate.reference_runtime_s = Some(60);
+    let d = place(&req(&plain), std::slice::from_ref(&blind));
+    assert_eq!(d.chosen, None);
+    assert_eq!(
+        d.candidates[0].rejections,
+        vec!["health admits only checkpointable jobs right now".to_string()]
+    );
+    let mut ck = spec();
+    ck.checkpoint.adapter = CheckpointAdapterKind::Pytorch;
+    assert_eq!(
+        place(&req(&ck), std::slice::from_ref(&blind)).chosen,
+        Some(blind.device_id)
+    );
+
+    // A limit on minutes admits short plain jobs, and the reason names the limit.
+    blind.admission.as_mut().unwrap().max_new_job_minutes = Some(10);
+    assert_eq!(
+        place(&req(&plain), std::slice::from_ref(&blind)).chosen,
+        Some(blind.device_id)
+    );
+    plain.estimate.reference_runtime_s = Some(3600);
+    let d = place(&req(&plain), std::slice::from_ref(&blind));
+    assert_eq!(
+        d.candidates[0].rejections,
+        vec!["health admits only checkpointable or short (< 10 min) jobs right now".to_string()]
+    );
+
+    // A reported policy replaces the WARM fallback: this WARM device admits everything.
+    let mut warm = candidate("warm");
+    warm.health = HealthState::Warm;
+    warm.admission = Some(nc_core::health::AdmissionPolicy {
+        only_checkpointable: false,
+        ..blind.admission.clone().unwrap()
+    });
+    assert_eq!(
+        place(&req(&plain), std::slice::from_ref(&warm)).chosen,
+        Some(warm.device_id)
     );
 }
 
@@ -409,4 +467,68 @@ fn data_locality_and_measured_links_drive_transfer_time() {
     // Without the replica, the measured fast link beats the unmeasured device.
     let d = place(&r, &[unknown.clone(), fast.clone()]);
     assert_eq!(d.chosen, Some(fast.device_id));
+}
+
+/// One partition of an automatic split: `secs` is the whole job's time on one computer.
+fn auto_split_req(secs: u64) -> JobSpec {
+    let mut s = spec(); // 2 cores, 1 GiB: 4 at once on a candidate sharing 8 cores
+    s.estimate.reference_runtime_s = Some(secs);
+    s
+}
+
+#[test]
+fn a_long_job_splits_over_every_free_slot() {
+    let s = auto_split_req(120);
+    let cands = [candidate("a"), candidate("b")];
+    let c = choose_partitions(&req(&s), &cands, 8, true);
+    // 8 slots (4 per computer): 8 parts of 15 s instead of 120 s on one.
+    assert_eq!((c.partitions, c.computers), (8, 2), "{}", c.summary);
+    assert!(c.ect_s.unwrap() < SPLIT_MARGIN * c.ect_one_s.unwrap());
+    assert!(
+        c.summary
+            .starts_with("Split into 8 partitions over 2 computers"),
+        "{}",
+        c.summary
+    );
+}
+
+#[test]
+fn the_maximum_caps_the_split() {
+    let s = auto_split_req(1000);
+    let cands = [candidate("a"), candidate("b")];
+    assert_eq!(choose_partitions(&req(&s), &cands, 3, false).partitions, 3);
+}
+
+#[test]
+fn a_short_job_is_not_split() {
+    // 2 s of work: startup and per-partition costs eat any gain.
+    let s = auto_split_req(2);
+    let c = choose_partitions(&req(&s), &[candidate("a"), candidate("b")], 8, false);
+    assert_eq!(c.partitions, 1, "{}", c.summary);
+    assert!(c.summary.starts_with("Not split"), "{}", c.summary);
+}
+
+#[test]
+fn a_fast_computer_alone_beats_a_split_with_a_slow_one() {
+    let s = auto_split_req(120);
+    let mut fast = candidate("fast");
+    fast.relative_speed = Some(4.0);
+    fast.capacity.cpu_millicores = layers(2000, 0); // one partition at a time
+    let mut slow = candidate("slow");
+    slow.capacity.cpu_millicores = layers(2000, 0);
+    let c = choose_partitions(&req(&s), &[fast, slow], 8, false);
+    // fast alone ≈ 31.5 s; the best split (≈ 27.5 s) is not 20% faster.
+    assert_eq!(c.partitions, 1, "{}", c.summary);
+    assert!(c.summary.contains("fast alone"), "{}", c.summary);
+}
+
+#[test]
+fn with_no_computer_free_it_splits_one_per_computer() {
+    let s = auto_split_req(120);
+    let mut a = candidate("a");
+    a.online = false;
+    let mut b = candidate("b");
+    b.health = HealthState::Critical;
+    let c = choose_partitions(&req(&s), &[a, b], 8, false);
+    assert_eq!((c.partitions, c.ect_one_s), (2, None), "{}", c.summary);
 }

@@ -42,6 +42,9 @@ pub struct Config {
     pub long_poll: std::time::Duration,
     /// Background placement / reaper period.
     pub tick: std::time::Duration,
+    /// A device that turned a job down for a passing reason is not asked again for that job
+    /// for this long (two heartbeats: its next report shows whether it can take work).
+    pub decline_backoff: chrono::Duration,
     /// Automatic migration (Phases 10–11).
     pub rebalance: RebalanceConfig,
     /// Relay for devices without a direct path (ADR-0014). `None` = no relay offered.
@@ -136,6 +139,7 @@ impl Default for Config {
             lease_grace: chrono::Duration::seconds(10),
             long_poll: std::time::Duration::from_secs(20),
             tick: std::time::Duration::from_secs(1),
+            decline_backoff: chrono::Duration::seconds(10),
             rebalance: RebalanceConfig::default(),
             relay: None,
             retention: RetentionConfig::default(),

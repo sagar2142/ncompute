@@ -47,7 +47,10 @@ steps_here = 0
 loss = None
 while step < STEPS:
     if perm is None or pos >= len(X):
-        if perm is not None:
+        # A finished epoch starts the next one. This includes a run resumed from a checkpoint
+        # taken exactly at an epoch's end (pos == len(X)): it must not redo that epoch's
+        # shuffle and train once on an empty batch, which broke bitwise identity at steps 64k.
+        if pos >= len(X):
             epoch, pos = epoch + 1, 0
         # Shuffle with the global RNG: its state is part of the checkpoint.
         torch.manual_seed(1000 + epoch)

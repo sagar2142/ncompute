@@ -7,7 +7,7 @@
 
 use chrono::NaiveDateTime;
 use nc_core::DeviceId;
-use nc_core::health::{Confidence, HealthState};
+use nc_core::health::{AdmissionPolicy, Confidence, HealthState};
 use nc_core::job::{ExecutionMode, JobSpec, PYTORCH_CUDA_IMAGE};
 use nc_core::net::LinkEstimate;
 use nc_core::policy::SharingPolicy;
@@ -52,6 +52,9 @@ pub struct Candidate {
     pub online: bool,
     pub health: HealthState,
     pub confidence: Confidence,
+    /// What the device's health admits, as the device reported it (None: an older agent; the
+    /// health state alone decides).
+    pub admission: Option<AdmissionPolicy>,
     pub policy: SharingPolicy,
     /// Capacity with `reserved` = resources of work already granted to this device.
     pub capacity: CapacityView,
@@ -73,6 +76,9 @@ pub struct Candidate {
     pub reliability: f32,
     /// Set when the device recently lost a lease and has not been heard from since.
     pub suspect: Option<String>,
+    /// Set when this device turned this job down a moment ago for a passing reason (no room
+    /// right now, owner busy): it is asked again once the back-off ends.
+    pub declined: Option<String>,
     /// Executions currently granted to this device.
     pub active_jobs: u32,
     /// Device-local wall clock, for availability windows.
@@ -156,6 +162,9 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
     if req.excluded.contains(&c.device_id) {
         why.push("excluded after a previous rejection or failure".into());
     }
+    if let Some(declined) = &c.declined {
+        why.push(declined.clone());
+    }
     let only = &spec.placement.only_devices;
     if !only.is_empty() && !only.contains(&c.device_id) {
         why.push("not one of the computers chosen for this job".into());
@@ -201,6 +210,16 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
     }
     if !c.health.admits_new_work() {
         why.push(format!("health {}", c.health));
+    } else if let Some(a) = &c.admission {
+        // The device's own rule: what it would refuse when the grant arrives.
+        if !a.admits_job(spec) {
+            why.push(match a.max_new_job_minutes {
+                Some(m) => {
+                    format!("health admits only checkpointable or short (< {m} min) jobs right now")
+                }
+                None => "health admits only checkpointable jobs right now".into(),
+            });
+        }
     } else if c.health == HealthState::Warm && !warm_admissible(spec) {
         why.push("WARM device admits only checkpointable or short (< 10 min) jobs".into());
     }
@@ -406,6 +425,9 @@ pub fn place(req: &JobRequest<'_>, candidates: &[Candidate]) -> Decision {
         candidates: evals,
     }
 }
+
+mod split;
+pub use split::{PER_PARTITION_S, SPLIT_MARGIN, SplitChoice, choose_partitions};
 
 #[cfg(test)]
 mod tests;

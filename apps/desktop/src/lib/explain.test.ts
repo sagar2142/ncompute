@@ -30,6 +30,11 @@ describe("explainWaiting", () => {
     expect(e.headline).toMatch(/change to the job/);
   });
 
+  it("explains what a device's health admits", () => {
+    expect(explainReason("health admits only checkpointable jobs right now")).toMatchObject({ who: "you", text: "cannot read its processor temperature, so it only takes checkpoint-capable jobs" });
+    expect(explainReason("health admits only checkpointable or short (< 10 min) jobs right now")).toMatchObject({ who: "you", fix: "Enable checkpoints for the job, or give it an expected time under 10 minutes." });
+  });
+
   it("handles an empty group", () => {
     expect(explainWaiting("no eligible device among 0").headline).toMatch(/No computer in this group is shared/);
   });

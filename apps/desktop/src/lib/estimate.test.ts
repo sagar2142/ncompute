@@ -23,6 +23,24 @@ const response = (runtime_known: boolean): EstimateResponse => ({
 });
 
 describe("summarizeEstimate", () => {
+  it("states an automatic split in the scheduler's numbers", () => {
+    const split = { partitions: 8, ect_one_s: 121.5, ect_s: 20, computers: 2, summary: "" };
+    const s = summarizeEstimate({ ...response(true), split }, 0);
+    expect(s.headline).toBe("Splits into 8 partitions on 2 computers. Done in about 20 s instead of 2 min on one.");
+    expect(s.detail).toBe("2 of 3 computers can run a partition.");
+  });
+
+  it("says when an automatic split keeps the job whole, and when nothing can take it", () => {
+    const whole = { partitions: 1, ect_one_s: 3.5, ect_s: 3.5, computers: 1, summary: "" };
+    expect(summarizeEstimate({ ...response(true), split: whole }, 0).headline).toBe(
+      "Runs as one partition: splitting would not be at least 20% faster. Done in about 3 s.",
+    );
+    const none = { partitions: 2, ect_one_s: null, ect_s: null, computers: 0, summary: "" };
+    const s = summarizeEstimate({ ...response(true), split: none }, 0);
+    expect(s.ok).toBe(false);
+    expect(s.headline).toBe("No computer can take it right now: it would split into 2, one per computer.");
+  });
+
   it("gives a finish time for one task when the runtime is known", () => {
     const s = summarizeEstimate(response(true), 0);
     expect(s.headline).toBe("Runs on fast (1 other could too). Done in about 1 min.");
