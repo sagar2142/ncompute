@@ -22,6 +22,10 @@ versioning: SemVer (pre-1.0, minor bumps may break).
   computer, no longer waits forever after such a refusal. The job's waiting reason says so.
 - A granted job could start twice on the same computer, in the same folder, when two checks for
   new work arrived before it had started.
+- A computer that cannot read its processor temperature (common in virtual machines) takes only
+  jobs that save checkpoints, but the group kept offering it other jobs, which it turned down
+  every time. Computers now report what their health admits, and the group offers them only
+  that. The waiting reason says why ("cannot read its processor temperature").
 
 ### Changed
 - `@ncompute.remote`: a failed call's `RemoteError` names the exception the function raised

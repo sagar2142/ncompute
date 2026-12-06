@@ -19,6 +19,16 @@ export const C_DIR = process.env.NC_E2E_C_DIR ?? join(E2E_ROOT, "agent-c");
 export const B_REMOTE = process.env.NC_E2E_B_REMOTE === "1";
 export const B_NAME = process.env.NC_E2E_B_NAME ?? "agent-b";
 
+const OVERRIDE = "/v1/test/telemetry-override";
+/**
+ * CI virtual machines expose no CPU thermal sensors, and an agent that cannot read its CPU's
+ * heat takes only checkpointable or short work (by design: missing telemetry is never read as
+ * healthy). With NC_E2E_STEADY_CPU_C set, the test agents (started with fault injection)
+ * report that steady CPU temperature instead, labelled SIMULATED. A fault a scenario injects
+ * is added on top of it, and clearing the fault returns to it.
+ */
+export const STEADY = process.env.NC_E2E_STEADY_CPU_C ? { cpu_temperature_c: Number(process.env.NC_E2E_STEADY_CPU_C) } : null;
+
 /** Kill a process at once (simulates a crash or power loss). */
 export function killPid(pid) {
   if (WINDOWS) execSync(`taskkill /F /PID ${pid}`, { stdio: "ignore" });
@@ -64,10 +74,15 @@ export function agent(dir) {
   };
   return {
     get: (p) => call("GET", p),
-    post: (p, b) => call("POST", p, b ?? {}),
+    post: (p, b) => call("POST", p, p === OVERRIDE && STEADY ? { ...STEADY, ...b } : b ?? {}),
     put: (p, b) => call("PUT", p, b),
-    del: (p) => call("DELETE", p),
+    del: (p) => (p === OVERRIDE && STEADY ? call("POST", p, STEADY) : call("DELETE", p)),
   };
+}
+
+/** Give a local test agent the steady CPU temperature (NC_E2E_STEADY_CPU_C); no-op otherwise. */
+export async function holdSteady(api) {
+  if (STEADY && !api.remote) await api.del(OVERRIDE);
 }
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -159,7 +174,8 @@ export async function follow(api, jobId, { timeoutMs = 180000, onTick } = {}) {
 export async function restartB(timeoutMs = 90000) {
   const bin = process.env.NC_E2E_AGENT_BIN ?? join(REPO, "target", "debug", WINDOWS ? "nc-agent.exe" : "nc-agent");
   const fd = openSync(join(E2E_ROOT, "logs", `${B_NAME}.log`), "a");
-  const child = spawn(bin, ["--data-dir", B_DIR, "--api-port", "47613", "--quic-bind", "127.0.0.1:47623", "--device-name", B_NAME], {
+  const args = ["--data-dir", B_DIR, "--api-port", "47613", "--quic-bind", "127.0.0.1:47623", "--device-name", B_NAME, "--enable-fault-injection"];
+  const child = spawn(bin, args, {
     detached: true,
     stdio: ["ignore", fd, fd],
     windowsHide: true,
@@ -172,6 +188,7 @@ export async function restartB(timeoutMs = 90000) {
     try {
       const ep = JSON.parse(readFileSync(join(B_DIR, "agent.json"), "utf8"));
       if (ep.pid === child.pid) {
+        await holdSteady(agent(B_DIR));
         // Online in the group's view: its heartbeat clears "suspected failed" after the kill.
         const b = (await agent(A_DIR).get("/v1/devices")).find((d) => d.name === B_NAME);
         if (b?.online && Date.parse(b.last_seen_at ?? 0) > started) return child.pid;

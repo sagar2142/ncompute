@@ -7,7 +7,7 @@
 
 use chrono::NaiveDateTime;
 use nc_core::DeviceId;
-use nc_core::health::{Confidence, HealthState};
+use nc_core::health::{AdmissionPolicy, Confidence, HealthState};
 use nc_core::job::{ExecutionMode, JobSpec, PYTORCH_CUDA_IMAGE};
 use nc_core::net::LinkEstimate;
 use nc_core::policy::SharingPolicy;
@@ -52,6 +52,9 @@ pub struct Candidate {
     pub online: bool,
     pub health: HealthState,
     pub confidence: Confidence,
+    /// What the device's health admits, as the device reported it (None: an older agent; the
+    /// health state alone decides).
+    pub admission: Option<AdmissionPolicy>,
     pub policy: SharingPolicy,
     /// Capacity with `reserved` = resources of work already granted to this device.
     pub capacity: CapacityView,
@@ -207,6 +210,16 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
     }
     if !c.health.admits_new_work() {
         why.push(format!("health {}", c.health));
+    } else if let Some(a) = &c.admission {
+        // The device's own rule: what it would refuse when the grant arrives.
+        if !a.admits_job(spec) {
+            why.push(match a.max_new_job_minutes {
+                Some(m) => {
+                    format!("health admits only checkpointable or short (< {m} min) jobs right now")
+                }
+                None => "health admits only checkpointable jobs right now".into(),
+            });
+        }
     } else if c.health == HealthState::Warm && !warm_admissible(spec) {
         why.push("WARM device admits only checkpointable or short (< 10 min) jobs".into());
     }

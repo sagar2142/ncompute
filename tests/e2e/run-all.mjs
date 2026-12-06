@@ -12,7 +12,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { agent, A_DIR, B_DIR, B_REMOTE, C_DIR, controlPlane, restartB } from "./agent.mjs";
+import { agent, A_DIR, B_DIR, B_REMOTE, C_DIR, controlPlane, holdSteady, restartB } from "./agent.mjs";
 
 const REBALANCER = "--rebalance-interval-s 3 --throttle-sustain-s 15 --migration-budget-min-per-hour 10";
 const BASE_CP_ARGS = process.env.NC_E2E_CP_ARGS ?? "--lease-ttl-s 15 --lease-grace-s 5";
@@ -69,6 +69,9 @@ async function restartControlPlane(args) {
   await controlPlane.waitUp(agent(A_DIR));
 }
 
+/** A scenario that waits on something that never happens is stopped, so the rest still run. */
+const SCENARIO_TIMEOUT_S = Number(process.env.NC_E2E_SCENARIO_TIMEOUT_S ?? 1200);
+
 function run(file, args, env) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [fileURLToPath(new URL(file, import.meta.url)), ...args], {
@@ -82,7 +85,16 @@ function run(file, args, env) {
     };
     child.stdout.on("data", tee);
     child.stderr.on("data", tee);
-    child.on("close", (code) => resolve({ code, out }));
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      tee(`FAILED: no result after ${SCENARIO_TIMEOUT_S} s (NC_E2E_SCENARIO_TIMEOUT_S); stopped\n`);
+      child.kill("SIGKILL");
+    }, SCENARIO_TIMEOUT_S * 1000);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code: timedOut ? "timeout" : code, out });
+    });
   });
 }
 
@@ -101,6 +113,10 @@ for (const s of selected) {
     continue;
   }
   await ensureB();
+  // A scenario's injected fault is cleared by the scenario itself, but one that failed or was
+  // stopped may leave it: go back to the steady reading (NC_E2E_STEADY_CPU_C) between scenarios.
+  await holdSteady(agent(A_DIR));
+  if (!B_REMOTE) await holdSteady(agent(B_DIR));
   if (s.cpArgs) await restartControlPlane(s.cpArgs);
   const { code, out } = await run(s.file, s.ref ? [ref] : [], s.cpArgs ? { NC_E2E_CP_ARGS: s.cpArgs } : {});
   if (s.cpArgs) await restartControlPlane(BASE_CP_ARGS);
@@ -112,7 +128,7 @@ for (const s of selected) {
     }
   }
   const failed = code !== 0 || FAILURE.test(out);
-  results.push({ file: s.file, verdict: failed ? "FAILED" : "passed", why: code !== 0 ? `exit ${code}` : "", s: (Date.now() - t0) / 1000 });
+  results.push({ file: s.file, verdict: failed ? "FAILED" : "passed", why: code === "timeout" ? `timed out after ${SCENARIO_TIMEOUT_S} s` : code !== 0 ? `exit ${code}` : "", s: (Date.now() - t0) / 1000 });
 }
 
 console.log("\n═══ summary");
