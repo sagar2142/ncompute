@@ -1297,6 +1297,9 @@ async fn execute(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// How soon a failed lease renewal is tried again.
+const RENEW_RETRY: Duration = Duration::from_secs(1);
+
 fn spawn_renewals(
     s: &Shared,
     http: &reqwest::Client,
@@ -1316,6 +1319,10 @@ fn spawn_renewals(
         let mut last_attempt = Instant::now()
             .checked_sub(every)
             .unwrap_or_else(Instant::now);
+        // After a failed renewal (control plane restarting, network blip), try again every
+        // second: waiting a full third of the TTL could miss a control plane that is back in
+        // time, and the worker would fence itself although the lease could still be renewed.
+        let mut failing = false;
         loop {
             tokio::select! {
                 _ = stop.cancelled() => break,
@@ -1333,7 +1340,7 @@ fn spawn_renewals(
                 );
                 break;
             }
-            if last_attempt.elapsed() < every {
+            if last_attempt.elapsed() < if failing { RENEW_RETRY } else { every } {
                 continue;
             }
             last_attempt = Instant::now();
@@ -1365,6 +1372,7 @@ fn spawn_renewals(
                     *deadline.lock() = d;
                     write_lease_file(&ws, d, epoch);
                     every = Duration::from_millis((r.lease_ttl_ms / 3).clamp(1000, 10_000));
+                    failing = false;
                 }
                 Err(ControlError::Api { status: 409, .. }) => {
                     s.executor.stop(
@@ -1374,7 +1382,10 @@ fn spawn_renewals(
                     );
                     break;
                 }
-                Err(e) => tracing::debug!(%job, error = %e, "lease renewal failed; retrying"),
+                Err(e) => {
+                    failing = true;
+                    tracing::debug!(%job, error = %e, "lease renewal failed; retrying");
+                }
             }
         }
     })
