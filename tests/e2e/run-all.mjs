@@ -10,9 +10,8 @@
 // A scenario fails if it exits non-zero or prints a failure marker (MISMATCH, FAILED, ...).
 // 02–04 are observational (they print timings); they fail only by throwing.
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { agent, A_DIR, B_DIR, B_REMOTE, C_DIR, controlPlane, holdSteady, restartB } from "./agent.mjs";
+import { agent, A_DIR, B_DIR, B_REMOTE, controlPlane, holdSteady, restartB } from "./agent.mjs";
 
 const REBALANCER = "--rebalance-interval-s 3 --throttle-sustain-s 15 --migration-budget-min-per-hour 10";
 const BASE_CP_ARGS = process.env.NC_E2E_CP_ARGS ?? "--lease-ttl-s 15 --lease-grace-s 5";
@@ -27,7 +26,7 @@ const SCENARIOS = [
   { file: "05-migration.mjs" },
   { file: "06-migration-ondemand.mjs", ref: true },
   { file: "07-failure-recovery-from-checkpoint.mjs", ref: true , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
-  { file: "08-failover-fresh-device.mjs", ref: true, needs: () => existsSync(C_DIR) || "agent C not running" },
+  { file: "08-failover-fresh-device.mjs", ref: true },
   { file: "09-migration-rollback.mjs", ref: true , needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
   { file: "10-auto-migration.mjs", ref: true, cpArgs: `${BASE_CP_ARGS} ${REBALANCER}` },
   { file: "11-drain.mjs", ref: true },
@@ -63,6 +62,7 @@ async function ensureB() {
 
 async function restartControlPlane(args) {
   controlPlane.stop();
+  await controlPlane.waitDown(agent(A_DIR));
   controlPlane.args = args.split(" ").filter(Boolean);
   controlPlane.start();
   await controlPlane.waitUp(agent(A_DIR));

@@ -5,7 +5,10 @@
 import { execSync } from "node:child_process";
 import { A_DIR, agent, B_DIR, B_NAME, controlPlane, follow, shareForTest, sleep, spec } from "./agent.mjs";
 
-const stopCp = () => controlPlane.stop();
+const stopCp = async () => {
+  controlPlane.stop();
+  await controlPlane.waitDown(A);
+};
 const startCp = () => controlPlane.start();
 const A = agent(A_DIR);
 const B = agent(B_DIR);
@@ -35,7 +38,7 @@ await sleep(6000);
 console.log("— a) short outage (5 s)");
 let j = await A.post(`/v1/rooms/${room.id}/jobs`, spec("short-outage", loop(25), { placement: { prefer_device: bId, avoid_devices: [], pin_device: null } }));
 await waitRunning(j.id);
-stopCp();
+await stopCp();
 console.log("  control plane DOWN");
 await sleep(5000);
 startCp();
@@ -43,12 +46,13 @@ await waitCp();
 console.log("  control plane UP");
 j = await follow(A, j.id);
 console.log(`  → ${j.state}; executions ${j.executions.map((e) => `e${e.epoch}@${e.device_name}:${e.state}`).join(", ")}`);
+console.log(j.state === "SUCCEEDED" && j.executions.length === 1 ? "VERIFIED: a 5 s outage did not disturb the running job" : "unexpected outcome: the short outage disturbed the job");
 
 console.log("— b) long outage (25 s)");
 j = await A.post(`/v1/rooms/${room.id}/jobs`, spec("long-outage", loop(60), { placement: { prefer_device: bId, avoid_devices: [], pin_device: null } }));
 await waitRunning(j.id);
 const down = Date.now();
-stopCp();
+await stopCp();
 console.log("  control plane DOWN");
 let selfFencedAt = null;
 while (Date.now() - down < 25000) {
@@ -67,3 +71,5 @@ console.log(`  → ${j.state}; result ${JSON.stringify(j.result)}`);
 console.log(`  executions ${j.executions.map((e) => `e${e.epoch}@${e.device_name}:${e.state}${e.reason ? ` (${e.reason})` : ""}`).join(", ")}`);
 const notes = await B.get("/v1/notifications");
 console.log("  B notification:", notes.find((n) => n.message.includes("self-fencing"))?.message);
+console.log(selfFencedAt ? "VERIFIED: the worker stopped its workload during the outage (self-fencing)" : "NOT VERIFIED: the worker kept running through a 25 s outage");
+console.log(j.state === "SUCCEEDED" && j.result?.epoch >= 2 ? `VERIFIED: re-placed and finished under epoch ${j.result.epoch}` : `NOT VERIFIED: expected a new epoch after the outage (${j.state}, epoch ${j.result?.epoch})`);

@@ -3,20 +3,28 @@
 // replicated checkpoint, and finish bitwise identical.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { agent, A_DIR, follow, sleep, spec, killPid, C_DIR, sharedCores } from "./agent.mjs";
+import { agent, A_DIR, follow, sleep, spec, killPid, C_DIR, sharedCores, signIn, startAgent } from "./agent.mjs";
 
 const REF = process.argv[2].split(",");
 const A = agent(A_DIR);
-const C = agent(C_DIR);
 const room = (await A.get("/v1/rooms"))[0];
 
-// C joins: signed in as bob (room member), shares itself with test limits.
-await C.post("/v1/account/sign-in", { control_plane_url: "http://127.0.0.1:47700", email: "bob@ncompute.local", password: "device-b-dev-password", create_account: false });
+// C joins: started here, its own account, invited into the room, shared with test limits.
+await startAgent({ dir: C_DIR, name: "agent-c", apiPort: 47614, quicPort: 47624 });
+const C = agent(C_DIR);
+console.log(`agent-c: ${await signIn(C, "owner-c@e2e.test")}`);
+if (!(await C.get("/v1/rooms")).some((r) => r.id === room.id)) {
+  const { code } = await A.post(`/v1/rooms/${room.id}/invites`);
+  await C.post("/v1/rooms/join", { invite_code: code });
+}
 const p = await C.get("/v1/sharing");
-await C.put("/v1/sharing", { ...p, enabled: true, cpu: { max_cores: await sharedCores(api), max_utilization_pct: 100 }, memory: { max_bytes: 4 * 2 ** 30 }, storage: { max_bytes: 4 * 2 ** 30 }, power: { allow_on_battery: true, min_battery_pct: 40 }, workloads: { ...p.workloads, allowed_images: ["ncompute/worker-python:*", "ncompute/worker-pytorch:*"] } });
+await C.put("/v1/sharing", { ...p, enabled: true, cpu: { max_cores: await sharedCores(C), max_utilization_pct: 100 }, memory: { max_bytes: 4 * 2 ** 30 }, storage: { max_bytes: 4 * 2 ** 30 }, power: { allow_on_battery: true, min_battery_pct: 40 }, workloads: { ...p.workloads, allowed_images: ["ncompute/worker-python:*", "ncompute/worker-pytorch:*"] } });
 await C.post(`/v1/rooms/${room.id}/share-this-device`);
-await sleep(8000);
-const cId = (await A.get(`/v1/rooms`))[0].devices.find((d) => d.name === "agent-c").id;
+let cId = null;
+for (const t0 = Date.now(); !cId; await sleep(1000)) {
+  cId = (await A.get("/v1/devices")).find((d) => d.name === "agent-c" && d.online)?.id;
+  if (!cId && Date.now() - t0 > 60000) throw new Error("agent-c did not come online in the room");
+}
 
 const script = readFileSync(new URL("./train.py", import.meta.url), "utf8");
 const job = await A.post(`/v1/rooms/${room.id}/jobs`, spec("train-failover-c", script, {
@@ -45,3 +53,6 @@ console.log("result:", JSON.stringify(r));
 console.log(v.executions.filter((e) => e.device_name === "agent-c").length === 1 ? "VERIFIED: the dead device was not re-granted the job" : "dead device was re-granted");
 console.log(r?.model_digest === REF[0] && r?.final_loss === Number(REF[1]) ? "VERIFIED: bitwise identical to the uninterrupted reference" : "MISMATCH vs reference");
 console.log(r?.resumed_from_step > 0 ? `VERIFIED: resumed from replicated checkpoint at step ${r.resumed_from_step}` : "restarted from zero");
+
+// The dead C leaves the room (A manages it), so later scenarios see only A and B.
+await A.del(`/v1/rooms/${room.id}/devices/${cId}`).catch((e) => console.log(`  could not remove agent-c from the room: ${e.message}`));
