@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start an isolated system-test environment (Linux/macOS; scripts/e2e-up.ps1 on Windows): a
 # fresh database, the control plane, and agents A and B with their own data directories.
-# Agent A has fault injection enabled (test-only telemetry overrides).
+# Both agents have fault injection enabled (test-only telemetry overrides).
 #
 #   scripts/e2e-up.sh          # build + start + setup
 #   scripts/e2e-up.sh --down   # stop everything
@@ -32,7 +32,7 @@ nohup "$repo/target/debug/nc-control-plane" --bind 127.0.0.1:47700 $cp_args >"$r
 nohup "$repo/target/debug/nc-agent" --data-dir "$root/agent-a" --api-port 47612 --quic-bind 127.0.0.1:47622 \
   --device-name agent-a --enable-fault-injection >"$root/logs/agent-a.log" 2>&1 &
 nohup "$repo/target/debug/nc-agent" --data-dir "$root/agent-b" --api-port 47613 --quic-bind 127.0.0.1:47623 \
-  --device-name agent-b >"$root/logs/agent-b.log" 2>&1 &
+  --device-name agent-b --enable-fault-injection >"$root/logs/agent-b.log" 2>&1 &
 
 for _ in $(seq 120); do
   [[ -f "$root/agent-a/agent.json" && -f "$root/agent-b/agent.json" ]] && break

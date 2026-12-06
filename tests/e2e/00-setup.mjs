@@ -3,7 +3,7 @@
 // re-run: existing sign-ins are kept and an existing room named "e2e" is reused.
 //
 //   node tests/e2e/00-setup.mjs            (NC_E2E_CP_URL, default http://127.0.0.1:47700)
-import { agent, A_DIR, B_DIR, sleep } from "./agent.mjs";
+import { agent, A_DIR, B_DIR, holdSteady, sleep } from "./agent.mjs";
 
 const CP = process.env.NC_E2E_CP_URL ?? "http://127.0.0.1:47700";
 const A = agent(A_DIR);
@@ -24,6 +24,10 @@ async function signIn(api, email) {
   }
   console.log(`  ${email}: signed in`);
 }
+
+// CI VMs: a steady CPU temperature in place of the sensors they lack (NC_E2E_STEADY_CPU_C).
+await holdSteady(A);
+await holdSteady(B);
 
 console.log("— sign in");
 await signIn(A, "owner-a@e2e.test");

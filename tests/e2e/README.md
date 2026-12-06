@@ -21,7 +21,7 @@ node tests\e2e\run-all.mjs                        # all scenarios, or one: node 
 ```
 
 `e2e-up` builds the binaries, creates a fresh `nc_e2e` database, starts the control plane (15 s leases, 5 s
-grace) and agents A (`agent-a`, fault injection enabled) and B (`agent-b`) under `C:\dev\ncompute-e2e`
+grace) and agents A (`agent-a`) and B (`agent-b`), both with fault injection enabled, under `C:\dev\ncompute-e2e`
 (`/tmp/ncompute-e2e`), then runs `00-setup.mjs`: one account each, a room `e2e` with both devices shared.
 `run-all.mjs` passes the reference result of `05` to the scenarios that compare against it, restarts the
 control plane with rebalancer flags for `10`, and prints a summary (`NC_E2E_ONLY=05,13`, `NC_E2E_SKIP=10`).
@@ -52,7 +52,10 @@ The same runs nightly in CI (`.github/workflows/nightly-e2e.yml`).
 
 Environment overrides: `NC_E2E_ROOT`, `NC_E2E_A_DIR`, `NC_E2E_B_DIR`, `NC_E2E_C_DIR`, `NC_E2E_B_NAME` (device
 name of B, default `agent-b`), `NC_E2E_CP_BIN`, `NC_E2E_CP_LOG`, `NC_E2E_CP_ARGS` (add `--tls-dir <dir>` for an
-HTTPS control plane), `NC_DATABASE_URL`. B can run on the Ncompute engine (`nc-agent --engine ncompute`, see
+HTTPS control plane), `NC_DATABASE_URL`, `NC_E2E_SCENARIO_TIMEOUT_S` (default 1200: a scenario still
+running after that is stopped and counted as failed), `NC_E2E_STEADY_CPU_C` (a machine without CPU thermal
+sensors, such as a CI VM: the test agents report this steady temperature, labelled SIMULATED, because an
+agent that cannot read its CPU's heat takes only checkpointable or short work; the nightly sets 55). B can run on the Ncompute engine (`nc-agent --engine ncompute`, see
 `docs/benchmarks/engine.md`). Scenario `10` needs both agents HEALTHY: a laptop on battery
 reports power WARM, so run it plugged in (or skip it).
 
