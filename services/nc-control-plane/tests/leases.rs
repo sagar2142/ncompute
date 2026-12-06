@@ -1760,4 +1760,5 @@ async fn placement_follows_what_a_devices_health_admits() {
     let ck: JobView = r.json().await.unwrap();
     let v = wait_holder(&c, ck.id).await;
     assert_eq!(v.lease_holder, Some(c.device));
+    db.drop().await;
 }
