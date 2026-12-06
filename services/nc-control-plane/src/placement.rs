@@ -526,6 +526,7 @@ pub(crate) async fn load_candidates(
                 .filter(|at| last_seen.is_none_or(|seen| seen <= **at))
                 .map(|_| "suspected failed: lost a lease and not heard from since".to_string()),
             declined: None,
+            admission: summary.admission.clone(),
             active_jobs: g.jobs,
             local_time: (now + Duration::minutes(i64::from(summary.utc_offset_minutes)))
                 .naive_utc(),

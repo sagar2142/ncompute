@@ -204,11 +204,26 @@ async fn heartbeat_full(
     dropped: Vec<String>,
     owner_busy: Option<&str>,
 ) -> HeartbeatResponse {
+    heartbeat_custom(c, dropped, |s| s.owner_busy = owner_busy.map(Into::into)).await
+}
+
+async fn heartbeat_custom(
+    c: &Ctx,
+    dropped: Vec<String>,
+    edit: impl FnOnce(&mut TelemetrySummary),
+) -> HeartbeatResponse {
     let policy = nc_core::policy::SharingPolicy {
         enabled: true,
         version: 1,
         ..Default::default()
     };
+    let mut summary = TelemetrySummary {
+        sandbox_available: true,
+        job_workspaces: c.job_workspaces,
+        dataset_streaming: c.dataset_streaming,
+        ..Default::default()
+    };
+    edit(&mut summary);
     let hb = DeviceHeartbeat {
         at: chrono::Utc::now(),
         agent_version: "t".into(),
@@ -221,13 +236,7 @@ async fn heartbeat_full(
             gpus: vec![],
         },
         policy,
-        summary: TelemetrySummary {
-            sandbox_available: true,
-            job_workspaces: c.job_workspaces,
-            dataset_streaming: c.dataset_streaming,
-            owner_busy: owner_busy.map(Into::into),
-            ..Default::default()
-        },
+        summary,
         candidates: vec![],
         dropped_checkpoints: dropped,
     };
@@ -1704,4 +1713,51 @@ async fn a_passing_refusal_waits_then_asks_the_same_device_again() {
         (JobState::Pending, 2, None)
     );
     db.drop().await;
+}
+
+/// A device reports what its health admits: here only checkpointable jobs, as when its CPU
+/// temperature cannot be read. Placement keeps a plain job off it and says why, instead of
+/// granting work the device would refuse, and grants a checkpointable job.
+#[tokio::test]
+async fn placement_follows_what_a_devices_health_admits() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    heartbeat_custom(&c, vec![], |s| {
+        s.admission = Some(nc_core::health::AdmissionPolicy {
+            allow_new_work: true,
+            max_fraction_of_contribution: 0.5,
+            only_checkpointable: true,
+            max_new_job_minutes: None,
+            concurrency_reduction: 0,
+            blocked_gpus: vec![],
+        })
+    })
+    .await;
+
+    let plain = submit(&c, "plain").await;
+    let v = wait_group(&c, plain.id, |v| v.waiting_reason.is_some()).await;
+    assert_eq!((v.state, v.lease_holder), (JobState::Pending, None));
+    let why = v.waiting_reason.unwrap();
+    assert!(
+        why.contains("health admits only checkpointable jobs right now"),
+        "{why}"
+    );
+
+    let mut body = job_spec("checkpointed");
+    body["spec"]["checkpoint"]["adapter"] = json!("app_protocol");
+    body["spec"]["checkpoint"]["interval_seconds"] = json!(60);
+    let r = c
+        .http
+        .post(format!("{}/v1/rooms/{}/jobs", c.base, c.room))
+        .bearer_auth(&c.user)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let ck: JobView = r.json().await.unwrap();
+    let v = wait_holder(&c, ck.id).await;
+    assert_eq!(v.lease_holder, Some(c.device));
 }

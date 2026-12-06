@@ -167,6 +167,11 @@ pub struct TelemetrySummary {
     /// it can be chosen as the backup host (ADR-0027).
     #[serde(default)]
     pub can_host: bool,
+    /// What this device's health admits right now, by the agent's own rule. Placement applies
+    /// it so it does not grant work the device will refuse. Older agents omit it; placement
+    /// then judges from the health state alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<nc_core::health::AdmissionPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

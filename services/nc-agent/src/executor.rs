@@ -647,16 +647,10 @@ async fn admit(
             l.health.overall
         )));
     }
-    if adm.only_checkpointable {
-        let short = match (adm.max_new_job_minutes, spec.estimate.reference_runtime_s) {
-            (Some(max), Some(est)) => est <= u64::from(max) * 60,
-            _ => false,
-        };
-        if !spec.checkpoint.adapter.is_migratable() && !short {
-            return Err(Refusal::later(
-                "health admits only checkpointable or short jobs right now",
-            ));
-        }
+    if !adm.admits_job(spec) {
+        return Err(Refusal::later(
+            "health admits only checkpointable or short jobs right now",
+        ));
     }
     let inv = s.inventory.read();
     let util = s.utilization.read();
