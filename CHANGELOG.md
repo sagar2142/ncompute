@@ -6,6 +6,11 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 ## [Unreleased]
 
 ### Added
+- The device key lives in the computer's security chip (TPM) on Windows when one is ready. It
+  cannot be copied off the computer, even by a program running as you. A key kept by an older
+  version moves into the TPM once, so the computer keeps its identity in its groups. Without a
+  TPM the key stays encrypted for your Windows account, as before. Security → Device identity
+  shows where the key is kept.
 - Automatic split: tick **Choose automatically** next to Partitions (or send `max_partitions` with no
   `partitions`) and the group host picks how many partitions to run, from the computers free at that
   moment and the job's expected time. It splits only when that is at least 20% faster than the best

@@ -194,6 +194,8 @@ export interface StatusResponse {
   device_name: string;
   device_id: string | null;
   fingerprint: string;
+  /** "tpm" (in the TPM, not exportable), "dpapi" (encrypted for this Windows account) or "file". Older agents: absent. */
+  key_storage?: string;
   started_at: string;
   uptime_s: number;
   control_plane: {

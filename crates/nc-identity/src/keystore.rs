@@ -4,7 +4,8 @@
 //!   application-specific entropy value. The ciphertext is bound to this Windows account on
 //!   this machine: copying the file to another account or machine does not reveal the key.
 //!   It does not protect against malware already running as the same user (no software key
-//!   store can); a TPM-backed key is the next step.
+//!   store can); an agent's device key therefore goes into the TPM when one is ready
+//!   (`crate::tpm`), and this store keeps keys that must be copied (a group host's key).
 //! - **Other platforms:** the plaintext file, created with mode 0600.
 //!
 //! The device key lives in `device.key.dpapi` on Windows and `device.key.pem` elsewhere. A
@@ -55,6 +56,19 @@ pub(crate) fn store_key(dir: &Path, pem: &str) -> Result<(), IdentityError> {
         return Ok(());
     }
     write_private(&dir.join(KEY_FILE_PLAIN), pem.as_bytes())?;
+    Ok(())
+}
+
+/// Destroy the stored key files in `dir` (overwritten, then removed): the key now lives
+/// elsewhere (the TPM).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn remove_key(dir: &Path) -> Result<(), IdentityError> {
+    for name in [KEY_FILE_PROTECTED, KEY_FILE_PLAIN] {
+        let path = dir.join(name);
+        if path.exists() {
+            scrub(&path)?;
+        }
+    }
     Ok(())
 }
 

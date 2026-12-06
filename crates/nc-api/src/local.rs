@@ -26,6 +26,10 @@ pub struct StatusResponse {
     pub device_name: String,
     pub device_id: Option<DeviceId>,
     pub fingerprint: String,
+    /// Where the device's private key is kept: "tpm" (in the TPM, not exportable), "dpapi"
+    /// (a file encrypted for this Windows account) or "file" (readable only by this user).
+    #[serde(default)]
+    pub key_storage: String,
     pub started_at: DateTime<Utc>,
     pub uptime_s: u64,
     pub control_plane: ControlPlaneStatus,

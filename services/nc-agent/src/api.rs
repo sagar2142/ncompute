@@ -258,6 +258,7 @@ async fn status(State(s): State<Shared>) -> ApiResult<StatusResponse> {
         device_name: s.config.device_name.clone(),
         device_id: c.device_id,
         fingerprint: s.identity.fingerprint().to_hex(),
+        key_storage: s.identity.key_storage().to_string(),
         started_at: s.started_at,
         uptime_s: (Utc::now() - s.started_at).num_seconds().max(0) as u64,
         control_plane: ControlPlaneStatus {
