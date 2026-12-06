@@ -1,5 +1,6 @@
 // Scenario 4: network interruption / backend restart.
-//  a) 5 s control-plane outage (< lease margin): running job is NOT disturbed.
+//  a) 5 s control-plane outage (< lease margin): running job is NOT disturbed (a failed
+//     renewal is retried every second, so the worker renews as soon as it is back).
 //  b) 25 s outage (> lease): worker self-fences at its local deadline; after the control
 //     plane returns, the expired lease is reaped and the job is re-placed (new epoch).
 import { execSync } from "node:child_process";
@@ -38,15 +39,16 @@ await sleep(6000);
 console.log("— a) short outage (5 s)");
 let j = await A.post(`/v1/rooms/${room.id}/jobs`, spec("short-outage", loop(25), { placement: { prefer_device: bId, avoid_devices: [], pin_device: null } }));
 await waitRunning(j.id);
+const shortDown = Date.now();
 await stopCp();
 console.log("  control plane DOWN");
 await sleep(5000);
 startCp();
 await waitCp();
-console.log("  control plane UP");
+console.log(`  control plane UP after ${((Date.now() - shortDown) / 1000).toFixed(1)} s`);
 j = await follow(A, j.id);
 console.log(`  → ${j.state}; executions ${j.executions.map((e) => `e${e.epoch}@${e.device_name}:${e.state}`).join(", ")}`);
-console.log(j.state === "SUCCEEDED" && j.executions.length === 1 ? "VERIFIED: a 5 s outage did not disturb the running job" : "unexpected outcome: the short outage disturbed the job");
+console.log(j.state === "SUCCEEDED" && j.executions.length === 1 ? "VERIFIED: a short outage did not disturb the running job" : "unexpected outcome: the short outage disturbed the job");
 
 console.log("— b) long outage (25 s)");
 j = await A.post(`/v1/rooms/${room.id}/jobs`, spec("long-outage", loop(60), { placement: { prefer_device: bId, avoid_devices: [], pin_device: null } }));

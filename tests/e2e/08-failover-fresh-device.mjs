@@ -27,7 +27,9 @@ for (const t0 = Date.now(); !cId; await sleep(1000)) {
 }
 
 const script = readFileSync(new URL("./train.py", import.meta.url), "utf8");
-const job = await A.post(`/v1/rooms/${room.id}/jobs`, spec("train-failover-c", script, {
+// C submits it: its own job runs on it (local, nothing to transfer), as a job on A would run
+// on A. After C dies, the group places it elsewhere; A follows it as a member of the room.
+const job = await C.post(`/v1/rooms/${room.id}/jobs`, spec("train-failover-c", script, {
   image: "ncompute/worker-pytorch:2.5-cpu",
   resources: { cpu_millicores: 1000, memory_bytes: 1024 * 2 ** 20, storage_bytes: 0, gpu: null },
   checkpoint: { adapter: "pytorch", interval_seconds: 5, replicas: 2 },
@@ -50,9 +52,10 @@ const e2 = v.executions.find((e) => e.epoch === 2);
 if (e2 && killedAt) console.log(`re-granted to ${e2.device_name} ${((new Date(e2.granted_at) - killedAt) / 1000).toFixed(1)} s after the kill`);
 const r = done.result;
 console.log("result:", JSON.stringify(r));
-console.log(v.executions.filter((e) => e.device_name === "agent-c").length === 1 ? "VERIFIED: the dead device was not re-granted the job" : "dead device was re-granted");
+if (!killedAt) console.log(`NOT EXERCISED: the job never ran on agent-c (${v.executions.map((e) => e.device_name).join(", ")}), so nothing failed over`);
+else console.log(v.executions.filter((e) => e.device_name === "agent-c").length === 1 ? "VERIFIED: the dead device was not re-granted the job" : "dead device was re-granted");
 console.log(r?.model_digest === REF[0] && r?.final_loss === Number(REF[1]) ? "VERIFIED: bitwise identical to the uninterrupted reference" : "MISMATCH vs reference");
-console.log(r?.resumed_from_step > 0 ? `VERIFIED: resumed from replicated checkpoint at step ${r.resumed_from_step}` : "restarted from zero");
+console.log(r?.resumed_from_step > 0 ? `VERIFIED: resumed from replicated checkpoint at step ${r.resumed_from_step}` : "NOT VERIFIED: restarted from zero");
 
 // The dead C leaves the room (A manages it), so later scenarios see only A and B.
 await A.del(`/v1/rooms/${room.id}/devices/${cId}`).catch((e) => console.log(`  could not remove agent-c from the room: ${e.message}`));
