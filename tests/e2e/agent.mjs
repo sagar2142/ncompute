@@ -1,6 +1,8 @@
 // Tiny client for the local agent API (same path the desktop uses).
 import { execFileSync, execSync, spawn } from "node:child_process";
+import { createSocket } from "node:dgram";
 import { openSync, readFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -197,6 +199,29 @@ export async function startAgent({ dir, name, apiPort, quicPort, timeoutMs = 600
     if (Date.now() - t0 > timeoutMs) throw new Error(`${name} did not start; see ${join(E2E_ROOT, "logs")}`);
     await sleep(500);
   }
+}
+
+/**
+ * A free TCP port for an agent's local API and a free UDP port for its QUIC socket. Fixed
+ * ports in the ephemeral range (Linux: 32768–60999) can be taken by any outgoing connection,
+ * so an agent started mid-run asks the system for ports instead.
+ */
+export async function freePorts() {
+  const api = await new Promise((resolve, reject) => {
+    const srv = createServer().once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+  const quic = await new Promise((resolve, reject) => {
+    const sock = createSocket("udp4").once("error", reject);
+    sock.bind(0, "127.0.0.1", () => {
+      const { port } = sock.address();
+      sock.close(() => resolve(port));
+    });
+  });
+  return { api, quic };
 }
 
 /**
