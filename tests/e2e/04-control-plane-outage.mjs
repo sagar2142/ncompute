@@ -18,10 +18,12 @@ for i in range(${n}):
     ncompute.progress((i + 1) / ${n}, step=i + 1)
 ncompute.result({"done": True, "epoch": ncompute.epoch()})
 `;
-const waitRunning = async (id) => {
+const waitRunning = async (id, timeoutMs = 180000) => {
+  const t0 = Date.now();
   for (;;) {
     const x = await A.get(`/v1/jobs/${id}`);
     if (x.state === "RUNNING" && (x.progress?.fraction ?? 0) > 0.05) return x;
+    if (Date.now() - t0 > timeoutMs) throw new Error(`job never ran: ${x.state} (${x.decision?.summary ?? "no decision"})`);
     await sleep(300);
   }
 };

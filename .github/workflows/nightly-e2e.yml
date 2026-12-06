@@ -9,6 +9,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # The runner VM exposes no CPU thermal sensors, and an agent that cannot read its CPU's heat
+  # takes only checkpointable or short work. The test agents report this steady temperature
+  # instead (labelled SIMULATED; tests/e2e/agent.mjs).
+  NC_E2E_STEADY_CPU_C: "55"
 
 jobs:
   e2e:
