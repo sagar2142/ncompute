@@ -533,7 +533,14 @@ mod tests {
             b.fingerprint(),
             "reload keeps the identity"
         );
-        assert_eq!(a.key_storage(), b.key_storage());
+        // A TPM busy at the first start (other processes using it) leaves the key in the
+        // keystore; the next start moves it into the TPM, keeping the identity.
+        assert!(
+            a.key_storage() == b.key_storage() || b.key_storage() == KeyStorage::Tpm,
+            "{} then {}",
+            a.key_storage(),
+            b.key_storage()
+        );
         let msg = challenge_message("device-1", b"nonce");
         verify(
             &public_key_of_cert(b.cert_der()).unwrap(),
@@ -547,8 +554,8 @@ mod tests {
             &b.signer().sign(&msg).unwrap(),
         )
         .unwrap();
-        if a.key_storage() == KeyStorage::Tpm {
-            assert!(a.key_pkcs8_der().is_none(), "a TPM key is not readable");
+        if b.key_storage() == KeyStorage::Tpm {
+            assert!(b.key_pkcs8_der().is_none(), "a TPM key is not readable");
             let files: Vec<_> = fs::read_dir(dir.path())
                 .unwrap()
                 .flatten()
@@ -561,7 +568,7 @@ mod tests {
                 "{files:?}"
             );
         }
-        eprintln!("device key storage: {}", a.key_storage());
+        eprintln!("device key storage: {}", b.key_storage());
     }
 
     #[test]
