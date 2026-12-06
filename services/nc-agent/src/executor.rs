@@ -1296,10 +1296,10 @@ async fn execute(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 /// How soon a failed lease renewal is tried again.
 const RENEW_RETRY: Duration = Duration::from_secs(1);
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_renewals(
     s: &Shared,
     http: &reqwest::Client,
