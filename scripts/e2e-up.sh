@@ -16,7 +16,8 @@ admin="${NC_E2E_ADMIN_URL:-postgres://ncompute:ncompute@127.0.0.1:55432/ncompute
 db="nc_e2e"
 cp_args="${NC_E2E_CP_ARGS:---lease-ttl-s 15 --lease-grace-s 5}"
 
-pkill -9 -x nc-control-plane 2>/dev/null || true
+# By command line: Linux cuts process names to 15 characters, so -x nc-control-plane never matches.
+pkill -9 -f '/nc-control-plane( |$)' 2>/dev/null || true
 pkill -9 -x nc-agent 2>/dev/null || true
 [[ "${1:-}" == "--down" ]] && exit 0
 

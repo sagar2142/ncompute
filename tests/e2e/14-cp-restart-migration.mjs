@@ -43,6 +43,7 @@ const done = await follow(A, job.id, {
       await A.post(`/v1/jobs/${j.id}/migrate`, { dest_device: bId, reason: "e2e: control-plane restart" });
       await sleep(2000);
       controlPlane.stop();
+      await controlPlane.waitDown(A);
       console.log("  control plane killed mid-migration");
       await sleep(4000);
       controlPlane.start();
