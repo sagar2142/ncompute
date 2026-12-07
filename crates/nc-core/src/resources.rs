@@ -113,11 +113,11 @@ impl CapacityView {
                 last_reason = FitFailure::GpuBusy { index: gpu.index };
                 continue;
             }
-            if let Some(min) = g.min_compute_capability {
-                if gpu.compute_capability.is_none_or(|cc| cc < min) {
-                    last_reason = FitFailure::ComputeCapability { index: gpu.index };
-                    continue;
-                }
+            if let Some(min) = g.min_compute_capability
+                && gpu.compute_capability.is_none_or(|cc| cc < min)
+            {
+                last_reason = FitFailure::ComputeCapability { index: gpu.index };
+                continue;
             }
             if let Some(min) = &g.min_cuda_driver {
                 let ok = gpu

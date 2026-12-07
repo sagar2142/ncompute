@@ -345,10 +345,10 @@ impl JobSpec {
         if self.max_retries > 10 {
             return Err("max_retries must be ≤ 10".into());
         }
-        if let Some(plan) = &self.plan {
-            if self.partitions != Some(plan.count()?) || self.reduce {
-                return Err("A batch or sweep needs one partition per item or trial.".into());
-            }
+        if let Some(plan) = &self.plan
+            && (self.partitions != Some(plan.count()?) || self.reduce)
+        {
+            return Err("A batch or sweep needs one partition per item or trial.".into());
         }
         let auto = self.max_partitions.is_some();
         if let Some(max) = self.max_partitions {

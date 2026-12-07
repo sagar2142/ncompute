@@ -276,24 +276,23 @@ impl HealthEngine {
             if let Some((from, to)) = change {
                 actions.extend(transition_actions(&ev.subsystem, from, to, &ev.reasons));
             }
-            if let Some(secs) = stc {
-                if secs < cfg.urgent_seconds_to_critical
-                    && matches!(tracker.state, Warm | Throttling)
-                    && !tracker.urgent_announced
-                {
-                    tracker.urgent_announced = true;
-                    actions.push(HealthAction::EvaluateMigration {
-                        subsystem: ev.subsystem.clone(),
-                        urgency: Urgency::Soon,
-                    });
-                    actions.push(HealthAction::Notify {
-                        severity: Severity::Warning,
-                        message: format!(
-                            "{}: temperature trend reaches critical in ~{:.0} s",
-                            ev.subsystem, secs
-                        ),
-                    });
-                }
+            if let Some(secs) = stc
+                && secs < cfg.urgent_seconds_to_critical
+                && matches!(tracker.state, Warm | Throttling)
+                && !tracker.urgent_announced
+            {
+                tracker.urgent_announced = true;
+                actions.push(HealthAction::EvaluateMigration {
+                    subsystem: ev.subsystem.clone(),
+                    urgency: Urgency::Soon,
+                });
+                actions.push(HealthAction::Notify {
+                    severity: Severity::Warning,
+                    message: format!(
+                        "{}: temperature trend reaches critical in ~{:.0} s",
+                        ev.subsystem, secs
+                    ),
+                });
             }
             subsystems.push(SubsystemHealth {
                 subsystem: ev.subsystem.clone(),
@@ -382,15 +381,15 @@ impl HealthEngine {
         }
         if let Some(events) = s.cpu.throttle_events {
             have_thermal_signal = true;
-            if let Some(prev) = self.last_throttle_events {
-                if events > prev {
-                    level = level.max(Throttling);
-                    shifted = shifted.max(Throttling);
-                    reasons.push(format!(
-                        "{} thermal throttle events since last sample",
-                        events - prev
-                    ));
-                }
+            if let Some(prev) = self.last_throttle_events
+                && events > prev
+            {
+                level = level.max(Throttling);
+                shifted = shifted.max(Throttling);
+                reasons.push(format!(
+                    "{} thermal throttle events since last sample",
+                    events - prev
+                ));
             }
             self.last_throttle_events = Some(events);
         }
@@ -478,12 +477,12 @@ impl HealthEngine {
             shifted = shifted.max(Throttling);
             reasons.push(format!("NVML clock-event reasons: {protective:?}"));
         }
-        if let (Some(p), Some(cap)) = (g.power_w, share.and_then(|x| x.max_power_w)) {
-            if p > cap {
-                level = level.max(Warm);
-                shifted = shifted.max(Warm);
-                reasons.push(format!("power {p:.0} W above owner cap {cap:.0} W"));
-            }
+        if let (Some(p), Some(cap)) = (g.power_w, share.and_then(|x| x.max_power_w))
+            && p > cap
+        {
+            level = level.max(Warm);
+            shifted = shifted.max(Warm);
+            reasons.push(format!("power {p:.0} W above owner cap {cap:.0} W"));
         }
         let confidence = if th.is_hardware_based() {
             Confidence::High

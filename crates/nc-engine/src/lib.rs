@@ -266,10 +266,10 @@ impl ManagedEngine {
                         if let Some(tx) = ready_tx.take() {
                             let _ = tx.send(Ok(parse_ready(rest)));
                         }
-                    } else if let Some(rest) = line.strip_prefix(FAILED) {
-                        if let Some(tx) = ready_tx.take() {
-                            let _ = tx.send(Err(rest.trim().to_string()));
-                        }
+                    } else if let Some(rest) = line.strip_prefix(FAILED)
+                        && let Some(tx) = ready_tx.take()
+                    {
+                        let _ = tx.send(Err(rest.trim().to_string()));
                     }
                 }
                 if let Some(tx) = ready_tx.take() {
@@ -778,7 +778,9 @@ fn decode_wsl_output(b: &[u8]) -> String {
     let odd_nuls = b.iter().skip(1).step_by(2).filter(|x| **x == 0).count();
     if b.len() >= 4 && odd_nuls * 2 >= b.len() / 2 {
         let units: Vec<u16> = b
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units).replace('\u{feff}', "")

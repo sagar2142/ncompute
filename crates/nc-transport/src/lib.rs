@@ -246,10 +246,8 @@ impl Fabric {
             let keep = peers
                 .iter()
                 .any(|p| p.device_id == *id && p.fingerprint == peer.info.fingerprint);
-            if !keep {
-                if let Some(c) = &peer.conn {
-                    c.close(quinn::VarInt::from_u32(1), b"peer no longer authorized");
-                }
+            if !keep && let Some(c) = &peer.conn {
+                c.close(quinn::VarInt::from_u32(1), b"peer no longer authorized");
             }
             keep
         });
@@ -415,14 +413,13 @@ impl Fabric {
         }
         hb.abort();
         tracing::info!(%peer, reason = ?conn.close_reason(), "peer connection closed");
-        if let Some(p) = self.peers.write().get_mut(&peer) {
-            if p.conn
+        if let Some(p) = self.peers.write().get_mut(&peer)
+            && p.conn
                 .as_ref()
                 .is_some_and(|c| c.stable_id() == conn.stable_id())
-            {
-                p.conn = None;
-                p.monitor.connected_since = None;
-            }
+        {
+            p.conn = None;
+            p.monitor.connected_since = None;
         }
     }
 
@@ -464,11 +461,11 @@ impl Fabric {
         };
         if hb.is_echo {
             let now = self.epoch.elapsed().as_nanos() as u64;
-            if let Some(rtt) = now.checked_sub(hb.sent_unix_nanos) {
-                if let Some(p) = self.peers.write().get_mut(&peer) {
-                    p.monitor.heartbeats_echoed += 1;
-                    p.monitor.record_rtt(Duration::from_nanos(rtt));
-                }
+            if let Some(rtt) = now.checked_sub(hb.sent_unix_nanos)
+                && let Some(p) = self.peers.write().get_mut(&peer)
+            {
+                p.monitor.heartbeats_echoed += 1;
+                p.monitor.record_rtt(Duration::from_nanos(rtt));
             }
         } else {
             let echo = HeartbeatDatagram {
@@ -498,10 +495,10 @@ impl Fabric {
                 is_echo: false,
                 echo_seq: 0,
             };
-            if conn.send_datagram(hb.encode_to_vec().into()).is_ok() {
-                if let Some(p) = self.peers.write().get_mut(&peer) {
-                    p.monitor.heartbeats_sent += 1;
-                }
+            if conn.send_datagram(hb.encode_to_vec().into()).is_ok()
+                && let Some(p) = self.peers.write().get_mut(&peer)
+            {
+                p.monitor.heartbeats_sent += 1;
             }
         }
     }

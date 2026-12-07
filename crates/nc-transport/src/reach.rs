@@ -37,10 +37,10 @@ pub(crate) fn spawn_dispatch(state: Arc<SideState>, mut rx: mpsc::Receiver<SideD
                 if let Some(tx) = state.stun.lock().remove(&txid) {
                     let _ = tx.send(addr);
                 }
-            } else if let Some((id, msg)) = control::decode(&d.data) {
-                if let Some(tx) = state.relay.lock().remove(&id) {
-                    let _ = tx.send(msg);
-                }
+            } else if let Some((id, msg)) = control::decode(&d.data)
+                && let Some(tx) = state.relay.lock().remove(&id)
+            {
+                let _ = tx.send(msg);
             }
         }
     });

@@ -118,7 +118,7 @@ impl Hash32 {
         }
         let mut out = [0u8; 32];
         let bytes = s.as_bytes();
-        for (i, chunk) in bytes.chunks_exact(2).enumerate() {
+        for (i, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
             let hi = hex_val(chunk[0]).ok_or(HashParseError::Char)?;
             let lo = hex_val(chunk[1]).ok_or(HashParseError::Char)?;
             out[i] = (hi << 4) | lo;

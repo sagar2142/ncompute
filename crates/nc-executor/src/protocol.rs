@@ -107,24 +107,22 @@ pub enum TaskEvent {
 /// Parse one output line. Lines are untrusted workload output.
 pub fn parse_line(line: &str, stderr: bool) -> TaskEvent {
     let line = line.trim_end_matches(['\r', '\n']);
-    if !stderr {
-        if let Some(json) = line.strip_prefix(PREFIX) {
-            return match serde_json::from_str::<WorkloadEvent>(json) {
-                Ok(WorkloadEvent::Progress {
-                    fraction,
-                    step,
-                    message,
-                }) => TaskEvent::Workload(WorkloadEvent::Progress {
-                    fraction: fraction.clamp(0.0, 1.0),
-                    step,
-                    message: message.map(|m| truncate(m, 512)),
-                }),
-                Ok(ev) => TaskEvent::Workload(ev),
-                Err(_) => TaskEvent::Malformed {
-                    line: truncate(line.to_string(), 512),
-                },
-            };
-        }
+    if !stderr && let Some(json) = line.strip_prefix(PREFIX) {
+        return match serde_json::from_str::<WorkloadEvent>(json) {
+            Ok(WorkloadEvent::Progress {
+                fraction,
+                step,
+                message,
+            }) => TaskEvent::Workload(WorkloadEvent::Progress {
+                fraction: fraction.clamp(0.0, 1.0),
+                step,
+                message: message.map(|m| truncate(m, 512)),
+            }),
+            Ok(ev) => TaskEvent::Workload(ev),
+            Err(_) => TaskEvent::Malformed {
+                line: truncate(line.to_string(), 512),
+            },
+        };
     }
     TaskEvent::Output {
         stderr,

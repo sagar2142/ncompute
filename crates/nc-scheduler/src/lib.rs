@@ -171,10 +171,10 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
     } else if spec.placement.avoid_devices.contains(&c.device_id) {
         why.push("avoided by submitter".into());
     }
-    if let Some(pin) = spec.placement.pin_device {
-        if pin != c.device_id {
-            why.push("job is pinned to another device".into());
-        }
+    if let Some(pin) = spec.placement.pin_device
+        && pin != c.device_id
+    {
+        why.push("job is pinned to another device".into());
     }
     match spec.mode {
         ExecutionMode::Local if req.submitter_device != Some(c.device_id) => {
@@ -242,12 +242,12 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
             None
         }
     };
-    if let Some(h) = c.headroom.relevant(gpu) {
-        if h < MIN_HEADROOM_C {
-            why.push(format!(
-                "thermal headroom {h:.0} °C < {MIN_HEADROOM_C:.0} °C to critical"
-            ));
-        }
+    if let Some(h) = c.headroom.relevant(gpu)
+        && h < MIN_HEADROOM_C
+    {
+        why.push(format!(
+            "thermal headroom {h:.0} °C < {MIN_HEADROOM_C:.0} °C to critical"
+        ));
     }
     if why.is_empty() { Ok(gpu) } else { Err(why) }
 }
