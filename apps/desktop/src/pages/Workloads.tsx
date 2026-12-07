@@ -9,7 +9,7 @@ import { useJobAlertsSetting } from "../lib/jobAlerts";
 import { runtime as runtimeById, runtimeOf, type JobKind, type RuntimeId } from "../lib/jobRuntimes";
 import { failedOnly, pieceCounts, pieces } from "../lib/rerun";
 import { usePoll } from "../lib/store";
-import type { Dataset, JobHistoryItem, JobState, JobView, LocalTask } from "../lib/types";
+import type { Dataset, EnvironmentView, JobHistoryItem, JobState, JobView, LocalTask } from "../lib/types";
 import { JobComposer, RUNTIME_ICON, type RerunSubset } from "./JobComposer";
 import { JobRecipes, RECIPES, type Recipe } from "./JobRecipes";
 import { JobFilesPanel, PlanResults, ResultDownload } from "./JobWorkspaceDetail";
@@ -448,6 +448,8 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
               ["Runs", job.spec.project?.entry ?? (job.spec.command.join(" ") || "main.py")],
               ["Computers", only.length ? only.map(deviceName).join(", ") : job.spec.placement.pin_device ? deviceName(job.spec.placement.pin_device) : "Any in the group"],
               ["Resources", `${job.spec.resources.cpu_millicores / 1000} ${job.spec.resources.cpu_millicores === 1000 ? "core" : "cores"} · ${bytes(job.spec.resources.memory_bytes, 0)}${job.spec.resources.gpu ? ` · ${bytes(job.spec.resources.gpu.vram_bytes, 0)} GPU memory` : ""}`],
+              ["Priority", { low: "Low · gives way to other work", normal: "Normal", high: "High" }[job.spec.priority ?? "normal"]],
+              ...(job.environment ? [["Packages", packagesLine(job.environment)] as [string, string]] : []),
               ["Attempt", `${job.attempts} of ${job.max_retries + 1} · epoch ${job.epoch}`],
               ["Started", job.started_at ? new Date(job.started_at).toLocaleString([], { dateStyle: "medium", timeStyle: "medium" }) : "—"],
               ["Run time", ran != null ? duration(ran) : "—"],
@@ -527,6 +529,14 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
       {tab === "placement" && <Placement job={job} />}
     </>
   );
+}
+
+/** "pandas, numpy · ready, 48 MiB on 2 computers" */
+function packagesLine(env: EnvironmentView): string {
+  const where = `on ${env.holders} computer${env.holders === 1 ? "" : "s"}`;
+  const state = env.state === "ready" ? `ready${env.size_bytes != null ? `, ${bytes(env.size_bytes)}` : ""} ${where}`
+    : env.state === "installing" ? "being installed for the group" : "could not be installed";
+  return `${env.summary} · ${state}`;
 }
 
 function Placement({ job }: { job: JobView }) {

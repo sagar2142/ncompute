@@ -12,10 +12,16 @@ import {
 } from "../lib/jobRuntimes";
 import { csvItems, droppedFiles, encodeFiles, folderFiles, MAX_FILES, MAX_FILE_BYTES, MAX_ITEMS, sweepPlan } from "../lib/jobWorkspace";
 import type { DraftFile, ParameterDraft } from "../lib/jobWorkspace";
+import { MANIFEST, namesFromPackages, packageNames, packageProblem, packagesFromNames } from "../lib/packages";
 import { useAgent, usePoll } from "../lib/store";
-import type { BatchItem, Dataset, GpuCapacity, JobPlan, JobSpec, JobView, RoomView } from "../lib/types";
+import type { BatchItem, Dataset, GpuCapacity, JobPlan, JobSpec, JobView, Packages, Priority, RoomView } from "../lib/types";
 
 const cudaDriverMajor = 13;
+const PRIORITY_HINT: Record<Priority, string> = {
+  low: "Gives way to other work. If it saves checkpoints, it pauses while others need the computers and resumes later.",
+  normal: "When computers are busy, members' waiting jobs take turns.",
+  high: "Goes ahead of other waiting work and may pause low-priority jobs that save checkpoints.",
+};
 const cudaRequirements = { min_compute_capability: { major: 7, minor: 5 }, min_cuda_driver: `${cudaDriverMajor}.0` };
 
 export const defaultJob: JobSpec = {
@@ -85,6 +91,13 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
   const chosen = choose ? only.filter(id => members.some(device => device.id === id)) : [];
   const [estimate, setEstimate] = useState(base.estimate.reference_runtime_s?.toString() ?? "");
   const [retries, setRetries] = useState(base.max_retries);
+  const manager = room.my_role === "owner" || room.my_role === "admin";
+  const [priority, setPriority] = useState<Priority>(base.priority === "high" && !manager ? "normal" : base.priority ?? "normal");
+  // Packages: typed names, or the folder's requirements.txt / package.json. A rerun keeps its
+  // own packages (with any lock file) until they are edited.
+  const [pkgText, setPkgText] = useState(() => namesFromPackages(base.packages));
+  const [pkgTouched, setPkgTouched] = useState(false);
+  const [useFolderPkgs, setUseFolderPkgs] = useState(true);
   const [parts, setParts] = useState(base.plan ? 1 : (base.max_partitions ?? base.partitions ?? 1));
   // Automatic split: `parts` is then the most partitions the group host may choose.
   const [autoSplit, setAutoSplit] = useState(!base.plan && base.max_partitions != null);
@@ -135,6 +148,29 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
   const unavailableWorkers = workers.filter(id => !preparedGpus.some(device => device.id === id));
   const showEditor = mode !== "project" && !(mode === "training" && dataset && entry);
   const readyOn = (img: string) => online.filter(device => device.summary?.cached_images?.includes(img)).length;
+  const pkgKind = rt === "node" ? "node" : "python";
+  const folderManifest = mode === "project" ? selected.find(file => file.path === MANIFEST[pkgKind]) : undefined;
+
+  async function packagesSetting(): Promise<Packages | null> {
+    if (mode === "training") return null;
+    if (folderManifest && useFolderPkgs) {
+      const manifest = (await folderManifest.file.text()).replace(/\r\n/g, "\n");
+      if (pkgKind === "node") {
+        let deps: unknown;
+        try { deps = (JSON.parse(manifest) as { dependencies?: unknown }).dependencies; }
+        catch { throw new Error("The folder's package.json is not valid JSON."); }
+        if (!deps || typeof deps !== "object" || !Object.keys(deps).length) return null;
+        const lock = selected.find(file => file.path === "package-lock.json");
+        return { kind: pkgKind, manifest, ...(lock ? { lock: (await lock.file.text()).replace(/\r\n/g, "\n") } : {}) };
+      }
+      return { kind: pkgKind, manifest };
+    }
+    if (!pkgTouched && original?.packages?.kind === pkgKind) return original.packages;
+    const names = packageNames(pkgText);
+    const problem = packageProblem(pkgKind, names);
+    if (problem) throw new Error(problem);
+    return packagesFromNames(pkgKind, names);
+  }
 
   /** Resources, checkpoints and sweep parameters that suit a runtime, when the user kept the defaults. */
   function fitRuntime(next: RuntimeId, k: JobKind) {
@@ -159,6 +195,8 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
     fitRuntime(next, mode);
     if (mode === "project" && !runtimeById(next).entries.some(ext => entry.endsWith(ext))) setEntry(defaultEntry(paths, next));
     if (name === defaultName(mode, rt)) setName(defaultName(mode, next));
+    // Python and Node.js packages come from different registries.
+    if ((next === "node") !== (rt === "node")) { setPkgText(""); setPkgTouched(true); }
     setRt(next);
   }
 
@@ -169,6 +207,7 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
     fitRuntime(nextRt, next);
     if (next === "training" && memMiB < 2048) setMemMiB(2048);
     if (name === defaultName(mode, rt)) setName(defaultName(next, nextRt));
+    if ((nextRt === "node") !== (rt === "node")) { setPkgText(""); setPkgTouched(true); }
     setMode(next);
     setRt(nextRt);
     setError(null);
@@ -278,14 +317,15 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
       const partitioned = !!plan || count > 1 || auto;
       // The editor's file replaces any runtime's script from the job being rerun.
       const otherFiles = Object.fromEntries(Object.entries(base.inline_files).filter(([path]) => !RUNTIMES.some(item => item.file === path)));
+      const packages = await packagesSetting();
       const spec: JobSpec = {
-        ...base, name: name.trim(), image, project, plan, collect_outputs: true, command,
+        ...base, name: name.trim(), image, project, plan, collect_outputs: true, command, packages, installs: null,
         resources: { ...base.resources, cpu_millicores: Math.round(cores * 1000), memory_bytes: Math.round(memMiB * 2 ** 20), gpu: gpuResources() },
         checkpoint: { ...base.checkpoint, adapter: checkpoint, interval_seconds: checkpoint === "pytorch" ? base.checkpoint.interval_seconds ?? 60 : base.checkpoint.interval_seconds },
         placement: placementHints(),
         estimate: { ...base.estimate, class: estimateClass, reference_runtime_s: estimate === "" ? null : +estimate },
         mode: partitioned ? "DISTRIBUTED" : "AUTO",
-        max_retries: retries, partitions: auto ? null : partitioned ? count : null, max_partitions: auto ? parts : null,
+        max_retries: retries, priority, partitions: auto ? null : partitioned ? count : null, max_partitions: auto ? parts : null,
         reduce: !plan && (count > 1 || auto) && reduce,
         inline_files: mode === "project" || (mode === "training" && project?.entry) ? base.inline_files : { ...otherFiles, [r.file]: script },
       };
@@ -327,14 +367,14 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
   // The estimate of an automatic split needs the expected time; without it, show the usual one.
   const splitAuto = mode === "script" && autoSplit && estimate !== "" && parts >= 2;
   const estimateSpec: JobSpec | null = mode === "training" || !Number.isFinite(cores) || cores <= 0 || memMiB < 32 ? null : {
-    ...base, name: name.trim() || "Estimate", image, command, project: null, plan: null, collect_outputs: false, objects: [],
+    ...base, name: name.trim() || "Estimate", image, command, project: null, plan: null, collect_outputs: false, objects: [], packages: null, installs: null,
     inline_files: { [r.file]: "" },
     resources: { ...base.resources, cpu_millicores: Math.round(cores * 1000), memory_bytes: Math.round(memMiB * 2 ** 20), gpu: gpuResources() },
     placement: placementHints(),
     estimate: { ...base.estimate, class: estimateClass, reference_runtime_s: estimate === "" ? null : +estimate },
     mode: fanOut >= 2 || splitAuto ? "DISTRIBUTED" : "AUTO",
     partitions: splitAuto ? null : fanOut >= 2 ? fanOut : null, max_partitions: splitAuto ? parts : null,
-    reduce: splitAuto && reduce, max_retries: retries,
+    reduce: splitAuto && reduce, max_retries: retries, priority,
   };
   const k = kindOf(mode);
   const submitLabel = busy ? "Submitting…" : reading ? "Reading files…" : mode === "training" ? "Start training" : replay ? "Submit rerun" : fanOut >= 2 && mode !== "script" ? `Submit ${fanOut} runs` : "Submit job";
@@ -430,6 +470,26 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
               {original && rt === originalRuntime && original.image !== r.image && <p className="mt-3 font-mono text-[11px] text-ink-3">{original.image}</p>}
             </Card>
 
+            {mode !== "training" && <Card title="Packages" aside={<span>installed once per group</span>}>
+              <div className="flex flex-col gap-2">
+                {folderManifest && <label className="flex items-center gap-2 text-xs text-ink">
+                  <input type="checkbox" className="size-4 accent-[var(--accent)]" checked={useFolderPkgs} onChange={e => setUseFolderPkgs(e.target.checked)} />
+                  Install from <code>{folderManifest.path}</code> in the folder
+                </label>}
+                {!(folderManifest && useFolderPkgs) && <textarea
+                  aria-label="Packages"
+                  className={`${inputClass} h-16 py-1.5 font-mono text-xs`}
+                  placeholder={pkgKind === "python" ? "pandas\nscikit-learn==1.5.2" : "dayjs\nms@2.1.3"}
+                  value={pkgText}
+                  onChange={e => { setPkgText(e.target.value); setPkgTouched(true); }}
+                />}
+                <p className="text-[11px] leading-relaxed text-ink-3">
+                  {pkgKind === "python" ? "From PyPI, one per line (name or name==version)." : "From the npm registry, one per line (name or name@version)."}
+                  {" "}A computer whose owner allows package installs (Sharing) installs them once; the others get them from it.
+                </p>
+              </div>
+            </Card>}
+
             <Card title="Resources" aside={<span className="num">per run</span>}>
               <div className="grid grid-cols-2 gap-3">
                 <Field label="CPU cores"><input type="number" min={0.001} step="any" className={inputClass} value={cores} onChange={e => setCores(+e.target.value)} required /></Field>
@@ -458,6 +518,13 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
                     </label>
                   </div>}
                 </div>
+                <Field label="Priority" hint={PRIORITY_HINT[priority]}>
+                  <select className={inputClass} value={priority} onChange={e => setPriority(e.target.value as Priority)}>
+                    <option value="low">Low · uses spare capacity</option>
+                    <option value="normal">Normal</option>
+                    <option value="high" disabled={!manager}>High{manager ? "" : " · owners and admins"}</option>
+                  </select>
+                </Field>
                 {usesCuda && mode !== "training" && <Field label="Checkpoints" hint="Resume on another computer from the last saved training state.">
                   <select className={inputClass} value={checkpoint} onChange={e => setCheckpoint(e.target.value as JobSpec["checkpoint"]["adapter"])}>
                     <option value="none">None</option>

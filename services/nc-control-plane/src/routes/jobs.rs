@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use nc_api::codes;
 use nc_api::control::*;
-use nc_core::job::{JobKind, JobState};
+use nc_core::job::{JobKind, JobSpec, JobState, Priority};
 use nc_core::{AccountId, DeviceId, Epoch, JobId, RoomId};
 use serde::Deserialize;
 use sqlx::Row;
@@ -205,10 +205,22 @@ pub(crate) async fn submit_with_workers(
     mut req: SubmitJobRequest,
     workers: &[DeviceId],
 ) -> Result<JobView, AppError> {
-    if !room_role_for(s, room, owner).await?.can_submit() {
+    let role = room_role_for(s, room, owner).await?;
+    if !role.can_submit() {
         return Err(AppError::forbidden("viewers cannot submit jobs"));
     }
+    // High priority goes ahead of everyone's work, so the group's managers decide it.
+    if req.spec.priority == Priority::High && !role.can_manage() {
+        return Err(AppError::forbidden(
+            "Only the group's owner and admins can submit high-priority jobs.",
+        ));
+    }
     req.spec.validate().map_err(AppError::invalid)?;
+    if req.spec.installs.is_some() {
+        return Err(AppError::invalid(
+            "List the job's packages in `packages`; the group installs them.",
+        ));
+    }
     if let Some(d) = req.submitter_device {
         let owned = sqlx::query("SELECT 1 FROM devices WHERE id = $1 AND owner_id = $2")
             .bind(d.0)
@@ -263,6 +275,9 @@ pub(crate) async fn submit_with_workers(
             .ok_or_else(|| AppError::conflict("The submission ID is already in use."));
     }
     crate::workspaces::save_project(&mut tx, room, id, &req.files).await?;
+    // Its packages (ADR-0029): installed once for the group, before it (or its stages) run.
+    let install =
+        crate::environments::ensure(&mut tx, room, owner, req.submitter_device, &req.spec).await?;
     if let Some(c) = &split {
         // Shown as the group's decision: how many partitions, and why.
         let decision = nc_scheduler::Decision {
@@ -307,6 +322,11 @@ pub(crate) async fn submit_with_workers(
     )
     .await?;
     tx.commit().await?;
+    if let Some(j) = install
+        && let Err(e) = placement::try_place(s, j).await
+    {
+        tracing::warn!(job = %j, error = ?e, "initial install placement deferred");
+    }
     // Place immediately (the background loop retries if nothing is eligible yet).
     if stages.is_empty()
         && let Err(e) = placement::try_place(s, id).await
@@ -892,6 +912,8 @@ pub(crate) async fn view(s: &AppState, id: uuid::Uuid) -> Result<JobView, AppErr
         Vec::new()
     };
     let objects = crate::objects::for_scope(s, id).await?;
+    let spec: JobSpec = serde_json::from_value(r.get(17)).map_err(anyhow::Error::from)?;
+    let environment = crate::environments::view(s, r.get(0), &spec).await?;
     Ok(JobView {
         id: JobId(id),
         room_id: RoomId(r.get(0)),
@@ -913,7 +935,7 @@ pub(crate) async fn view(s: &AppState, id: uuid::Uuid) -> Result<JobView, AppErr
         created_at: r.get(14),
         started_at: r.get(15),
         finished_at: r.get(16),
-        spec: serde_json::from_value(r.get(17)).map_err(anyhow::Error::from)?,
+        spec,
         decision,
         executions,
         checkpoints,
@@ -923,5 +945,6 @@ pub(crate) async fn view(s: &AppState, id: uuid::Uuid) -> Result<JobView, AppErr
         partition: r.get::<Option<i32>, _>(20).map(|p| p as u32),
         children,
         objects,
+        environment,
     })
 }

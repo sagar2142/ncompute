@@ -56,6 +56,7 @@ impl Default for SharingPolicy {
                 allow_network: false,
                 allowed_images: vec!["ncompute/worker-python:*".into()],
                 egress_allow: Vec::new(),
+                allow_package_installs: false,
             },
         }
     }
@@ -200,6 +201,11 @@ pub struct WorkloadPermissions {
     /// `*.example.com` for its subdomains). Empty = any public destination.
     #[serde(default)]
     pub egress_allow: Vec<String>,
+    /// Install the packages a group's jobs list (ADR-0029): an installing job may download
+    /// from PyPI or the npm registry only, through the egress proxy, even without
+    /// `allow_network`. Off by default: it uses this computer's connection.
+    #[serde(default)]
+    pub allow_package_installs: bool,
 }
 
 impl NetworkShare {
@@ -413,6 +419,7 @@ mod tests {
             allow_network: false,
             allowed_images: vec!["ncompute/worker-python:*".into(), "exact:1".into()],
             egress_allow: Vec::new(),
+            allow_package_installs: false,
         };
         assert!(w.image_allowed("ncompute/worker-python:3.12-cpu"));
         assert!(w.image_allowed("exact:1"));

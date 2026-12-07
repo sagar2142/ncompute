@@ -495,6 +495,9 @@ pub struct JobView {
     /// Objects this job (or group) published.
     #[serde(default)]
     pub objects: Vec<ObjectView>,
+    /// The packages it lists, installed once for the group (ADR-0029).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<EnvironmentView>,
 }
 
 /// A device publishes a named object its workload left in `/nc/out/objects/<name>`
@@ -518,6 +521,33 @@ pub struct ObjectView {
     pub size_bytes: u64,
     /// Devices holding it, online first.
     pub holders: Vec<DeviceId>,
+    pub created_at: DateTime<Utc>,
+    /// Where it is mounted under `/nc/in` when not at `objects/<name>`: a job's package
+    /// environment (`env` or `node_modules`, ADR-0029).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount: Option<String>,
+}
+
+/// A device fetched an environment for a job and keeps it (ADR-0029).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObjectHeld {
+    pub manifest_hash: String,
+}
+
+/// A job's package environment, as shown on the job (ADR-0029).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnvironmentView {
+    pub id: uuid::Uuid,
+    pub kind: nc_core::environment::EnvironmentKind,
+    /// "pandas, numpy and 2 more"
+    pub summary: String,
+    /// `ready`, `installing` or `failed`.
+    pub state: String,
+    /// The job that installs (or installed) it.
+    pub install_job: Option<JobId>,
+    pub size_bytes: Option<u64>,
+    /// Computers that keep a copy.
+    pub holders: u32,
     pub created_at: DateTime<Utc>,
 }
 

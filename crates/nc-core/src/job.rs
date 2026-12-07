@@ -243,6 +243,47 @@ pub struct WorkEstimate {
     pub long_running: bool,
 }
 
+/// How urgently a job runs when the group's computers are busy (fair sharing, ADR-0028).
+///
+/// Waiting jobs are placed highest priority first; within one priority, the jobs of the member
+/// using the least of the group's computers go first. A job that has waited may pause running
+/// jobs of a lower priority that save checkpoints: they save one, stop, and resume from it later.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    /// Runs on spare capacity and gives way to other work.
+    Low,
+    #[default]
+    Normal,
+    /// Goes ahead of other work. Only the group's owner and admins submit it.
+    High,
+}
+
+impl Priority {
+    pub fn is_normal(&self) -> bool {
+        *self == Self::Normal
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::High => "high",
+        }
+    }
+
+    /// The stored spec's `priority` (absent: normal).
+    pub fn parse(s: Option<&str>) -> Self {
+        match s {
+            Some("low") => Self::Low,
+            Some("high") => Self::High,
+            _ => Self::Normal,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobSpec {
     pub name: String,
@@ -287,6 +328,18 @@ pub struct JobSpec {
     pub plan: Option<crate::workspace::JobPlan>,
     #[serde(default)]
     pub collect_outputs: bool,
+    /// Fair sharing (see [`Priority`]). Stages of a split job have their job's priority.
+    #[serde(default, skip_serializing_if = "Priority::is_normal")]
+    pub priority: Priority,
+    /// Packages the job needs (ADR-0029): installed once per group, image and package list,
+    /// shared peer-to-peer and mounted read-only (`/nc/in/env` on `PYTHONPATH`, or
+    /// `/nc/in/node_modules`). The job is placed once they are installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packages: Option<crate::environment::Packages>,
+    /// Set by the control plane only, on the job that installs an environment: it may reach
+    /// the package registry (owner `allow_package_installs`) and publishes object `env`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installs: Option<crate::environment::EnvironmentKind>,
 }
 
 impl JobSpec {
@@ -403,6 +456,17 @@ impl JobSpec {
                 ));
             }
         }
+        if let Some(p) = &self.packages {
+            p.validate()?;
+            if p.kind == crate::environment::EnvironmentKind::Node && self.image != NODE_IMAGE {
+                return Err(format!(
+                    "Node.js packages need the Node.js environment ({NODE_IMAGE})."
+                ));
+            }
+            if self.installs.is_some() {
+                return Err("A job that installs packages lists none itself.".into());
+            }
+        }
         Ok(())
     }
 
@@ -486,6 +550,9 @@ mod tests {
             plan: None,
             max_partitions: None,
             collect_outputs: false,
+            priority: Priority::Normal,
+            packages: None,
+            installs: None,
         };
         assert!(spec.validate().is_ok());
         for bad in ["../x", "/etc/passwd", "a/../../b", "a\\b", ""] {

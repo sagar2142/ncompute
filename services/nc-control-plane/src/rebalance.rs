@@ -106,7 +106,7 @@ async fn pass(
     let rows = sqlx::query(
         "SELECT j.id, j.room_id, j.current_epoch, j.lease_holder, j.spec, j.progress, je.gpu_index
          FROM jobs j JOIN job_executions je ON je.job_id = j.id AND je.epoch = j.current_epoch
-         WHERE j.state = 'RUNNING' AND j.lease_holder IS NOT NULL",
+         WHERE j.state = 'RUNNING' AND j.lease_holder IS NOT NULL AND j.preempt_requested_at IS NULL",
     )
     .fetch_all(&s.pool)
     .await?;

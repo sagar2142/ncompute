@@ -44,6 +44,8 @@ Use the [Linux worker kit](docs/runbooks/linux-worker.md) to add CPU cores and R
 - **Batch job**. Use a folder of files or a CSV with column names on the first row. Each selected file or CSV row runs and retries independently. Python can read the input as JSON with `json.loads(os.environ["NC_BATCH_ITEM"])`.
 - **Experiment sweep**. Enter JSON lists for the parameters. Ncompute runs every combination and shows the results side by side. Python can read the trial parameters with `json.loads(os.environ["NC_PARAMETERS"])` and report metrics with `ncompute.result(...)`.
 - **Computers**. A job runs on any computer in the group by default. Choose **Computers → Choose computers** to keep it on this PC, on the other computers, or on the ones you tick. A batch or sweep spreads its runs over them. If none of them can take the job, it waits.
+- **Priority and fair sharing**. Waiting jobs go in priority order, and within a priority the member using the fewest of the group's computers goes next, so one person's large sweep does not hold up everyone else. Mark background work **Low** under **Placement → Priority**. Owners and admins can mark a job **High**. A job that has waited about 20 seconds and fits nowhere pauses lower-priority jobs that save checkpoints (PyTorch training, for example). They continue from that checkpoint once there is room again, and the pause does not use up a retry.
+- **Packages**. List the Python packages (as in `requirements.txt`) or Node.js dependencies a job needs in its **Packages** card, or, for a project folder, keep **Install from requirements.txt in the folder** (or `package.json`) ticked. The group installs them once, on a computer whose owner turned on **Sharing → Install packages for the group's jobs**, and the computers that run the job fetch them from the group, not from the internet. Jobs still run without network and see the packages read-only (`/nc/in/env` for Python, `/nc/in/node_modules` for Node.js). Packages come from PyPI and npm only; wheels and pure-Python or pure-JavaScript packages work, packages that must compile code do not. The installing job is in the job list with its log, and a job whose packages cannot be installed fails with the reason.
 - **Job history**. Open a run to download reviewed inputs, saved outputs, or the log tail. Open an individual batch item or trial to see its own files. **Rerun** opens an editable copy and reuses the saved inputs until you select new ones. When some items or trials of a batch or sweep fail, the job says how many succeeded and **Rerun N items** runs only the failed ones. The results of the others stay with the first run.
 
 Project snapshots and per-run outputs each support up to 512 files and 8 MiB total. Batches and sweeps support up to 256 items or trials. Write downloadable files under `/nc/out`.
@@ -65,7 +67,7 @@ jobs = count_primes.map([10_000, 20_000])  # one job each, all at once
 print([job.result() for job in jobs])
 ```
 
-Arguments and return values must be JSON, because they come back from another computer. The function must be self-contained: import what it needs, and pass everything else as arguments (the decorator says what is missing). Use `group="Name"` when you are in several groups, `computers=["desk", "laptop"]` to run only on those computers, and `gpu="4 GiB"` for the PyTorch CUDA environment. Failures raise `ncompute.RemoteError` with the job's log tail.
+Arguments and return values must be JSON, because they come back from another computer. The function must be self-contained: import what it needs, and pass everything else as arguments (the decorator says what is missing). Use `group="Name"` when you are in several groups, `computers=["desk", "laptop"]` to run only on those computers, `gpu="4 GiB"` for the PyTorch CUDA environment and `packages=["pandas==2.2.3"]` for packages the group installs once (see **Packages** above). Failures raise `ncompute.RemoteError` with the job's log tail.
 
 ### Run scripts from a terminal
 
@@ -75,13 +77,14 @@ Installing the SDK also installs the `ncompute` command (or run `python -m ncomp
 ncompute run train.py -- --epochs 3                  # arguments after -- go to the script
 ncompute run ./project --entry main.py --on desk -o results/
 ncompute run job.sh --cpu 4 --memory "8 GiB"
+ncompute run plot.py --packages "matplotlib pandas"  # or --requirements requirements.txt
 ncompute jobs                                        # recent jobs; IDs can be shortened
 ncompute logs last --follow
 ncompute result 3f2a1c
 ncompute outputs 3f2a1c -o results/
 ```
 
-Python (`.py`), JavaScript (`.js`, `.mjs`, `.cjs`) and Bash (`.sh`) scripts run in their environments; `--gpu` uses PyTorch CUDA. A folder's files are in `/nc/in/project`, and files the script writes to its working directory come back with `-o`. The same files as in the app are left out of a folder: `.git`, `.venv`, `node_modules`, `__pycache__`, `.env` files and keys. `ncompute run` exits 1 when the job fails, so it works in scripts.
+Python (`.py`), JavaScript (`.js`, `.mjs`, `.cjs`) and Bash (`.sh`) scripts run in their environments; `--gpu` uses PyTorch CUDA. A folder's files are in `/nc/in/project`, and files the script writes to its working directory come back with `-o`. The same files as in the app are left out of a folder: `.git`, `.venv`, `node_modules`, `__pycache__`, `.env` files and keys. A folder's `requirements.txt` (or `package.json` dependencies, with `package-lock.json` if present) becomes the job's packages; `--no-packages` leaves them out. `ncompute run` exits 1 when the job fails, so it works in scripts.
 
 ### Run notebook cells on another computer
 
@@ -97,7 +100,7 @@ import math
 [n for n in range(2, limit) if all(n % d for d in range(2, math.isqrt(n) + 1))]
 ```
 
-The cell runs on a computer of your group and its prints appear as they happen. The value of its last line comes back like a local cell's (or into the variable named by `--out`). The cell starts in a fresh Python, so send notebook variables with `--in` (JSON values) and import what it needs inside it. Other options: `--on COMPUTER`, `--gpu`, `--runtime pytorch`, `--outputs FOLDER` and `--no-wait`. A failing cell raises `RemoteError` with the traceback, pointing at the cell's own line. `%ncompute jobs` and the other commands work as line magics.
+The cell runs on a computer of your group and its prints appear as they happen. The value of its last line comes back like a local cell's (or into the variable named by `--out`). The cell starts in a fresh Python, so send notebook variables with `--in` (JSON values) and import what it needs inside it. Other options: `--on COMPUTER`, `--gpu`, `--runtime pytorch`, `--priority low`, `--packages "pandas scipy"` or `--requirements FILE`, `--outputs FOLDER` and `--no-wait`. A failing cell raises `RemoteError` with the traceback, pointing at the cell's own line. `%ncompute jobs` and the other commands work as line magics.
 
 ### Ready-to-run jobs and workflows
 

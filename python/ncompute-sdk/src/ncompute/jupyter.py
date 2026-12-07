@@ -21,6 +21,10 @@ value of its last line comes back like a local cell's. Options:
     --outputs FOLDER    save the files the cell wrote to its working directory here
     --no-wait           return the job at once; ``job.result()`` waits for the value
     --name NAME         job name (default: notebook-cell)
+    --priority LEVEL    low (gives way to other work), normal, or high (owners and admins)
+    --packages LIST     PyPI packages the cell imports, like "pandas scikit-learn==1.5.2":
+                        installed once for the group and shared with its computers
+    --requirements FILE install the packages listed in this requirements.txt
 
 The cell runs in a fresh Python on the other computer: import what it needs inside it, and
 pass data with --in. ``%ncompute jobs`` and other ``ncompute`` commands work as line magics.
@@ -38,7 +42,7 @@ from typing import Any, TextIO
 
 from .client import Agent
 from .cli import RUNTIMES, UsageError, follow, main as cli_main, save_outputs, unwrap
-from .remoting import RemoteError, RemoteJob, _bytes, _raised, find_group, placement
+from .remoting import RemoteError, RemoteJob, _bytes, _raised, find_group, packages_setting, placement
 
 __all__ = ["load_ipython_extension", "run_cell", "build_cell_program"]
 
@@ -127,6 +131,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--no-wait", action="store_true")
     p.add_argument("--name", default="notebook-cell")
     p.add_argument("--retries", type=int, default=2)
+    p.add_argument("--priority", choices=("low", "normal", "high"), default="normal")
+    p.add_argument("--packages")
+    p.add_argument("--requirements")
     return p
 
 
@@ -177,6 +184,13 @@ def run_cell(line: str, cell: str, namespace: dict, *, agent: Agent | None = Non
     gpu_bytes = _bytes(a.gpu) if a.gpu is not None else (512 * 1024**2 if runtime == "cuda" else None)
     if a.out is not None and not a.out.isidentifier():
         raise UsageError(f"--out takes a variable name, not {a.out!r}")
+    if a.packages and a.requirements:
+        raise UsageError("Use --packages or --requirements, not both")
+    if a.requirements and not Path(a.requirements).is_file():
+        raise UsageError(f"{a.requirements} is not a file")
+    packages = (packages_setting("python", a.packages) if a.packages else
+                packages_setting("python", manifest=Path(a.requirements).read_text(encoding="utf-8"))
+                if a.requirements else None)
     program = build_cell_program(cell)
     variables = _variables(a.inputs, namespace)
     agent = agent or Agent()
@@ -198,6 +212,8 @@ def run_cell(line: str, cell: str, namespace: dict, *, agent: Agent | None = Non
         "partitions": None,
         "inline_files": {"main.py": program, "cell.py": cell, "vars.json": variables},
         "collect_outputs": bool(a.outputs),
+        **({} if a.priority == "normal" else {"priority": a.priority}),
+        **({} if packages is None else {"packages": packages}),
     }
     job = agent.submit(group["id"], spec)
     if a.no_wait:

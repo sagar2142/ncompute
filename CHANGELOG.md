@@ -16,6 +16,27 @@ versioning: SemVer (pre-1.0, minor bumps may break).
   cell. Its prints appear as it runs and the value of its last line comes back, or into a variable
   with `--out`. `--in` sends notebook variables along; a failing cell raises `RemoteError` with a
   traceback that points at the cell's own line.
+- Fair sharing in a group (ADR-0028). Waiting jobs are placed highest priority first, then the
+  member using the fewest of the group's computers goes next, so one member's sweep of a hundred
+  trials no longer holds up another member's single job. Jobs have a priority: **Low**, **Normal**
+  or **High** (High for the group's owner and admins), set in the job editor, with
+  `ncompute run --priority`, `%%ncompute --priority` or `@remote(priority=...)`.
+- Making room: a waiting job that fits nowhere pauses lower-priority jobs that save checkpoints on
+  one computer. Each saves a checkpoint, goes back in the queue and later continues from it on any
+  computer it may run on, without using up a retry. The waiting job says which computer it is
+  making room on. Control plane flags: `--preempt-after-s` (default 20), `--preempt-min-run-s`
+  (default 60) and `--no-preemption`.
+- Packages for a job (ADR-0029): list Python packages (`requirements.txt` style) or Node.js
+  dependencies (`package.json`, with `package-lock.json` if there is one) and the group installs
+  them once, on a computer whose owner allows it, and shares them peer-to-peer with the computers
+  that run the jobs. Jobs still run without network and see the packages read-only. In the job
+  editor's **Packages** card, with `ncompute run` (the folder's `requirements.txt` or
+  `package.json`, or `--packages` and `--requirements`), `%%ncompute --packages` and
+  `@remote(packages=[...])`. The installing job appears in the job list with its log; a job whose
+  packages cannot be installed fails with the reason. Packages from PyPI and npm only: no URLs,
+  Git, local paths or index options.
+- Sharing setting **Install packages for the group's jobs** (off by default). The install
+  reaches only PyPI and the npm registry, through the computer's egress proxy.
 
 ### Security
 - `serde_with` 3.21 (from 3.17), used by the Docker client, MongoDB driver and Tauri: a map

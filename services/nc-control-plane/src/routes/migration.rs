@@ -748,6 +748,15 @@ pub async fn ack_command(
                 .execute(&mut *tx)
                 .await?;
         }
+        // A job making room for a higher-priority one saved its checkpoint (or could not).
+        DeviceCommand::Checkpoint {
+            migration_id: None,
+            job_id,
+            epoch,
+            ..
+        } => {
+            wake.extend(crate::fairshare::checkpoint_done(&mut tx, job_id, epoch, ack.ok).await?);
+        }
         _ => {}
     }
     tx.commit().await?;
@@ -1002,12 +1011,15 @@ pub(crate) async fn retention_sweep(s: &AppState) -> Result<u64, AppError> {
     let o = sqlx::query(
         "DELETE FROM objects o USING jobs j WHERE j.id = o.scope_job
            AND j.state IN ('SUCCEEDED','FAILED','CANCELLED') AND j.finished_at < now() - make_interval(secs => $1)
+           AND NOT EXISTS (SELECT 1 FROM environments e WHERE e.install_job = o.scope_job
+                           AND e.last_used_at > now() - make_interval(days => $2))
            AND NOT (o.name = 'training-state' AND EXISTS (
                SELECT 1 FROM automations a WHERE a.room_id=j.room_id AND a.training IS NOT NULL
                  AND (o.scope_job = a.jobs[a.step+1] OR (a.status <> 'succeeded' AND o.scope_job = a.jobs[a.step]))
            ))",
     )
     .bind(r.linger.as_secs_f64())
+    .bind(crate::environments::KEEP_UNUSED_DAYS as i32)
     .execute(&s.pool)
     .await?
     .rows_affected();

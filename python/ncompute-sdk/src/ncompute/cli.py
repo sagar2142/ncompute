@@ -31,7 +31,8 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .client import Agent, AgentError
-from .remoting import CPU_IMAGE, GPU_IMAGE, RemoteError, _bytes, _raised, find_group, placement
+from .remoting import (CPU_IMAGE, GPU_IMAGE, PRIORITIES, RemoteError, _bytes, _raised, find_group, packages_setting,
+                       placement)
 
 __all__ = ["main", "follow", "collect_files", "build_spec", "resolve_job", "save_outputs", "unwrap"]
 
@@ -131,9 +132,39 @@ def runtime_for(entry: str, runtime: str | None, gpu: bool) -> str:
     raise UsageError(f"Cannot run {entry}: use a .py, .js, .mjs, .cjs or .sh script")
 
 
+def packages_for(runtime: str, target: Path, files: dict[str, bytes], *, names: str | None,
+                 requirements: str | None, use_folder: bool) -> tuple[dict | None, str]:
+    """The job's packages (ADR-0029) and where they came from: --packages, --requirements, or
+    the folder's requirements.txt (Python, Bash) or package.json (Node.js)."""
+    kind = "node" if runtime == "node" else "python"
+    if names and requirements:
+        raise UsageError("Use --packages or --requirements, not both")
+    if names:
+        return packages_setting(kind, names), "--packages"
+    if requirements:
+        path = Path(requirements)
+        if not path.is_file():
+            raise UsageError(f"{requirements} is not a file")
+        lock = path.with_name("package-lock.json")
+        return packages_setting(kind, manifest=path.read_text(encoding="utf-8"),
+                                lock=lock.read_text(encoding="utf-8") if kind == "node" and lock.is_file() else None), path.name
+    if not use_folder or not target.is_dir():
+        return None, ""
+    manifest = "package.json" if kind == "node" else "requirements.txt"
+    if manifest not in files:
+        return None, ""
+    if kind == "node":
+        deps = json.loads(files[manifest].decode("utf-8") or "{}").get("dependencies") or {}
+        if not deps:
+            return None, ""
+    lock = files.get("package-lock.json") if kind == "node" else None
+    return packages_setting(kind, manifest=files[manifest].decode("utf-8"),
+                            lock=None if lock is None else lock.decode("utf-8")), manifest
+
+
 def build_spec(*, name: str, entry: str, runtime: str, args: list[str], cpu: float, memory: int | str,
                gpu: int | str | None, retries: int, env: dict[str, str], placement_: dict,
-               estimate_s: int | None) -> dict:
+               estimate_s: int | None, priority: str = "normal", packages: dict | None = None) -> dict:
     """The job settings for a project folder whose files are sent with the job."""
     gpu_bytes = None if gpu is None else _bytes(gpu)
     if runtime == "cuda" and gpu_bytes is None:
@@ -170,6 +201,8 @@ def build_spec(*, name: str, entry: str, runtime: str, args: list[str], cpu: flo
         "inline_files": {},
         "project": project,
         "collect_outputs": True,
+        **({} if priority == "normal" else {"priority": priority}),
+        **({} if packages is None else {"packages": packages}),
     }
 
 
@@ -422,6 +455,7 @@ def cmd_show(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
         ("State", describe(job)),
         ("Progress", f"{p.get('fraction', 0):.0%}" + (f" - {p['message']}" if p.get("message") else "") if p else ""),
         ("Attempts", f"{job.get('attempts', 0)} of {job.get('max_retries', 0) + 1}"),
+        ("Packages", f"{job['environment']['summary']} ({job['environment']['state']})" if job.get("environment") else ""),
         ("Submitted", _age(job.get("created_at"))),
         ("Finished", _age(job.get("finished_at"))),
     ]
@@ -494,15 +528,20 @@ def cmd_run(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
         if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
             raise UsageError(f"--env takes NAME=VALUE, not {item!r}")
         env[key] = value
+    packages, source = packages_for(runtime, target, files, names=a.packages, requirements=a.requirements,
+                                    use_folder=not a.no_packages)
     group = find_group(agent, a.group, "--group NAME")
     spec = build_spec(
         name=a.name or (target.resolve().name if target.is_dir() else target.stem), entry=entry,
         runtime=runtime, args=a.args, cpu=a.cpu, memory=a.memory, gpu=a.gpu, retries=a.retries, env=env,
-        placement_=placement(group, a.on or None), estimate_s=a.estimate,
+        placement_=placement(group, a.on or None), estimate_s=a.estimate, priority=a.priority, packages=packages,
     )
     job = submit_files(agent, group["id"], spec, files)
     note = f", {skipped} left out" if skipped else ""
     sys.stderr.write(f"Started {job['id'][:8]} in {group['name']} ({len(files)} file{'s' * (len(files) != 1)}{note})\n")
+    if job.get("environment"):
+        state = "ready" if job["environment"].get("state") == "ready" else "installed once for the group first"
+        sys.stderr.write(f"Packages from {source}: {job['environment']['summary']} ({state})\n")
     if a.detach:
         out.write(job["id"] + "\n")
         return 0
@@ -551,6 +590,13 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--env", action="append", default=[], metavar="NAME=VALUE", help="environment variable")
     run.add_argument("--exclude", action="append", default=[], metavar="PATTERN", help="leave matching files out")
     run.add_argument("--retries", type=int, default=2, help="runs again if its computer goes away (default 2)")
+    run.add_argument("--priority", choices=PRIORITIES, default="normal",
+                     help="low gives way to other work; high (owners and admins) goes first")
+    run.add_argument("--packages", metavar="LIST",
+                     help='packages to install, like "pandas numpy==2.1.3" or "ms@2.1.3" (default: requirements.txt '
+                          'in the folder, or package.json for Node.js)')
+    run.add_argument("--requirements", metavar="FILE", help="a requirements.txt (or package.json for Node.js) to install")
+    run.add_argument("--no-packages", action="store_true", help="do not install the folder's requirements.txt or package.json")
     run.add_argument("--estimate", type=int, metavar="SECONDS", help="rough runtime, to help placement")
     run.add_argument("--detach", "-d", action="store_true", help="print the job ID and return at once")
     run.add_argument("--output", "-o", metavar="FOLDER", help="save the job's output files here when it succeeds")

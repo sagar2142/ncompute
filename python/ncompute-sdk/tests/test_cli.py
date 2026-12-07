@@ -272,3 +272,50 @@ def test_the_module_runs_as_a_command(tmp_path):
 
     p = subprocess.run([sys.executable, "-m", "ncompute", "--help"], capture_output=True, text=True)
     assert p.returncode == 0 and "run" in p.stdout and "outputs" in p.stdout
+
+
+def test_priority_is_sent_when_not_normal(agent, tmp_path):
+    script = write(tmp_path / "p.py", "print(1)")
+    assert run(agent, "run", str(script), "-d") == 0
+    assert "priority" not in agent.specs[-1][1]
+    assert run(agent, "run", str(script), "--priority", "low", "-d") == 0
+    assert agent.specs[-1][1]["priority"] == "low"
+
+
+def test_packages_come_from_the_folder_or_the_command_line(agent, tmp_path):
+    project = tmp_path / "proj"
+    write(project / "main.py", "print('hi')")
+    write(project / "requirements.txt", "# tables\ntabulate==0.9.0\n")
+    assert run(agent, "run", str(project), "-d") == 0
+    assert agent.specs[-1][1]["packages"] == {"kind": "python", "manifest": "# tables\ntabulate==0.9.0\n"}
+    assert run(agent, "run", str(project), "--no-packages", "-d") == 0
+    assert "packages" not in agent.specs[-1][1]
+    assert run(agent, "run", str(project), "--packages", "pandas, numpy==2.1.3", "-d") == 0
+    assert agent.specs[-1][1]["packages"] == {"kind": "python", "manifest": "pandas\nnumpy==2.1.3\n"}
+
+    node = tmp_path / "web"
+    write(node / "index.mjs", "console.log(1)")
+    write(node / "package.json", '{"name": "web", "dependencies": {"ms": "2.1.3"}}')
+    write(node / "package-lock.json", '{"lockfileVersion": 3}')
+    assert run(agent, "run", str(node), "-d") == 0
+    sent = agent.specs[-1][1]["packages"]
+    assert sent["kind"] == "node" and '"ms": "2.1.3"' in sent["manifest"] and sent["lock"] == '{"lockfileVersion": 3}'
+
+    script = write(tmp_path / "one.mjs", "console.log(1)")
+    assert run(agent, "run", str(script), "--packages", "ms@2.1.3 @scope/pkg", "-d") == 0
+    deps = __import__("json").loads(agent.specs[-1][1]["packages"]["manifest"])["dependencies"]
+    assert deps == {"ms": "2.1.3", "@scope/pkg": "latest"}
+
+    reqs = write(tmp_path / "reqs.txt", "idna==3.10\n")
+    assert run(agent, "run", str(tmp_path / "proj" / "main.py"), "--requirements", str(reqs), "-d") == 0
+    assert agent.specs[-1][1]["packages"]["manifest"] == "idna==3.10\n"
+
+
+def test_package_mistakes_are_reported_before_sending(agent, tmp_path, capsys):
+    script = write(tmp_path / "p.py", "print(1)")
+    count = len(agent.specs)
+    assert run(agent, "run", str(script), "--packages", "a", "--requirements", str(script)) == 2
+    assert "not both" in capsys.readouterr().err
+    assert run(agent, "run", str(script), "--packages=-r other.txt") == 2
+    assert run(agent, "run", str(script), "--requirements", str(tmp_path / "missing.txt")) == 2
+    assert len(agent.specs) == count

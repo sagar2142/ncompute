@@ -135,3 +135,21 @@ def test_the_extension_registers_a_line_and_cell_magic(agent, monkeypatch, capsy
     assert "Lab" not in capsys.readouterr().err
     assert magic("--in nothing", "1") is None, "mistakes are printed, not raised as tracebacks"
     assert "There is no variable named nothing" in capsys.readouterr().err
+
+
+def test_cells_can_run_at_low_priority(agent):
+    cell(agent, "--priority low", "1")
+    assert agent.specs[-1][1]["priority"] == "low"
+    with pytest.raises(UsageError, match="invalid choice"):
+        cell(agent, "--priority urgent", "1")
+
+
+def test_cells_can_list_packages(agent, tmp_path):
+    cell(agent, '--packages "pandas numpy==2.1.3"', "1")
+    assert agent.specs[-1][1]["packages"] == {"kind": "python", "manifest": "pandas\nnumpy==2.1.3\n"}
+    reqs = tmp_path / "requirements.txt"
+    reqs.write_text("idna==3.10\n", encoding="utf-8")
+    cell(agent, f'--requirements "{reqs}"', "1")
+    assert agent.specs[-1][1]["packages"]["manifest"] == "idna==3.10\n"
+    with pytest.raises(UsageError, match="not both"):
+        cell(agent, f'--packages pandas --requirements "{reqs}"', "1")

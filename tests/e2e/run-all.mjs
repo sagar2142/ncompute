@@ -37,6 +37,8 @@ const SCENARIOS = [
   { file: "17-objects.mjs" },
   { file: "18-workspace-jobs.mjs" },
   { file: "19-cli-notebook.mjs" },
+  { file: "20-fair-share.mjs", ref: true, cpArgs: `${BASE_CP_ARGS} --preempt-after-s 5 --preempt-min-run-s 10` },
+  { file: "21-packages.mjs" },
 ];
 const FAILURE = /MISMATCH|unexpected outcome|did not resume|dead device was re-granted|NOT VERIFIED|NOT EXERCISED|NOT automatic|^FAILED/m;
 

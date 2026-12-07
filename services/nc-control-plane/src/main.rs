@@ -48,6 +48,15 @@ struct Cli {
     /// otherwise 20% of running jobs).
     #[arg(long)]
     migration_budget_min_per_hour: Option<u32>,
+    /// Never pause lower-priority jobs to make room for waiting ones (fair sharing).
+    #[arg(long)]
+    no_preemption: bool,
+    /// Seconds a job waits before it may pause lower-priority jobs (default 20).
+    #[arg(long)]
+    preempt_after_s: Option<i64>,
+    /// Seconds a job runs before it may be paused for a higher-priority one (default 60).
+    #[arg(long)]
+    preempt_min_run_s: Option<i64>,
     /// Public `host:port` of the relay (UDP) offered to devices; requires --relay-secret.
     #[arg(long, env = "NC_RELAY_ADDR")]
     relay_addr: Option<String>,
@@ -127,6 +136,13 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(v) = cli.migration_budget_min_per_hour {
         config.rebalance.budget_min_per_hour = v;
+    }
+    config.fair_share.preemption = !cli.no_preemption;
+    if let Some(v) = cli.preempt_after_s {
+        config.fair_share.preempt_after = chrono::Duration::seconds(v.max(0));
+    }
+    if let Some(v) = cli.preempt_min_run_s {
+        config.fair_share.min_run = chrono::Duration::seconds(v.max(0));
     }
     if let Some(n) = cli.checkpoint_retain {
         config.retention.per_job = n.max(1);

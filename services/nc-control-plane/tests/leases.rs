@@ -7,13 +7,16 @@ use nc_api::control::*;
 mod common;
 
 use common::{TestDb, layers};
-use nc_control_plane::{AppState, Config, RetentionConfig, router, spawn_background};
+use nc_control_plane::{
+    AppState, Config, RetentionConfig, placement_pass, router, spawn_background,
+};
 use nc_core::job::PYTORCH_CUDA_IMAGE;
 use nc_core::resources::CapacityView;
 use serde_json::json;
 use std::time::Duration;
 
 struct Ctx {
+    state: std::sync::Arc<AppState>,
     http: reqwest::Client,
     base: String,
     user: String,
@@ -22,6 +25,9 @@ struct Ctx {
     room: nc_core::RoomId,
     job_workspaces: bool,
     dataset_streaming: bool,
+    /// The device's owner allows package installs (ADR-0029); a change needs a newer version.
+    package_installs: bool,
+    policy_version: u64,
     _dir: tempfile::TempDir,
 }
 
@@ -54,7 +60,15 @@ async fn setup(pool: sqlx::PgPool) -> Ctx {
 /// Leases outlast any step of a test, however loaded the machine: a test that needs a lease
 /// to lapse ends it with [`expire_lease`] instead of waiting for the clock.
 async fn setup_with_scheduler(pool: sqlx::PgPool, start_scheduler: bool) -> Ctx {
-    let config = Config {
+    setup_config(pool, start_scheduler, |_| {}).await
+}
+
+async fn setup_config(
+    pool: sqlx::PgPool,
+    start_scheduler: bool,
+    edit: impl FnOnce(&mut Config),
+) -> Ctx {
+    let mut config = Config {
         lease_ttl: chrono::Duration::seconds(60),
         lease_grace: chrono::Duration::seconds(0),
         tick: Duration::from_millis(100),
@@ -67,13 +81,15 @@ async fn setup_with_scheduler(pool: sqlx::PgPool, start_scheduler: bool) -> Ctx 
         },
         ..Config::default()
     };
+    edit(&mut config);
     let state = AppState::new(pool, config);
     if start_scheduler {
         spawn_background(state.clone());
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+    let served = state.clone();
+    tokio::spawn(async move { axum::serve(listener, router(served)).await.unwrap() });
     let http = reqwest::Client::new();
 
     let s = register_account(&http, &base, "owner@example.com", "o").await;
@@ -177,6 +193,7 @@ async fn setup_with_scheduler(pool: sqlx::PgPool, start_scheduler: bool) -> Ctx 
         .unwrap();
 
     let ctx = Ctx {
+        state: state.clone(),
         http,
         base,
         user: s.token,
@@ -185,6 +202,8 @@ async fn setup_with_scheduler(pool: sqlx::PgPool, start_scheduler: bool) -> Ctx 
         room: room.id,
         job_workspaces: false,
         dataset_streaming: false,
+        package_installs: false,
+        policy_version: 1,
         _dir: dir,
     };
     heartbeat(&ctx).await;
@@ -212,11 +231,12 @@ async fn heartbeat_custom(
     dropped: Vec<String>,
     edit: impl FnOnce(&mut TelemetrySummary),
 ) -> HeartbeatResponse {
-    let policy = nc_core::policy::SharingPolicy {
+    let mut policy = nc_core::policy::SharingPolicy {
         enabled: true,
-        version: 1,
+        version: c.policy_version,
         ..Default::default()
     };
+    policy.workloads.allow_package_installs = c.package_installs;
     let mut summary = TelemetrySummary {
         sandbox_available: true,
         job_workspaces: c.job_workspaces,
@@ -643,7 +663,11 @@ async fn grant_renew_complete_and_fencing() {
     assert_eq!(exec(&c, j.id, 1, "complete", done.clone()).await, 409);
 
     // Lease expiry: the worker stops renewing → LOST → re-granted under epoch 2.
+    // A fresh heartbeat first: on a slow runner the one from setup can be older than the online
+    // window by now, and the job would wait instead of being granted.
+    heartbeat(&c).await;
     let j = submit(&c, "expire").await;
+    assert_eq!(j.state, JobState::Scheduled, "{:?}", j.waiting_reason);
     assert_eq!(exec(&c, j.id, 1, "start", json!({})).await, 200);
     expire_lease(&db.pool, j.id).await;
     let mut regranted = None;
@@ -1842,5 +1866,607 @@ async fn placement_follows_what_a_devices_health_admits() {
     let ck: JobView = r.json().await.unwrap();
     let v = wait_holder(&c, ck.id).await;
     assert_eq!(v.lease_holder, Some(c.device));
+    db.drop().await;
+}
+
+// ---------------------------------------------------------------- fair sharing (ADR-0028)
+
+/// A second member of the test room; returns their session token.
+async fn add_member(c: &Ctx, pool: &sqlx::PgPool, email: &str) -> String {
+    let s = register_account(&c.http, &c.base, email, "m").await;
+    sqlx::query("INSERT INTO room_members(room_id, account_id, role) VALUES ($1, $2, 'member')")
+        .bind(c.room.0)
+        .bind(s.account_id.0)
+        .execute(pool)
+        .await
+        .unwrap();
+    s.token
+}
+
+/// A job of `cpu` millicores at `priority`, optionally saving checkpoints.
+fn sized_spec(name: &str, cpu: u64, priority: &str, checkpoints: bool) -> serde_json::Value {
+    let mut body = job_spec(name);
+    body["spec"]["resources"]["cpu_millicores"] = json!(cpu);
+    body["spec"]["priority"] = json!(priority);
+    if checkpoints {
+        body["spec"]["checkpoint"]["adapter"] = json!("app_protocol");
+    }
+    body
+}
+
+async fn submit_as(c: &Ctx, token: &str, body: &serde_json::Value) -> reqwest::Response {
+    c.http
+        .post(format!("{}/v1/rooms/{}/jobs", c.base, c.room))
+        .bearer_auth(token)
+        .json(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn submitted(c: &Ctx, token: &str, body: &serde_json::Value) -> JobView {
+    let r = submit_as(c, token, body).await;
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    r.json().await.unwrap()
+}
+
+/// Fair-sharing tests place jobs one pass at a time (no background loop), so a pass never
+/// sees the computer change halfway through it.
+async fn fair_setup(pool: sqlx::PgPool) -> Ctx {
+    setup_config(pool, false, |cfg| {
+        cfg.fair_share.preempt_after = chrono::Duration::zero();
+        cfg.fair_share.min_run = chrono::Duration::zero();
+    })
+    .await
+}
+
+/// Heartbeat and run a placement pass until `until` holds (at most 30 passes).
+async fn wait_for(c: &Ctx, mut until: impl AsyncFnMut() -> bool) {
+    for _ in 0..30 {
+        if until().await {
+            return;
+        }
+        heartbeat(c).await;
+        placement_pass(&c.state).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("condition not reached");
+}
+
+async fn granted_names(pool: &sqlx::PgPool, device: nc_core::DeviceId) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT name FROM jobs WHERE lease_holder = $1 AND state IN ('SCHEDULED','RUNNING') ORDER BY name",
+    )
+    .bind(device.0)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// With one computer busy, a member who queued 10 jobs does not keep another member's 2 jobs
+/// waiting: when 8 cores free up, both members' jobs take turns.
+#[tokio::test]
+async fn waiting_jobs_take_turns_between_members() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = fair_setup(db.pool.clone()).await;
+    let member = add_member(&c, &db.pool, "member@example.com").await;
+    // The owner is using the computer (game mode): jobs queue up meanwhile.
+    heartbeat_full(&c, vec![], Some("busy")).await;
+    for i in 0..10 {
+        submitted(&c, &c.user, &job_spec(&format!("owner-{i}"))).await;
+    }
+    for i in 0..2 {
+        submitted(&c, &member, &job_spec(&format!("member-{i}"))).await;
+    }
+    placement_pass(&c.state).await;
+    assert!(granted_names(&db.pool, c.device).await.is_empty());
+    let pool = db.pool.clone();
+    wait_for(&c, async || granted_names(&pool, c.device).await.len() == 8).await;
+    let names = granted_names(&db.pool, c.device).await;
+    assert!(
+        names.contains(&"member-0".into()) && names.contains(&"member-1".into()),
+        "{names:?}"
+    );
+    assert_eq!(
+        names.iter().filter(|n| n.starts_with("owner-")).count(),
+        6,
+        "{names:?}"
+    );
+    // Within one member, the oldest jobs go first.
+    assert!(
+        names.contains(&"owner-0".into()) && !names.contains(&"owner-9".into()),
+        "{names:?}"
+    );
+    db.drop().await;
+}
+
+/// High priority is the managers' to give, and goes ahead of normal and low work.
+#[tokio::test]
+async fn high_priority_is_for_managers_and_goes_first() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = fair_setup(db.pool.clone()).await;
+    let member = add_member(&c, &db.pool, "member@example.com").await;
+    let r = submit_as(&c, &member, &sized_spec("mine-first", 1000, "high", false)).await;
+    assert_eq!(r.status(), 403);
+    assert!(r.text().await.unwrap().contains("owner and admins"));
+
+    heartbeat_full(&c, vec![], Some("busy")).await;
+    let low = submitted(&c, &c.user, &sized_spec("low", 8000, "low", false)).await;
+    let normal = submitted(&c, &member, &sized_spec("normal", 8000, "normal", false)).await;
+    let high = submitted(&c, &c.user, &sized_spec("high", 8000, "high", false)).await;
+    assert_eq!(
+        job(&c, low.id).await.spec.priority,
+        nc_core::job::Priority::Low
+    );
+    let pool = db.pool.clone();
+    wait_for(&c, async || {
+        !granted_names(&pool, c.device).await.is_empty()
+    })
+    .await;
+    assert_eq!(
+        granted_names(&db.pool, c.device).await,
+        vec!["high".to_string()]
+    );
+    // The high job ends: normal goes before low (which came first).
+    assert_eq!(exec(&c, high.id, 1, "start", json!({})).await, 200);
+    assert_eq!(
+        exec(&c, high.id, 1, "complete", done(json!(1), 0)).await,
+        200
+    );
+    wait_for(&c, async || {
+        granted_names(&pool, c.device).await == vec!["normal".to_string()]
+    })
+    .await;
+    assert_eq!(job(&c, low.id).await.state, nc_core::job::JobState::Pending);
+    let _ = normal;
+    db.drop().await;
+}
+
+/// The device's pending command for `job`, if the control plane sent one.
+async fn command_for(c: &Ctx, job: nc_core::JobId, want: &str) -> Option<CommandEnvelope> {
+    poll(c)
+        .await
+        .commands
+        .into_iter()
+        .find(|e| match &e.command {
+            DeviceCommand::Checkpoint {
+                job_id,
+                pause,
+                migration_id,
+                ..
+            } => want == "checkpoint" && *job_id == job && *pause && migration_id.is_none(),
+            DeviceCommand::Resume {
+                job_id,
+                migration_id,
+                ..
+            } => want == "resume" && *job_id == job && migration_id.is_none(),
+            _ => false,
+        })
+}
+
+async fn ack(c: &Ctx, cmd: i64, ok: bool) {
+    let r = c
+        .http
+        .post(format!(
+            "{}/v1/devices/{}/commands/{cmd}/ack",
+            c.base, c.device
+        ))
+        .bearer_auth(&c.device_token)
+        .json(&json!({ "ok": ok, "error": null, "data": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+}
+
+/// A low-priority job that saves checkpoints fills the computer; a normal job then waits.
+/// Returns (low, normal).
+async fn computer_full_of_low_priority_work(c: &Ctx, member: &str) -> (JobView, JobView) {
+    let low = submitted(c, &c.user, &sized_spec("low", 8000, "low", true)).await;
+    assert_eq!(job(c, low.id).await.lease_holder, Some(c.device));
+    assert_eq!(exec(c, low.id, 1, "start", json!({})).await, 200);
+    let normal = submitted(c, member, &sized_spec("normal", 8000, "normal", false)).await;
+    (low, normal)
+}
+
+fn checkpoint(seq: u64) -> serde_json::Value {
+    json!({ "seq": seq, "manifest_hash": "cd".repeat(32), "size_bytes": 10, "new_bytes": 10,
+            "step": seq, "state_digest": "d", "create_ms": 1, "ingest_ms": 1 })
+}
+
+/// The waiting normal job pauses the low one: a checkpoint first, then the low job goes back
+/// to the queue (no attempt used up), the normal job runs, and the low job resumes from its
+/// checkpoint afterwards.
+#[tokio::test]
+async fn a_waiting_job_pauses_a_lower_priority_job_that_saves_checkpoints() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = fair_setup(db.pool.clone()).await;
+    let member = add_member(&c, &db.pool, "member@example.com").await;
+    let (low, normal) = computer_full_of_low_priority_work(&c, &member).await;
+
+    let mut cmd = None;
+    wait_for(&c, async || {
+        cmd = command_for(&c, low.id, "checkpoint").await;
+        cmd.is_some()
+    })
+    .await;
+    let waiting = job(&c, normal.id).await;
+    assert!(
+        waiting
+            .waiting_reason
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("Making room on worker"),
+        "{:?}",
+        waiting.waiting_reason
+    );
+    // Not yet: the low job keeps its lease until its checkpoint is saved.
+    assert_eq!(job(&c, low.id).await.state, nc_core::job::JobState::Running);
+
+    assert_eq!(exec(&c, low.id, 1, "checkpoints", checkpoint(1)).await, 200);
+    ack(&c, cmd.unwrap().id, true).await;
+    let paused = job(&c, low.id).await;
+    assert_eq!(paused.state, nc_core::job::JobState::Pending);
+    assert_eq!(
+        paused.waiting_reason.as_deref(),
+        Some(nc_control_plane::fairshare::PAUSED_REASON)
+    );
+    assert_eq!(paused.attempts, 0, "making room does not use up a retry");
+    assert_eq!(paused.executions[0].state, "FENCED");
+    assert!(
+        poll(&c).await.valid.iter().all(|e| e.job_id != low.id),
+        "the device stops it"
+    );
+
+    let pool = db.pool.clone();
+    wait_for(&c, async || {
+        granted_names(&pool, c.device).await == vec!["normal".to_string()]
+    })
+    .await;
+    // The computer is still stopping the paused job and turns the grant down for now: the
+    // paused job must not take the room back meanwhile.
+    let n = job(&c, normal.id).await;
+    let busy = json!({ "reason": "does not fit: cpu: requested 8000m > schedulable 0m", "retry_later": true });
+    assert_eq!(exec(&c, normal.id, n.epoch.0, "reject", busy).await, 200);
+    for _ in 0..5 {
+        heartbeat(&c).await;
+        placement_pass(&c.state).await;
+    }
+    // (The normal job may be granted again already: its back-off is 1 s in tests.)
+    let held = granted_names(&pool, c.device).await;
+    assert!(
+        !held.contains(&"low".to_string()),
+        "the paused job waits for the job it made room for: {held:?}"
+    );
+    assert_eq!(job(&c, low.id).await.state, nc_core::job::JobState::Pending);
+    sqlx::query("DELETE FROM job_declines")
+        .execute(&pool)
+        .await
+        .unwrap(); // its back-off is over
+    wait_for(&c, async || {
+        granted_names(&pool, c.device).await == vec!["normal".to_string()]
+    })
+    .await;
+    let n = job(&c, normal.id).await;
+    assert_eq!(
+        exec(&c, normal.id, n.epoch.0, "start", json!({})).await,
+        200
+    );
+    assert_eq!(
+        exec(&c, normal.id, n.epoch.0, "complete", done(json!(2), 0)).await,
+        200
+    );
+
+    wait_for(&c, async || {
+        granted_names(&pool, c.device).await == vec!["low".to_string()]
+    })
+    .await;
+    let resumed = job(&c, low.id).await;
+    assert_eq!(resumed.epoch.0, 2);
+    let grant = poll(&c)
+        .await
+        .assignments
+        .into_iter()
+        .find(|a| a.job_id == low.id)
+        .expect("re-grant");
+    assert_eq!(grant.restore.expect("resumes from its checkpoint").seq, 1);
+    let events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'job.preempted'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 1);
+    db.drop().await;
+}
+
+/// When the waiting job no longer needs the room (cancelled here) before the checkpoint is
+/// saved, the paused job is told to carry on and keeps running where it is. Jobs that do not
+/// save checkpoints, or have a higher priority, are never paused.
+#[tokio::test]
+async fn a_pause_no_longer_needed_is_called_off() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = fair_setup(db.pool.clone()).await;
+    let member = add_member(&c, &db.pool, "member@example.com").await;
+    let (low, normal) = computer_full_of_low_priority_work(&c, &member).await;
+    let mut cmd = None;
+    wait_for(&c, async || {
+        cmd = command_for(&c, low.id, "checkpoint").await;
+        cmd.is_some()
+    })
+    .await;
+    let r = c
+        .http
+        .post(format!("{}/v1/jobs/{}/cancel", c.base, normal.id))
+        .bearer_auth(&member)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    wait_for(&c, async || {
+        command_for(&c, low.id, "resume").await.is_some()
+    })
+    .await;
+    ack(&c, cmd.unwrap().id, true).await; // the late checkpoint changes nothing
+    let kept = job(&c, low.id).await;
+    assert_eq!(
+        (kept.state, kept.epoch.0),
+        (nc_core::job::JobState::Running, 1)
+    );
+    let marker: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT preempt_requested_at FROM jobs WHERE id = $1")
+            .bind(low.id.0)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(marker.is_none());
+
+    // A job without checkpoints is never paused, whatever waits.
+    assert_eq!(
+        exec(&c, low.id, 1, "complete", done(json!(0), 0)).await,
+        200
+    );
+    let plain = submitted(&c, &c.user, &sized_spec("plain-low", 8000, "low", false)).await;
+    assert_eq!(exec(&c, plain.id, 1, "start", json!({})).await, 200);
+    let high = submitted(&c, &c.user, &sized_spec("high", 8000, "high", false)).await;
+    for _ in 0..5 {
+        heartbeat(&c).await;
+        placement_pass(&c.state).await;
+    }
+    assert!(command_for(&c, plain.id, "checkpoint").await.is_none());
+    assert_eq!(
+        job(&c, high.id).await.state,
+        nc_core::job::JobState::Pending
+    );
+    db.drop().await;
+}
+
+// ---------------------------------------------------------------- package environments
+
+fn with_packages(name: &str, requirements: &str) -> serde_json::Value {
+    let mut body = job_spec(name);
+    body["spec"]["packages"] = json!({ "kind": "python", "manifest": requirements });
+    body
+}
+
+async fn install_jobs(pool: &sqlx::PgPool) -> Vec<nc_core::JobId> {
+    sqlx::query_scalar::<_, uuid::Uuid>(
+        "SELECT id FROM jobs WHERE spec ? 'installs' ORDER BY created_at",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(nc_core::JobId)
+    .collect()
+}
+
+async fn place_until(c: &Ctx, pool: &sqlx::PgPool, want: &[&str]) {
+    for _ in 0..30 {
+        if granted_names(pool, c.device).await == want {
+            return;
+        }
+        heartbeat(c).await;
+        placement_pass(&c.state).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let waiting: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT name, waiting_reason FROM jobs WHERE state IN ('PENDING','LOST')")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    panic!(
+        "expected {want:?} granted, got {:?}; waiting: {waiting:?}",
+        granted_names(pool, c.device).await
+    );
+}
+
+/// Packages a job lists are installed once for the group, by a computer whose owner allows
+/// package installs; jobs wait for them, get them mounted, and share them (ADR-0029). A failed
+/// install fails the jobs waiting for it; the next submission tries again.
+#[tokio::test]
+async fn packages_are_installed_once_per_group_and_mounted() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let mut c = setup_with_scheduler(db.pool.clone(), false).await;
+    let pool = db.pool.clone();
+    let user = c.user.clone();
+
+    // Registry access is the group host's decision, and only registry packages are accepted.
+    let mut sneaky = job_spec("sneaky");
+    sneaky["spec"]["installs"] = json!("python");
+    assert_eq!(submit_as(&c, &user, &sneaky).await.status(), 400);
+    let other_index = with_packages("bad", "--index-url https://example.com/simple\npandas\n");
+    assert_eq!(submit_as(&c, &user, &other_index).await.status(), 400);
+
+    let first = submitted(
+        &c,
+        &user,
+        &with_packages("first", "tabulate==0.9.0\nidna\n"),
+    )
+    .await;
+    let installs = install_jobs(&pool).await;
+    assert_eq!(installs.len(), 1);
+    let install = job(&c, installs[0]).await;
+    assert_eq!(install.name, "Install Python packages: tabulate, idna");
+    assert_eq!(
+        install.spec.installs,
+        Some(nc_core::environment::EnvironmentKind::Python)
+    );
+
+    // This computer does not allow package installs: both wait and say why.
+    placement_pass(&c.state).await;
+    let waiting = job(&c, first.id).await;
+    let reason = waiting.waiting_reason.clone().unwrap_or_default();
+    assert!(
+        reason.starts_with("Waiting for its Python packages (tabulate, idna) to be installed"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("owner does not allow package installs"),
+        "{reason}"
+    );
+    assert_eq!(
+        waiting.environment.as_ref().map(|e| e.state.as_str()),
+        Some("installing")
+    );
+
+    // Once its owner allows it, the computer installs them; the job waits for the install.
+    c.package_installs = true;
+    c.policy_version = 2;
+    place_until(&c, &pool, &["Install Python packages: tabulate, idna"]).await;
+    let grant = poll(&c)
+        .await
+        .assignments
+        .into_iter()
+        .find(|a| a.job_id == install.id)
+        .expect("install granted");
+    assert_eq!(
+        grant.spec.inline_files["requirements.txt"],
+        "idna\ntabulate==0.9.0\n"
+    );
+    placement_pass(&c.state).await;
+    let reason = job(&c, first.id).await.waiting_reason.unwrap_or_default();
+    assert!(
+        reason.starts_with("Installing its Python packages (tabulate, idna) on worker"),
+        "{reason}"
+    );
+    assert_eq!(exec(&c, install.id, 1, "start", json!({})).await, 200);
+    assert_eq!(publish(&c, install.id, 1, "env", 0xe1).await, 200);
+    assert_eq!(
+        exec(
+            &c,
+            install.id,
+            1,
+            "complete",
+            done(json!({"packages": ["idna", "tabulate"]}), 0)
+        )
+        .await,
+        200
+    );
+
+    // Installed: the job runs with the environment mounted where it looks for packages.
+    place_until(&c, &pool, &["first"]).await;
+    let inputs: Vec<ObjectView> = c
+        .http
+        .get(format!("{}/v1/jobs/{}/inputs", c.base, first.id))
+        .bearer_auth(&c.device_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(
+        (inputs[0].name.as_str(), inputs[0].mount.as_deref()),
+        ("env", Some("env"))
+    );
+    let env = job(&c, first.id).await.environment.expect("environment");
+    assert_eq!(
+        (env.state.as_str(), env.holders, env.size_bytes),
+        ("ready", 1, Some(1000))
+    );
+    assert_eq!(exec(&c, first.id, 1, "start", json!({})).await, 200);
+    assert_eq!(
+        exec(&c, first.id, 1, "complete", done(json!(1), 0)).await,
+        200
+    );
+
+    // The same packages in another order and with comments: no second install.
+    let second = submitted(
+        &c,
+        &user,
+        &with_packages("second", "# again\nidna\ntabulate==0.9.0  # tables\n"),
+    )
+    .await;
+    assert_eq!(install_jobs(&pool).await.len(), 1);
+    place_until(&c, &pool, &["second"]).await;
+    assert_eq!(
+        job(&c, second.id).await.environment.map(|e| e.id),
+        Some(env.id)
+    );
+    // A computer that fetched it keeps a copy (here the same one: still one holder).
+    let r = c
+        .http
+        .post(format!("{}/v1/objects/{}/held", c.base, inputs[0].id))
+        .bearer_auth(&c.device_token)
+        .json(&json!({ "manifest_hash": inputs[0].manifest_hash }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    let r = c
+        .http
+        .post(format!(
+            "{}/v1/objects/{}/held",
+            c.base,
+            uuid::Uuid::now_v7()
+        ))
+        .bearer_auth(&c.device_token)
+        .json(&json!({ "manifest_hash": inputs[0].manifest_hash }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    assert_eq!(exec(&c, second.id, 1, "start", json!({})).await, 200);
+    assert_eq!(
+        exec(&c, second.id, 1, "complete", done(json!(1), 0)).await,
+        200
+    );
+
+    // A failed (here cancelled) install fails the jobs waiting for it...
+    c.package_installs = false;
+    c.policy_version = 3;
+    heartbeat(&c).await;
+    let third = submitted(&c, &user, &with_packages("third", "no-such-package-xyz\n")).await;
+    let failing = *install_jobs(&pool).await.last().unwrap();
+    let r = c
+        .http
+        .post(format!("{}/v1/jobs/{}/cancel", c.base, failing))
+        .bearer_auth(&user)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    placement_pass(&c.state).await;
+    let failed = job(&c, third.id).await;
+    assert_eq!(failed.state, nc_core::job::JobState::Failed);
+    let error = failed.error.unwrap_or_default();
+    assert!(
+        error.starts_with("Its Python packages (no-such-package-xyz) could not be installed"),
+        "{error}"
+    );
+    // ...and the next submission tries again.
+    submitted(&c, &user, &with_packages("fourth", "no-such-package-xyz\n")).await;
+    assert_eq!(install_jobs(&pool).await.len(), 3);
     db.drop().await;
 }

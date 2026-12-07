@@ -210,6 +210,56 @@ def _raised(logs: list[str]) -> str | None:
     return None
 
 
+PRIORITIES = ("low", "normal", "high")
+
+
+def check_priority(priority: str) -> str:
+    if priority not in PRIORITIES:
+        raise ValueError(f"priority must be low, normal or high, not {priority!r}")
+    return priority
+
+
+def split_packages(text: str | Iterable[str]) -> list[str]:
+    """Package names from "pandas numpy==2.1.3" or "ms@2.1.3,dayjs" (or a list of them)."""
+    items = [text] if isinstance(text, str) else list(text)
+    return [p for item in items for p in re.split(r"[\s,]+", item.strip()) if p]
+
+
+def packages_setting(kind: str, names: Iterable[str] | None = None, *, manifest: str | None = None,
+                     lock: str | None = None) -> dict:
+    """The job's ``packages`` setting (installed once for the group, ADR-0029).
+
+    kind      "python" (requirements, as in requirements.txt) or "node" (package.json)
+    names     package names with optional versions: "pandas", "numpy==2.1.3" (Python) or
+              "ms@2.1.3", "@scope/pkg@^1" (Node.js)
+    manifest  instead of names: the text of requirements.txt or package.json
+    lock      Node.js: the text of package-lock.json
+    """
+    if kind not in ("python", "node"):
+        raise ValueError(f"packages are for python or node, not {kind!r}")
+    if manifest is None:
+        wanted = split_packages(names or [])
+        if not wanted:
+            raise RemoteError("List at least one package")
+        for name in wanted:
+            if name.startswith("-") or "://" in name or name.startswith((".", "/", "~")):
+                raise RemoteError(f"{name!r}: only package names and versions from "
+                                  f"{'PyPI' if kind == 'python' else 'the npm registry'} are allowed")
+        if kind == "python":
+            manifest = "\n".join(wanted) + "\n"
+        else:
+            deps = {}
+            for name in wanted:
+                at = name.find("@", 1)  # a scoped name starts with @
+                pkg, version = (name, "latest") if at < 0 else (name[:at], name[at + 1:] or "latest")
+                deps[pkg] = version
+            manifest = json.dumps({"private": True, "dependencies": deps}, indent=2) + "\n"
+    setting = {"kind": kind, "manifest": manifest.replace("\r\n", "\n")}
+    if lock is not None:
+        setting["lock"] = lock.replace("\r\n", "\n")
+    return setting
+
+
 def find_group(agent: Agent, want: str | None, hint: str = "@ncompute.remote(group=...)") -> dict:
     """Your only group, or the one named (by name or id)."""
     groups = agent.groups()
@@ -253,7 +303,8 @@ def placement(group: dict, computers: Iterable[str] | None) -> dict:
 class RemoteFunction:
     def __init__(self, fn: Callable, *, group: str | None, cpu: float, memory: int | str, gpu: bool | int | str,
                  image: str | None, retries: int, runtime_s: int | None, agent: Agent | None,
-                 computers: Iterable[str] | None = None):
+                 computers: Iterable[str] | None = None, priority: str = "normal",
+                 packages: Iterable[str] | str | None = None):
         self.fn = fn
         self.__name__ = fn.__name__
         self.__doc__ = fn.__doc__
@@ -270,6 +321,8 @@ class RemoteFunction:
         self._image = image or (GPU_IMAGE if gpu_bytes else CPU_IMAGE)
         self._retries = retries
         self._runtime_s = runtime_s
+        self._priority = check_priority(priority)
+        self._packages = None if packages is None else packages_setting("python", packages)
         if isinstance(computers, str):
             computers = [computers]
         self._computers = None if computers is None else list(computers)
@@ -317,6 +370,8 @@ class RemoteFunction:
             "network": False,
             "partitions": None,
             "inline_files": {"main.py": self._program, "args.json": call},
+            **({} if self._priority == "normal" else {"priority": self._priority}),
+            **({} if self._packages is None else {"packages": self._packages}),
         }
 
     def submit(self, *args: Any, **kwargs: Any) -> RemoteJob:
@@ -342,7 +397,7 @@ class RemoteFunction:
 def remote(fn: Callable | None = None, *, group: str | None = None, cpu: float = 1.0,
            memory: int | str = "1 GiB", gpu: bool | int | str = False, image: str | None = None,
            retries: int = 2, runtime_s: int | None = None, computers: Iterable[str] | None = None,
-           agent: Agent | None = None):
+           priority: str = "normal", packages: Iterable[str] | str | None = None, agent: Agent | None = None):
     """Decorator: run the function on your group's computers. See the module docs for the rules.
 
     group      group name or id (needed when you are in several groups)
@@ -354,10 +409,16 @@ def remote(fn: Callable | None = None, *, group: str | None = None, cpu: float =
     runtime_s  rough runtime on a typical computer, to help placement
     computers  run only on these computers of the group (names or ids); default: any of them.
                If none of them can take a call, it waits instead of running elsewhere.
+    priority   "low" (spare capacity; gives way to other work), "normal", or "high" (group
+               owners and admins only): which waiting calls run first when computers are busy
+    packages   PyPI packages the function imports, like ["pandas", "scikit-learn==1.5.2"]:
+               installed once for the group (by a computer whose owner allows package
+               installs) and shared with the computers that run it
     """
 
     def wrap(f: Callable) -> RemoteFunction:
         return RemoteFunction(f, group=group, cpu=cpu, memory=memory, gpu=gpu, image=image,
-                              retries=retries, runtime_s=runtime_s, agent=agent, computers=computers)
+                              retries=retries, runtime_s=runtime_s, agent=agent, computers=computers,
+                              priority=priority, packages=packages)
 
     return wrap(fn) if fn is not None else wrap

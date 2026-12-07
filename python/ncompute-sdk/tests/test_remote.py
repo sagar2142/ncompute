@@ -199,3 +199,29 @@ def test_the_raised_exception_is_found_in_the_log():
     assert _raised(traceback) == "ZeroDivisionError: division by zero"
     assert _raised(["[stderr] Traceback (most recent call last):", "[stderr] KeyboardInterrupt"]) == "KeyboardInterrupt"
     assert _raised(["[stderr] killed"]) is None, "no traceback: nothing to quote"
+
+
+def test_priority_goes_with_the_call(agent):
+    assert "priority" not in ncompute.remote(count_primes, agent=Agent(agent.endpoint))._spec((1,), {})
+    low = ncompute.remote(count_primes, priority="low", agent=Agent(agent.endpoint))
+    assert low._spec((1,), {})["priority"] == "low"
+    with pytest.raises(ValueError, match="low, normal or high"):
+        ncompute.remote(count_primes, priority="urgent")
+
+
+def test_packages_go_with_the_call(agent):
+    from ncompute.remoting import packages_setting, split_packages
+
+    assert "packages" not in ncompute.remote(count_primes, agent=Agent(agent.endpoint))._spec((1,), {})
+    fn = ncompute.remote(count_primes, packages=["pandas", "numpy==2.1.3"], agent=Agent(agent.endpoint))
+    assert fn._spec((1,), {})["packages"] == {"kind": "python", "manifest": "pandas\nnumpy==2.1.3\n"}
+    assert ncompute.remote(count_primes, packages="pandas numpy")._packages["manifest"] == "pandas\nnumpy\n"
+    assert split_packages("ms@2.1.3,dayjs  x") == ["ms@2.1.3", "dayjs", "x"]
+    node = packages_setting("node", ["ms@2.1.3", "@scope/pkg@^1", "dayjs"], lock='{"lockfileVersion": 3}')
+    assert json.loads(node["manifest"])["dependencies"] == {"ms": "2.1.3", "@scope/pkg": "^1", "dayjs": "latest"}
+    assert node["lock"] == '{"lockfileVersion": 3}'
+    for bad in (["-r", "x.txt"], ["git+https://github.com/a/b"], ["./local"], []):
+        with pytest.raises(RemoteError):
+            ncompute.remote(count_primes, packages=bad)
+    with pytest.raises(ValueError):
+        packages_setting("ruby", ["rails"])

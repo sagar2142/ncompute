@@ -240,6 +240,13 @@ export function Sharing() {
                 />
               </Field>
             )}
+            <div className="flex items-center justify-between border-t border-line pt-3">
+              <div>
+                <div className="text-[13px] text-ink">Install packages for the group's jobs</div>
+                <div className="text-[11px] text-ink-3">Downloads the Python (PyPI) and Node.js (npm) packages a job lists, once for the whole group, reaching only those registries. The other computers get them from this one. Uses this computer's connection.</div>
+              </div>
+              <Toggle label="Install packages" checked={policy.workloads.allow_package_installs ?? false} onChange={(v) => set((p) => (p.workloads.allow_package_installs = v))} />
+            </div>
             <Field label="Allowed container images" hint="One per line. A trailing * matches any tag.">
               <textarea
                 className={`${inputClass} h-20 py-1.5 font-mono text-xs`}

@@ -5,6 +5,7 @@
 //! Every other crate speaks in these types; wire encodings (JSON DTOs in `nc-api`,
 //! Protobuf in `nc-proto`) are thin mappings over them.
 
+pub mod environment;
 pub mod hardware;
 pub mod health;
 pub mod ids;

@@ -185,7 +185,7 @@ export interface SharingPolicy {
     /** Share only after this many minutes without keyboard or mouse input; null = always. */
     idle_minutes: number | null;
   };
-  workloads: { allow_gpu: boolean; allow_network: boolean; allowed_images: string[]; egress_allow: string[] };
+  workloads: { allow_gpu: boolean; allow_network: boolean; allowed_images: string[]; egress_allow: string[]; allow_package_installs?: boolean };
 }
 
 export interface StatusResponse {
@@ -369,6 +369,35 @@ export interface JobSpec {
   project?: { snapshot: string | null; entry: string | null } | null;
   plan?: JobPlan | null;
   collect_outputs?: boolean;
+  /**
+   * Which waiting work runs first when the computers are busy (absent: normal). Low gives way:
+   * a low job that saves checkpoints is paused for waiting work and resumes later. High is for
+   * the group's owner and admins.
+   */
+  priority?: Priority;
+  /**
+   * Packages the job imports: installed once for the group (by a computer whose owner allows
+   * package installs), shared peer-to-peer, mounted read-only.
+   */
+  packages?: Packages | null;
+  /** Set by the group host on the job that installs an environment. */
+  installs?: PackageKind | null;
+}
+
+export type Priority = "low" | "normal" | "high";
+export type PackageKind = "python" | "node";
+/** Python: requirements.txt lines. Node.js: package.json (and its package-lock.json). */
+export interface Packages { kind: PackageKind; manifest: string; lock?: string | null }
+/** The environment a job's packages are installed in. */
+export interface EnvironmentView {
+  id: string;
+  kind: PackageKind;
+  summary: string;
+  state: "ready" | "installing" | "failed";
+  install_job: string | null;
+  size_bytes: number | null;
+  holders: number;
+  created_at: string;
 }
 
 export type BatchItem = { kind: "file"; path: string } | { kind: "row"; values: Record<string, string> };
@@ -571,6 +600,7 @@ export interface JobView {
   partition?: number | null;
   children?: ChildJobView[];
   objects?: ObjectView[];
+  environment?: EnvironmentView | null;
 }
 
 /** A published object (distributed object memory). */

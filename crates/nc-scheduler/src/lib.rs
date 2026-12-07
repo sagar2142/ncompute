@@ -199,6 +199,11 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
     if spec.network && !p.workloads.allow_network {
         why.push("owner does not allow network access".into());
     }
+    // Only this setting: an agent from before package environments never reports it, and
+    // would run the install without the egress proxy.
+    if spec.installs.is_some() && !p.workloads.allow_package_installs {
+        why.push("owner does not allow package installs".into());
+    }
     if spec.requires_gpu() && !p.workloads.allow_gpu {
         why.push("owner does not allow GPU workloads".into());
     }

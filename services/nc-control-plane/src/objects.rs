@@ -141,6 +141,10 @@ pub(crate) async fn for_scope(
     Ok(out)
 }
 
+pub(crate) async fn view_of(s: &AppState, id: uuid::Uuid) -> Result<ObjectView, AppError> {
+    view(s, id).await
+}
+
 async fn view(s: &AppState, id: uuid::Uuid) -> Result<ObjectView, AppError> {
     let r = sqlx::query(
         "SELECT o.scope_job, o.name, o.manifest_hash, o.size_bytes, o.created_at,
@@ -166,6 +170,7 @@ async fn view(s: &AppState, id: uuid::Uuid) -> Result<ObjectView, AppError> {
             .map(DeviceId)
             .collect(),
         created_at: r.get(4),
+        mount: None,
     })
 }
 
@@ -280,10 +285,22 @@ pub async fn inputs(
     Path(job): Path<uuid::Uuid>,
 ) -> ApiResult<Vec<ObjectView>> {
     let (room, spec) = crate::routes::jobs::execution_inputs(&s, job, dev.device_id).await?;
-    match resolve(&s, room, &spec).await? {
-        Ok(v) => Ok(Json(v)),
-        Err(why) => Err(AppError::conflict(why)),
+    let mut objects = match resolve(&s, room, &spec).await? {
+        Ok(v) => v,
+        Err(why) => return Err(AppError::conflict(why)),
+    };
+    // The job's packages (ADR-0029), mounted where the job looks for them.
+    if spec.packages.is_some() {
+        match crate::environments::ready(&s, room, &spec).await? {
+            Some(env) => objects.push(env),
+            None => {
+                return Err(AppError::conflict(
+                    "the job's packages are not installed (any more)",
+                ));
+            }
+        }
     }
+    Ok(Json(objects))
 }
 
 #[derive(Deserialize)]

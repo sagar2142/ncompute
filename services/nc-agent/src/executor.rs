@@ -292,6 +292,11 @@ impl Executor {
         stopped
     }
 
+    /// Some task here is being stopped: its resources are freed once its container is gone.
+    fn stopping(&self) -> bool {
+        self.tasks.lock().values().any(|t| t.stop_reason.is_some())
+    }
+
     /// Claim a granted job for starting: false if it already runs here or is being started
     /// (an earlier poll's admission has not finished yet).
     fn claim_start(&self, job: JobId) -> bool {
@@ -614,7 +619,10 @@ async fn admit(
     if spec.network && !policy.workloads.allow_network {
         return Err(Refusal::never("owner does not allow network access"));
     }
-    if spec.network {
+    if spec.installs.is_some() && !policy.workloads.allow_package_installs {
+        return Err(Refusal::never("owner does not allow package installs"));
+    }
+    if spec.network || spec.installs.is_some() {
         let sb = s
             .executor
             .sandbox()
@@ -636,43 +644,61 @@ async fn admit(
     if spec.requires_gpu() && !policy.workloads.allow_gpu {
         return Err(Refusal::never("owner does not allow GPU workloads"));
     }
-    let live = s.live.read();
-    let l = live
-        .as_ref()
-        .ok_or_else(|| Refusal::later("no telemetry yet"))?;
-    let adm = &l.health.admission;
-    if !adm.allow_new_work {
-        return Err(Refusal::later(format!(
-            "hardware health {} blocks new work",
-            l.health.overall
-        )));
+    let reserve = || -> Result<nc_resources::Reservation, Refusal> {
+        let live = s.live.read();
+        let l = live
+            .as_ref()
+            .ok_or_else(|| Refusal::later("no telemetry yet"))?;
+        let adm = &l.health.admission;
+        if !adm.allow_new_work {
+            return Err(Refusal::later(format!(
+                "hardware health {} blocks new work",
+                l.health.overall
+            )));
+        }
+        if !adm.admits_job(spec) {
+            return Err(Refusal::later(
+                "health admits only checkpointable or short jobs right now",
+            ));
+        }
+        let inv = s.inventory.read();
+        let util = s.utilization.read();
+        s.ledger
+            .lock()
+            .reserve(
+                CapacityInputs {
+                    inventory: &inv,
+                    sample: Some(&l.sample),
+                    policy: &policy,
+                    admission: adm,
+                    utilized: &util,
+                },
+                job,
+                epoch,
+                spec.resources.clone(),
+                Utc::now(),
+                None,
+            )
+            // No room right now: other work ends, or the owner's own use drops.
+            .map_err(|e| Refusal::later(e.to_string()))
+    };
+    // Work this computer is stopping (fenced, cancelled, or paused to make room for this very
+    // job, ADR-0028) keeps its reservation until its container is gone: wait for that briefly
+    // rather than turning the grant down.
+    let waiting_since = Instant::now();
+    loop {
+        match reserve() {
+            Err(refusal) if waiting_since.elapsed() < STOPPING_WAIT && s.executor.stopping() => {
+                tracing::debug!(%job, reason = %refusal.reason, "waiting for stopping work to free its resources");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            r => return r,
+        }
     }
-    if !adm.admits_job(spec) {
-        return Err(Refusal::later(
-            "health admits only checkpointable or short jobs right now",
-        ));
-    }
-    let inv = s.inventory.read();
-    let util = s.utilization.read();
-    s.ledger
-        .lock()
-        .reserve(
-            CapacityInputs {
-                inventory: &inv,
-                sample: Some(&l.sample),
-                policy: &policy,
-                admission: adm,
-                utilized: &util,
-            },
-            job,
-            epoch,
-            spec.resources.clone(),
-            Utc::now(),
-            None,
-        )
-        // No room right now: other work ends, or the owner's own use drops.
-        .map_err(|e| Refusal::later(e.to_string()))
 }
+
+/// How long a grant waits for work this computer is stopping to free its resources.
+const STOPPING_WAIT: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------- execution
 
@@ -972,8 +998,9 @@ async fn execute(
         }
         std::fs::write(&p, content).map_err(|e| e.to_string())?;
     }
-    // Object inputs (Phase 12): fetched from their holders, mounted read-only under /nc/in.
-    if !spec.objects.is_empty() {
+    // Object inputs (Phase 12) and the job's packages (ADR-0029): fetched from their holders,
+    // mounted read-only under /nc/in.
+    if !spec.objects.is_empty() || spec.packages.is_some() {
         let t = Instant::now();
         let fetched = tokio::select! {
             _ = stop.cancelled() => return Err("stopped while fetching object inputs".into()),
@@ -990,12 +1017,15 @@ async fn execute(
     };
     let mut transfer_stats = None;
     let mut env = spec.env.clone();
-    if spec.project.is_some() {
-        let path = env.entry("PYTHONPATH".into()).or_default();
-        if !path.is_empty() {
-            path.insert(0, ':');
+    if let Some(p) = &spec.packages {
+        use nc_core::environment::EnvironmentKind;
+        match p.kind {
+            EnvironmentKind::Python => prepend_path(&mut env, "PYTHONPATH", "/nc/in/env"),
+            EnvironmentKind::Node => prepend_path(&mut env, "NODE_PATH", "/nc/in/node_modules"),
         }
-        path.insert_str(0, "/nc/in/project");
+    }
+    if spec.project.is_some() {
+        prepend_path(&mut env, "PYTHONPATH", "/nc/in/project");
     }
     if let Some(src) = &restore {
         let t = Instant::now();
@@ -1093,6 +1123,7 @@ async fn execute(
         return Err("stopped before launching the workload".into());
     }
     let t_launch = Instant::now();
+    let network = network_access(spec, &s.policy.read().workloads);
     let mut task = sandbox
         .launch(&SandboxSpec {
             name: format!("nc-{job}-e{}", epoch.0),
@@ -1105,13 +1136,7 @@ async fn execute(
             memory_bytes: spec.resources.memory_bytes,
             pids_limit: 256,
             gpu_uuid,
-            network: if spec.network {
-                nc_executor::NetworkAccess::Proxied {
-                    allow: s.policy.read().workloads.egress_allow.clone(),
-                }
-            } else {
-                nc_executor::NetworkAccess::None
-            },
+            network,
             workspace: ws.to_path_buf(),
             owner: s.executor.owner.clone(),
         })
@@ -1908,8 +1933,55 @@ async fn handle_command(s: Shared, c: CommandEnvelope) {
     }
 }
 
+/// What the workload may reach: nothing, or the outside through this computer's egress proxy.
+/// Jobs that use the network (allowed by `allow_network`) and jobs that install a group's
+/// packages (allowed by `allow_package_installs`) get the proxy.
+fn network_access(
+    spec: &JobSpec,
+    w: &nc_core::policy::WorkloadPermissions,
+) -> nc_executor::NetworkAccess {
+    if spec.network || spec.installs.is_some() {
+        nc_executor::NetworkAccess::Proxied {
+            allow: proxy_allow(w),
+        }
+    } else {
+        nc_executor::NetworkAccess::None
+    }
+}
+
+/// The proxy's allow-list. There is one proxy per computer, recreated when its list changes,
+/// so the list depends on the owner's settings only, never on the job: two jobs with
+/// different lists would replace it under each other and cut their downloads.
+/// - Network allowed to anywhere (`egress_allow` empty): anywhere.
+/// - Network allowed to some hosts: those, plus the package registries when installs are
+///   allowed.
+/// - Only package installs allowed: the package registries (PyPI, npm).
+fn proxy_allow(w: &nc_core::policy::WorkloadPermissions) -> Vec<String> {
+    use nc_core::environment::{NODE_REGISTRY_HOSTS, PYTHON_REGISTRY_HOSTS};
+    let registries = || {
+        PYTHON_REGISTRY_HOSTS
+            .iter()
+            .chain(NODE_REGISTRY_HOSTS.iter())
+            .map(|h| h.to_string())
+    };
+    if w.allow_network {
+        if w.egress_allow.is_empty() {
+            return Vec::new();
+        }
+        let mut allow = w.egress_allow.clone();
+        if w.allow_package_installs {
+            allow.extend(registries().filter(|h| !w.egress_allow.contains(h)));
+        }
+        allow
+    } else {
+        registries().collect()
+    }
+}
+
 /// Fetch every object input of `job` from its holders into the local store and materialize
-/// it under `ws/in/objects/<name>`. Returns the bytes that crossed the network.
+/// it under `ws/in/objects/<name>`, or where the control plane mounts it (a job's package
+/// environment, ADR-0029). This computer then counts as a holder of the environment, so the
+/// group's next job here needs no transfer. Returns the bytes that crossed the network.
 async fn fetch_object_inputs(
     s: &Shared,
     http: &reqwest::Client,
@@ -1936,7 +2008,14 @@ async fn fetch_object_inputs(
             .map_err(|e| format!("object {}: {e}", o.name))?;
         wire += st.bytes_on_wire;
         let cas = s.cas.clone();
-        let dest = ws.join("in").join("objects").join(&o.name);
+        let dest = match o.mount.as_deref() {
+            None => ws.join("in").join("objects").join(&o.name),
+            Some(m @ (nc_core::environment::PYTHON_MOUNT | nc_core::environment::NODE_MOUNT)) => {
+                ws.join("in").join(m)
+            }
+            Some(m) => return Err(format!("object {}: unexpected mount {m:?}", o.name)),
+        };
+        let held = o.mount.is_some().then(|| (o.id, o.manifest_hash.clone()));
         let hash = o.manifest_hash.clone();
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             let h = nc_core::Hash32::from_hex(&hash).map_err(|e| e.to_string())?;
@@ -1945,6 +2024,19 @@ async fn fetch_object_inputs(
         })
         .await
         .map_err(|e| e.to_string())??;
+        if let Some((id, manifest_hash)) = held {
+            // Best effort: without it this computer simply fetches the environment again.
+            let r: Result<nc_api::control::ObjectView, _> = post_json(
+                s,
+                http,
+                &format!("/v1/objects/{id}/held"),
+                &nc_api::control::ObjectHeld { manifest_hash },
+            )
+            .await;
+            if let Err(e) = r {
+                tracing::warn!(%job, object = %id, error = %e, "could not register as a holder of the environment");
+            }
+        }
     }
     Ok(wire)
 }
@@ -2030,6 +2122,15 @@ fn stopped_because(s: &Shared, job: JobId) -> Option<String> {
 
 // ---------------------------------------------------------------- files
 
+/// Put `dir` first on a colon-separated search path in the workload's environment.
+fn prepend_path(env: &mut std::collections::BTreeMap<String, String>, var: &str, dir: &str) {
+    let path = env.entry(var.into()).or_default();
+    if !path.is_empty() {
+        path.insert(0, ':');
+    }
+    path.insert_str(0, dir);
+}
+
 fn write_json_atomic(dir: &Path, name: &str, v: &serde_json::Value) {
     let tmp = dir.join(format!("{name}.tmp"));
     if std::fs::write(&tmp, v.to_string()).is_ok() {
@@ -2101,5 +2202,32 @@ mod tests {
         // Admission refused it: the claim ends and a later grant may start it again.
         e.starting.lock().remove(&job);
         assert!(e.claim_start(job));
+    }
+
+    /// The proxy's allow-list follows the owner's settings, not the job, so a package install
+    /// and a network job running together share one proxy without replacing it.
+    #[test]
+    fn the_proxy_allow_list_depends_on_the_owner_only() {
+        let mut w = nc_core::policy::SharingPolicy::default().workloads;
+        let registries = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"];
+        w.allow_package_installs = true;
+        assert_eq!(proxy_allow(&w), registries);
+        w.allow_network = true;
+        assert!(
+            proxy_allow(&w).is_empty(),
+            "network to anywhere stays anywhere"
+        );
+        w.egress_allow = vec!["huggingface.co".into(), "pypi.org".into()];
+        assert_eq!(
+            proxy_allow(&w),
+            [
+                "huggingface.co",
+                "pypi.org",
+                "files.pythonhosted.org",
+                "registry.npmjs.org"
+            ]
+        );
+        w.allow_package_installs = false;
+        assert_eq!(proxy_allow(&w), ["huggingface.co", "pypi.org"]);
     }
 }

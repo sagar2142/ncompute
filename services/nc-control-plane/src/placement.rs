@@ -8,6 +8,7 @@
 
 use crate::AppState;
 use crate::audit::{self, Event};
+use crate::environments::Need;
 use chrono::{Duration, Utc};
 use nc_core::health::{Confidence, HealthState};
 use nc_core::job::JobSpec;
@@ -40,25 +41,43 @@ pub async fn background(s: Arc<AppState>) {
                 tracing::error!(error = ?e.body, "retention sweep failed");
             }
         }
-        let pending: Vec<uuid::Uuid> = match sqlx::query(
-            "SELECT id FROM jobs WHERE state IN ('PENDING','LOST') ORDER BY created_at LIMIT 32",
-        )
-        .fetch_all(&s.pool)
-        .await
-        {
-            Ok(rows) => rows.into_iter().map(|r| r.get(0)).collect(),
-            Err(e) => {
-                tracing::error!(error = %e, "pending query failed");
-                continue;
-            }
-        };
-        for id in pending {
-            if let Err(e) = try_place(&s, JobId(id)).await {
-                tracing::error!(job = %id, error = %e, "placement failed");
-            }
-        }
+        placement_pass(&s).await;
     }
 }
+
+/// One pass over the waiting jobs: place them in fair order (ADR-0028: priority, then the
+/// member using the least, then age), then make room for those that waited long enough.
+/// The background loop runs one per tick; tests run them one at a time.
+///
+/// The order holds within a pass, as computers looked when each job was tried: a computer
+/// that frees up during a pass can go to a job tried after one it would have suited. Making
+/// room corrects that for jobs that save checkpoints.
+pub async fn placement_pass(s: &AppState) {
+    let mut queue = match crate::fairshare::queue(s).await {
+        Ok(q) => q,
+        Err(e) => {
+            tracing::error!(error = %e, "pending query failed");
+            return;
+        }
+    };
+    let mut tried = 0;
+    while tried < PLACEMENTS_PER_TICK
+        && let Some(job) = queue.pop()
+    {
+        tried += 1;
+        match try_place(s, job.id).await {
+            Ok(Some(_)) => queue.placed(&job),
+            Ok(None) => {}
+            Err(e) => tracing::error!(job = %job.id, error = %e, "placement failed"),
+        }
+    }
+    if let Err(e) = crate::fairshare::make_room(s).await {
+        tracing::error!(error = %e, "making room for waiting jobs failed");
+    }
+}
+
+/// Waiting jobs tried per tick, in fair order.
+const PLACEMENTS_PER_TICK: usize = 32;
 
 /// Expire leases past `lease_expires_at + grace`.
 pub async fn reap(s: &AppState) -> sqlx::Result<()> {
@@ -147,10 +166,12 @@ pub(crate) async fn lock_capacity(
 /// Try to place one PENDING/LOST job. Grants a lease when a device is eligible.
 pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<DeviceId>> {
     let mut tx = s.pool.begin().await?;
-    let Some(row) = sqlx::query(
+    let Some(row) = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT room_id, spec, current_epoch, excluded_devices, submitter_device, waiting_reason
-         FROM jobs WHERE id = $1 AND state IN ('PENDING','LOST') FOR UPDATE SKIP LOCKED",
-    )
+         FROM jobs j WHERE id = $1 AND state IN ('PENDING','LOST') AND NOT {}
+         FOR UPDATE SKIP LOCKED",
+        crate::fairshare::HELD
+    )))
     .bind(job.0)
     .fetch_optional(&mut *tx)
     .await?
@@ -188,6 +209,52 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
             return Ok(None);
         }
     };
+    // The job's packages (ADR-0029) are installed first; a failed install fails the job.
+    let mut objects = objects;
+    match crate::environments::need(s, room, job, &spec)
+        .await
+        .map_err(|e| anyhow::anyhow!("{:?}", e.body))?
+    {
+        None => {}
+        Some(Need::Ready(env)) => objects.push(env),
+        Some(Need::Wait(why)) => {
+            if prev_reason.as_deref() != Some(why.as_str()) {
+                sqlx::query(
+                    "UPDATE jobs SET waiting_reason = $2, updated_at = now() WHERE id = $1",
+                )
+                .bind(job.0)
+                .bind(&why)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+            return Ok(None);
+        }
+        Some(Need::Fail(why)) => {
+            sqlx::query(
+                "UPDATE jobs SET state = 'FAILED', error = $2, waiting_reason = NULL,
+                        finished_at = now(), updated_at = now() WHERE id = $1",
+            )
+            .bind(job.0)
+            .bind(&why)
+            .execute(&mut *tx)
+            .await?;
+            audit::append_tx(
+                &mut tx,
+                Event {
+                    actor_account: None,
+                    actor_device: None,
+                    action: "job.failed",
+                    target: Some(format!("job:{job}")),
+                    detail: serde_json::json!({ "reason": why }),
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            tracing::info!(%job, "failed: {why}");
+            return Ok(None);
+        }
+    }
     // A job resuming from a checkpoint needs that checkpoint on the chosen device; otherwise
     // its object inputs decide where the data already is.
     let data = match checkpoint_data(&mut tx, job.0).await? {
@@ -227,8 +294,15 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
     let latency_us = t0.elapsed().as_micros() as i64;
 
     let Some(chosen) = decision.chosen else {
+        // While running jobs make room for this one, its reason says so (fairshare.rs).
+        let making_room: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE preempted_for = $1 AND preempt_requested_at IS NOT NULL)",
+        )
+        .bind(job.0)
+        .fetch_one(&mut *tx)
+        .await?;
         // Record the decision only when the reason changes (avoid log spam while waiting).
-        if prev_reason.as_deref() != Some(decision.summary.as_str()) {
+        if !making_room && prev_reason.as_deref() != Some(decision.summary.as_str()) {
             sqlx::query("INSERT INTO scheduler_decisions(job_id, chosen_device, decision, latency_us) VALUES($1, NULL, $2, $3)")
                 .bind(job.0)
                 .bind(serde_json::to_value(&decision)?)
@@ -249,7 +323,8 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
     let granted = sqlx::query(
         "UPDATE jobs SET state = 'SCHEDULED', current_epoch = $2, lease_holder = $3,
                 lease_expires_at = now() + $4::interval, attempts = attempts + 1,
-                waiting_reason = NULL, progress = NULL, updated_at = now()
+                waiting_reason = NULL, progress = NULL, paused_for = NULL, paused_until = NULL,
+                updated_at = now()
          WHERE id = $1 AND current_epoch = $5",
     )
     .bind(job.0)

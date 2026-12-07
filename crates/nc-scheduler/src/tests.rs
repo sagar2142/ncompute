@@ -79,6 +79,9 @@ fn spec() -> JobSpec {
         plan: None,
         max_partitions: None,
         collect_outputs: false,
+        priority: Default::default(),
+        packages: None,
+        installs: None,
     }
 }
 
@@ -117,6 +120,39 @@ fn filters_explain_every_rejection() {
     assert!(why("hot").contains("THROTTLING"));
     assert!(why("small").contains("cpu"));
     assert!(why("nodocker").contains("sandbox"));
+}
+
+#[test]
+fn installing_packages_needs_the_owners_permission() {
+    let plain = candidate("plain");
+    let mut installs = candidate("installs");
+    installs.policy.workloads.allow_package_installs = true;
+    let mut network = candidate("network");
+    network.policy.workloads.allow_network = true;
+    let mut s = spec();
+    s.installs = Some(nc_core::environment::EnvironmentKind::Python);
+    let d = place(&req(&s), &[plain.clone(), installs.clone()]);
+    assert_eq!(d.chosen, Some(installs.device_id));
+    let why = d
+        .candidates
+        .iter()
+        .find(|c| c.name == "plain")
+        .unwrap()
+        .rejections
+        .join("; ");
+    assert!(why.contains("does not allow package installs"), "{why}");
+    // General network access does not: an older agent with it would install without the proxy.
+    assert_eq!(
+        place(&req(&s), &[plain.clone(), network.clone()]).chosen,
+        None
+    );
+    // A job that only uses packages needs neither.
+    s.installs = None;
+    assert!(
+        place(&req(&s), std::slice::from_ref(&plain))
+            .chosen
+            .is_some()
+    );
 }
 
 #[test]

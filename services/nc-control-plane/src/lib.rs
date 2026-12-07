@@ -5,7 +5,9 @@ pub mod audit;
 pub mod auth;
 mod automations;
 mod datasets;
+pub mod environments;
 pub mod error;
+pub mod fairshare;
 pub mod group_backup;
 pub(crate) mod groups;
 mod host;
@@ -47,6 +49,8 @@ pub struct Config {
     pub decline_backoff: chrono::Duration,
     /// Automatic migration (Phases 10–11).
     pub rebalance: RebalanceConfig,
+    /// Priorities, fair order and making room for waiting jobs (ADR-0028).
+    pub fair_share: fairshare::FairShareConfig,
     /// Relay for devices without a direct path (ADR-0014). `None` = no relay offered.
     pub relay: Option<RelayIssuer>,
     /// Checkpoint retention (`07-storage-and-checkpoints.md` §1.4).
@@ -141,6 +145,7 @@ impl Default for Config {
             tick: std::time::Duration::from_secs(1),
             decline_backoff: chrono::Duration::seconds(10),
             rebalance: RebalanceConfig::default(),
+            fair_share: fairshare::FairShareConfig::default(),
             relay: None,
             retention: RetentionConfig::default(),
             updates_dir: None,
@@ -190,6 +195,8 @@ impl AppState {
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Start the placement + lease-reaper loop.
+pub use placement::placement_pass;
+
 pub fn spawn_background(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(automations::run(state.clone()));
     tokio::spawn(rebalance::run(state.clone()));
@@ -313,6 +320,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(crate::objects::register),
         )
         .route("/v1/jobs/{id}/inputs", get(crate::objects::inputs))
+        .route("/v1/objects/{id}/held", post(crate::environments::held))
         .route(
             "/v1/jobs/{id}/objects/{name}/pin",
             post(crate::objects::pin),
