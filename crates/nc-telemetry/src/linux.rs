@@ -245,10 +245,8 @@ pub(crate) fn power_status() -> PowerSample {
             Some("Battery") => {
                 out.battery_present = true;
                 out.battery_pct = read_u64(&p.join("capacity")).map(|c| c.min(100) as u8);
-                if let Some(status) = read_trim(&p.join("status")) {
-                    if status == "Discharging" {
-                        out.on_ac = Some(false);
-                    }
+                if read_trim(&p.join("status")).as_deref() == Some("Discharging") {
+                    out.on_ac = Some(false);
                 }
             }
             Some("Mains") => {
