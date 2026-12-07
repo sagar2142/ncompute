@@ -4,12 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ncompute"
-version = "0.1.0"
-description = "Ncompute workload SDK: progress, results, and cooperative checkpoints inside the sandbox"
+version = "0.2.0"
+description = "Ncompute SDK: run work on your group's computers (ncompute command, notebook magic, @remote) and report progress, results and checkpoints inside the sandbox"
 requires-python = ">=3.10"
 license = { text = "Proprietary" }
 authors = [{ name = "Ncompute Engineering" }]
 dependencies = []
+
+[project.scripts]
+ncompute = "ncompute.cli:main"
 
 [project.optional-dependencies]
 torch = ["torch>=2.2"]

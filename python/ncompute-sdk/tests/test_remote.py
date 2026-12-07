@@ -2,19 +2,13 @@
 
 import json
 import math
-import os
-import subprocess
-import sys
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+from fake_agent import TOKEN, FakeAgent
 
 import ncompute
 from ncompute.client import Agent, AgentError
 from ncompute.remoting import RemoteError, _bytes, build_program
-
-TOKEN = "t0ken"
 
 
 def count_primes(limit):
@@ -43,77 +37,6 @@ def count():
 def counts_letters(items):
     # `.count` is an attribute, not the module-level function `count`.
     return items.count("a")
-
-
-class FakeAgent:
-    """Answers the local API like the app's agent; a submitted job runs at once in a subprocess."""
-
-    def __init__(self, tmp_path, groups):
-        self.tmp = tmp_path
-        self.groups = groups
-        self.specs = []
-        self.jobs = {}
-        self.auth = []
-        agent = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
-            def reply(self, code, body):
-                data = json.dumps(body).encode()
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-            def do_GET(self):
-                agent.auth.append(self.headers.get("Authorization"))
-                if self.headers.get("Authorization") != f"Bearer {TOKEN}":
-                    return self.reply(401, {"code": "UNAUTHORIZED", "message": "missing or invalid token"})
-                if self.path == "/v1/rooms":
-                    return self.reply(200, agent.groups)
-                if self.path.startswith("/v1/jobs/"):
-                    return self.reply(200, agent.jobs[self.path.rsplit("/", 1)[1]])
-                self.reply(404, {"code": "NOT_FOUND", "message": "no"})
-
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                if self.path.endswith("/jobs"):
-                    agent.specs.append((self.path.split("/")[3], body))
-                    job = agent.run(body)
-                    return self.reply(200, job)
-                self.reply(404, {"code": "NOT_FOUND", "message": "no"})
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.endpoint = tmp_path / "agent.json"
-        self.endpoint.write_text(json.dumps({"port": self.server.server_address[1], "token": TOKEN, "pid": 1}))
-
-    def run(self, spec):
-        job_id = f"job-{len(self.jobs)}"
-        work = self.tmp / job_id
-        (work / "in").mkdir(parents=True)
-        (work / "out").mkdir()
-        for name, text in spec["inline_files"].items():
-            (work / "in" / name).write_text(text, encoding="utf-8")
-        env = {**os.environ, "NC_IN_DIR": str(work / "in"), "NC_OUT_DIR": str(work / "out")}
-        p = subprocess.run([sys.executable, "-I", str(work / "in" / "main.py")], env=env,
-                           capture_output=True, text=True, timeout=60)
-        result_file = work / "out" / "result.json"
-        ok = p.returncode == 0 and result_file.exists()
-        self.jobs[job_id] = {
-            "id": job_id,
-            "state": "SUCCEEDED" if ok else "FAILED",
-            "result": json.loads(result_file.read_text()) if ok else None,
-            "error": None if ok else f"exit code {p.returncode}",
-            "log_tail": (p.stdout + p.stderr).splitlines()[-20:],
-        }
-        return {"id": job_id, "state": "PENDING"}
-
-    def close(self):
-        self.server.shutdown()
 
 
 @pytest.fixture

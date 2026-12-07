@@ -210,6 +210,46 @@ def _raised(logs: list[str]) -> str | None:
     return None
 
 
+def find_group(agent: Agent, want: str | None, hint: str = "@ncompute.remote(group=...)") -> dict:
+    """Your only group, or the one named (by name or id)."""
+    groups = agent.groups()
+    if want is None:
+        if len(groups) == 1:
+            return groups[0]
+        names = ", ".join(g["name"] for g in groups) or "none"
+        raise RemoteError(f"Say which group to use: {hint}. Your groups: {names}")
+    for g in groups:
+        if want in (g["id"], g["name"]):
+            return g
+    raise RemoteError(f"No group named {want!r}. Your groups: {', '.join(g['name'] for g in groups)}")
+
+
+def placement(group: dict, computers: Iterable[str] | None) -> dict:
+    """Any computer, or only the named ones (by name, case-insensitive, or id)."""
+    if computers is None:
+        return {"prefer_device": None, "avoid_devices": [], "pin_device": None}
+    members = [d for d in group.get("devices", []) if not d.get("revoked")]
+    chosen: list[str] = []
+    for want in computers:
+        match = [d["id"] for d in members if want == d["id"] or want.casefold() == str(d.get("name", "")).casefold()]
+        if len(match) != 1:
+            names = ", ".join(d.get("name", d["id"]) for d in members) or "none"
+            problem = "No computer" if not match else "More than one computer"
+            raise RemoteError(f"{problem} named {want!r} in {group['name']}. Its computers: {names}")
+        if match[0] not in chosen:
+            chosen.append(match[0])
+    if not chosen:
+        raise RemoteError("Name at least one computer, or leave computers out to use any of them")
+    # One chosen computer is also pinned and the others avoided, so a group host older than
+    # this SDK (which ignores only_devices) keeps the job on the chosen computers as well.
+    return {
+        "prefer_device": None,
+        "only_devices": chosen,
+        "pin_device": chosen[0] if len(chosen) == 1 else None,
+        "avoid_devices": [d["id"] for d in members if d["id"] not in chosen],
+    }
+
+
 class RemoteFunction:
     def __init__(self, fn: Callable, *, group: str | None, cpu: float, memory: int | str, gpu: bool | int | str,
                  image: str | None, retries: int, runtime_s: int | None, agent: Agent | None,
@@ -249,39 +289,10 @@ class RemoteFunction:
         return self._agent
 
     def _find_group(self, agent: Agent) -> dict:
-        groups = agent.groups()
-        if self._group is None:
-            if len(groups) == 1:
-                return groups[0]
-            names = ", ".join(g["name"] for g in groups) or "none"
-            raise RemoteError(f"Say which group to use: @ncompute.remote(group=...). Your groups: {names}")
-        for g in groups:
-            if self._group in (g["id"], g["name"]):
-                return g
-        raise RemoteError(f"No group named {self._group!r}. Your groups: {', '.join(g['name'] for g in groups)}")
+        return find_group(agent, self._group)
 
     def _placement(self, group: dict) -> dict:
-        """Any computer, or only the named ones (by name, case-insensitive, or id)."""
-        if self._computers is None:
-            return {"prefer_device": None, "avoid_devices": [], "pin_device": None}
-        members = [d for d in group.get("devices", []) if not d.get("revoked")]
-        chosen: list[str] = []
-        for want in self._computers:
-            match = [d["id"] for d in members if want == d["id"] or want.casefold() == str(d.get("name", "")).casefold()]
-            if len(match) != 1:
-                names = ", ".join(d.get("name", d["id"]) for d in members) or "none"
-                problem = "No computer" if not match else "More than one computer"
-                raise RemoteError(f"{problem} named {want!r} in {group['name']}. Its computers: {names}")
-            if match[0] not in chosen:
-                chosen.append(match[0])
-        # One chosen computer is also pinned and the others avoided, so a group host older than
-        # this SDK (which ignores only_devices) keeps the job on the chosen computers as well.
-        return {
-            "prefer_device": None,
-            "only_devices": chosen,
-            "pin_device": chosen[0] if len(chosen) == 1 else None,
-            "avoid_devices": [d["id"] for d in members if d["id"] not in chosen],
-        }
+        return placement(group, self._computers)
 
     def _spec(self, args: tuple, kwargs: dict, group: dict | None = None) -> dict:
         try:

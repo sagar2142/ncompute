@@ -5,6 +5,23 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ## [Unreleased]
 
+### Added
+- The `ncompute` command (installed with the Python SDK, or `python -m ncompute`): `ncompute run`
+  sends a Python, JavaScript or Bash script, or a project folder, to your group and shows its log
+  as it runs. Arguments after `--` go to the script, `--on` picks computers, `--gpu` uses PyTorch
+  CUDA and `-o` saves the files the script wrote. `ncompute jobs`, `logs --follow`, `show`,
+  `result`, `outputs` and `cancel` take a job ID, its first characters or `last`. A folder leaves
+  out the same files as the app (`.git`, `.venv`, `node_modules`, `.env` files, keys).
+- Notebook cells on your group's computers: `%load_ext ncompute.jupyter`, then `%%ncompute` on a
+  cell. Its prints appear as it runs and the value of its last line comes back, or into a variable
+  with `--out`. `--in` sends notebook variables along; a failing cell raises `RemoteError` with a
+  traceback that points at the cell's own line.
+
+### Security
+- `serde_with` 3.21 (from 3.17), used by the Docker client, MongoDB driver and Tauri: a map
+  entry with no values could crash serialization (GHSA, moderate). The workspace now states the
+  Rust version it already needs (1.88).
+
 ## [0.5.0] — 2026-12-06
 
 ### Added

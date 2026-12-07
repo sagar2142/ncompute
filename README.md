@@ -67,6 +67,38 @@ print([job.result() for job in jobs])
 
 Arguments and return values must be JSON, because they come back from another computer. The function must be self-contained: import what it needs, and pass everything else as arguments (the decorator says what is missing). Use `group="Name"` when you are in several groups, `computers=["desk", "laptop"]` to run only on those computers, and `gpu="4 GiB"` for the PyTorch CUDA environment. Failures raise `ncompute.RemoteError` with the job's log tail.
 
+### Run scripts from a terminal
+
+Installing the SDK also installs the `ncompute` command (or run `python -m ncompute`). It sends a script or a project folder to your group and shows the log as it runs:
+
+```text
+ncompute run train.py -- --epochs 3                  # arguments after -- go to the script
+ncompute run ./project --entry main.py --on desk -o results/
+ncompute run job.sh --cpu 4 --memory "8 GiB"
+ncompute jobs                                        # recent jobs; IDs can be shortened
+ncompute logs last --follow
+ncompute result 3f2a1c
+ncompute outputs 3f2a1c -o results/
+```
+
+Python (`.py`), JavaScript (`.js`, `.mjs`, `.cjs`) and Bash (`.sh`) scripts run in their environments; `--gpu` uses PyTorch CUDA. A folder's files are in `/nc/in/project`, and files the script writes to its working directory come back with `-o`. The same files as in the app are left out of a folder: `.git`, `.venv`, `node_modules`, `__pycache__`, `.env` files and keys. `ncompute run` exits 1 when the job fails, so it works in scripts.
+
+### Run notebook cells on another computer
+
+In Jupyter, JupyterLab or a VS Code notebook:
+
+```python
+%load_ext ncompute.jupyter
+```
+
+```python
+%%ncompute --cpu 4 --in limit --out primes
+import math
+[n for n in range(2, limit) if all(n % d for d in range(2, math.isqrt(n) + 1))]
+```
+
+The cell runs on a computer of your group and its prints appear as they happen. The value of its last line comes back like a local cell's (or into the variable named by `--out`). The cell starts in a fresh Python, so send notebook variables with `--in` (JSON values) and import what it needs inside it. Other options: `--on COMPUTER`, `--gpu`, `--runtime pytorch`, `--outputs FOLDER` and `--no-wait`. A failing cell raises `RemoteError` with the traceback, pointing at the cell's own line. `%ncompute jobs` and the other commands work as line magics.
+
 ### Ready-to-run jobs and workflows
 
 - **Run jobs → Ready-to-run jobs** runs a CSV summary or image resize after you review the input files. Open the completed job to download the output.
