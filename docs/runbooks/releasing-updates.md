@@ -33,9 +33,31 @@ Set-ExecutionPolicy -Scope Process Bypass -Force
 - `-NoGitHub` releases to your group host only; `-NoPublish` only builds.
 
 For an optional NVIDIA runtime release, run `scripts/build-ai-runtime.ps1 -ReleaseParts`
-before packaging the installer so its image lock contains the matching checksum. Attach all
-numbered `.tar.001`, `.tar.002`, and subsequent parts to the same release. Users download them
-to one folder and select the first part under **This PC → Engine → Import PyTorch archive**.
+before packaging the installer so its image lock contains the matching checksum. Then pass all
+the numbered parts to `release.ps1`, which uploads them with the installer:
+
+```powershell
+.\scripts\release.ps1 -Version 0.6.0 -Notes "..." -ExtraFiles (Get-ChildItem release\ai-runtime\*.tar.0*).FullName
+```
+
+Users download the parts to one folder and select the first part under
+**This PC → Engine → Import PyTorch archive**.
+
+## Release page protections
+
+`sagar2142/ncompute-releases` is set so that a published release cannot be tampered with, by
+mistake or by someone with a stolen GitHub token:
+
+- **Immutable releases.** Once published, a release's files cannot be added, replaced or
+  deleted, and its tag cannot move. Its title and notes can still be edited. So every file goes
+  up with the release (`-ExtraFiles` above), never afterwards. To fix a bad release, publish a
+  new version.
+- **Ruleset "Protect release tags".** `v*` tags cannot be deleted or moved.
+- **Ruleset "Protect main".** The `main` branch cannot be deleted or force-pushed.
+- **Actions, wiki and projects are off.** The repository holds only `README.md` and `LICENSE`.
+  Anything added there also appears in every release's automatic "Source code" downloads.
+
+Change these under the repository's **Settings → Rules** and **Settings → General**.
 
 What users see: an **Update to 0.1.5** button in the top bar. One click: the app downloads the
 update, checks your signature, moves running jobs to other computers, installs and reopens
@@ -52,9 +74,11 @@ update, checks your signature, moves running jobs to other computers, installs a
 | `ncompute-updater.key.password.dpapi` | its password, encrypted for your Windows account |
 | `ncompute-updater.key.pub` | public key, built into the app |
 
-- **Back it up** (USB drive or password manager), together with the password. To see the
-  password for the backup, in PowerShell:
-  `[Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR((Get-Content "$env:USERPROFILE\.ncompute\updater\ncompute-updater.key.password.dpapi" | ConvertTo-SecureString)))`
+- **Back it up** (USB drive or password manager), together with the password. The `.dpapi`
+  file only opens on this Windows account, so a backup needs the password itself. To copy it to
+  the clipboard (not the screen), in PowerShell:
+  `[Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR((Get-Content "$env:USERPROFILE\.ncompute\updater\ncompute-updater.key.password.dpapi" | ConvertTo-SecureString))) | Set-Clipboard`
+  Paste it into your password manager, then clear the clipboard: `Set-Clipboard -Value $null`.
 - **Never commit it or send it to anyone.** Whoever has key and password can push software
   to every computer running Ncompute. A GitHub account takeover alone cannot: apps refuse
   releases not signed with this key.

@@ -15,6 +15,8 @@
 #     installed app checks its latest release; the page is where new users download);
 #   - to the group host's updates folder (scripts\lan-host.ps1 serves it on the home network).
 # -NoGitHub skips the online release (group host only); -NoPublish only builds.
+# -ExtraFiles attaches more files to the GitHub release, such as the numbered parts of the NVIDIA
+# runtime. Published releases are immutable, so every file must go up with the release itself.
 # -AccountServer https://... builds the release with your Ncompute account server switched on
 # (ADR-0022): users can connect an existing account under Settings. Leave it out
 # to keep the switch off (the default); every later release must pass it again to keep it on.
@@ -25,7 +27,8 @@ param(
     [string]$UpdatesDir = "C:\dev\ncompute-lan\updates",
     [switch]$NoGitHub,
     [switch]$NoPublish,
-    [string]$AccountServer
+    [string]$AccountServer,
+    [string[]]$ExtraFiles = @()
 )
 $ErrorActionPreference = "Continue"   # native stderr is not an error (PowerShell 5.1)
 $repo = Split-Path -Parent $PSScriptRoot
@@ -36,6 +39,12 @@ if ($Version -notmatch '^\d+\.\d+\.\d+$') { Fail "the version must look like 1.2
 $current = (Get-Content $conf -Raw -Encoding UTF8 | ConvertFrom-Json).version
 if ([version]$Version -le [version]$current) { Fail "version $Version must be newer than the current $current" }
 $online = -not $NoGitHub -and -not $NoPublish
+# Check extra files now, not after a 10-minute build: a published release cannot take more files.
+foreach ($f in $ExtraFiles) {
+    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { Fail "extra file not found: $f" }
+    if ((Get-Item -LiteralPath $f).Length -ge 2GB) { Fail "GitHub takes files under 2 GiB: $f" }
+}
+if ($ExtraFiles.Count -gt 0 -and -not $online) { Write-Host "Note: -ExtraFiles only go to the GitHub release, which this run skips." -ForegroundColor Yellow }
 if ($AccountServer) {
     $accountUri = $null
     if (-not [uri]::TryCreate($AccountServer, [UriKind]::Absolute, [ref]$accountUri) -or
@@ -159,8 +168,9 @@ SHA-256 of the installer: ``$sha``
     $notesFile = "$out\release-notes.md"
     [IO.File]::WriteAllText($notesFile, $body)
     Write-Host "uploading to GitHub ($GitHubRepo, $mb MB)..."
-    # A draft first: installed apps only see the release once all its files are there.
-    gh release create "v$Version" "$out\$name" "$out\$name.sig" "$out\latest.json" -R $GitHubRepo --title "Ncompute $Version" --notes-file $notesFile --draft
+    # A draft first: installed apps only see the release once all its files are there. Every file
+    # goes up while it is a draft, because the releases repository locks a release once published.
+    gh release create "v$Version" "$out\$name" "$out\$name.sig" "$out\latest.json" @ExtraFiles -R $GitHubRepo --title "Ncompute $Version" --notes-file $notesFile --draft
     if ($LASTEXITCODE -eq 0) { gh release edit "v$Version" -R $GitHubRepo --draft=false --latest }
     if ($LASTEXITCODE -ne 0) {
         Restore-Host

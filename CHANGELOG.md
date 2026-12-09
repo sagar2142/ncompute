@@ -42,6 +42,9 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 - `serde_with` 3.21 (from 3.17), used by the Docker client, MongoDB driver and Tauri: a map
   entry with no values could crash serialization (GHSA, moderate). The workspace now states the
   Rust version it already needs (1.88).
+- The public releases repository now locks each release once it is published: its files cannot
+  be replaced and its tag cannot move or be deleted. `release.ps1 -ExtraFiles` uploads extra files,
+  such as the NVIDIA runtime parts, with the release, since nothing can be added afterwards.
 
 ## [0.5.0] — 2026-12-06
 
