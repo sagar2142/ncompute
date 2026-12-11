@@ -123,7 +123,7 @@ for (const s of selected) {
   }
   await ensureB();
   // A scenario's injected fault is cleared by the scenario itself, but one that failed or was
-  // stopped may leave it: go back to the steady reading (NC_E2E_STEADY_CPU_C) between scenarios.
+  // stopped may leave it: go back to the steady reading (NC_E2E_STEADY_*) between scenarios.
   await holdSteady(agent(A_DIR));
   if (!B_REMOTE) await holdSteady(agent(B_DIR));
   if (s.cpArgs) await restartControlPlane(s.cpArgs);

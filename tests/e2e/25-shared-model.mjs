@@ -103,8 +103,13 @@ check(chunks.some((c) => c.usage?.completion_tokens > 0), "the stream ends with 
 const bad = await fetch(`${api}/chat/completions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...chatBody, max_tokens: -1 }) });
 check(bad.status === 400, "a bad request is refused with 400");
 
-const metrics = await A.get(`/v1/jobs/${serveId}/metrics`);
-const tps = metrics.runs?.flatMap((r) => r.series?.tokens_per_second ?? []) ?? [];
+// The agent passes metrics on to the group host every few seconds: wait for both requests'.
+let tps = [];
+for (const t0 = Date.now(); Date.now() - t0 < 60000; await sleep(2000)) {
+  const metrics = await A.get(`/v1/jobs/${serveId}/metrics`);
+  tps = metrics.runs?.flatMap((r) => r.series?.tokens_per_second ?? []) ?? [];
+  if (tps.length >= 2) break;
+}
 console.log(`  tokens/s points: ${tps.map((x) => x[1].toFixed(1)).join(", ")}`);
 check(tps.length >= 2, "the server records its speed (tokens per second) for each request");
 

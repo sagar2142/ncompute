@@ -64,7 +64,7 @@ name of B, default `agent-b`), `NC_E2E_CP_BIN`, `NC_E2E_CP_LOG`, `NC_E2E_CP_ARGS
 HTTPS control plane), `NC_DATABASE_URL`, `NC_E2E_SCENARIO_TIMEOUT_S` (default 1200: a scenario still
 running after that is stopped and counted as failed), `NC_E2E_STEADY_CPU_C` (a machine without CPU thermal
 sensors, such as a CI VM: the test agents report this steady temperature, labelled SIMULATED, because an
-agent that cannot read its CPU's heat takes only checkpointable or short work; the nightly sets 55). B can run on the Ncompute engine (`nc-agent --engine ncompute`, see
+agent that cannot read its CPU's heat takes only checkpointable or short work; the nightly sets 55). `NC_E2E_STEADY_MEMORY_GIB` (a test machine whose other programs keep memory nearly full: the test agents report that much memory free, labelled SIMULATED, so their health admits long jobs such as `25` and `26`; the containers' memory limits still hold). B can run on the Ncompute engine (`nc-agent --engine ncompute`, see
 `docs/benchmarks/engine.md`). Scenario `10` needs both agents HEALTHY: a laptop on battery
 reports power WARM, so run it plugged in (or skip it).
 

@@ -29,7 +29,19 @@ const OVERRIDE = "/v1/test/telemetry-override";
  * report that steady CPU temperature instead, labelled SIMULATED. A fault a scenario injects
  * is added on top of it, and clearing the fault returns to it.
  */
-export const STEADY = process.env.NC_E2E_STEADY_CPU_C ? { cpu_temperature_c: Number(process.env.NC_E2E_STEADY_CPU_C) } : null;
+export const STEADY = steadyReading();
+
+/**
+ * NC_E2E_STEADY_CPU_C as above; NC_E2E_STEADY_MEMORY_GIB for a test machine whose other
+ * programs keep its memory nearly full: the test agents report that much memory free
+ * (SIMULATED), so their health admits long jobs. The containers' own memory limits still hold.
+ */
+function steadyReading() {
+  const s = {};
+  if (process.env.NC_E2E_STEADY_CPU_C) s.cpu_temperature_c = Number(process.env.NC_E2E_STEADY_CPU_C);
+  if (process.env.NC_E2E_STEADY_MEMORY_GIB) s.memory_available_bytes = Math.round(Number(process.env.NC_E2E_STEADY_MEMORY_GIB) * 2 ** 30);
+  return Object.keys(s).length ? s : null;
+}
 
 /** Kill a process at once (simulates a crash or power loss). */
 export function killPid(pid) {
@@ -89,7 +101,7 @@ export function agent(dir) {
   };
 }
 
-/** Give a local test agent the steady CPU temperature (NC_E2E_STEADY_CPU_C); no-op otherwise. */
+/** Give a local test agent the steady reading (NC_E2E_STEADY_CPU_C, NC_E2E_STEADY_MEMORY_GIB); no-op otherwise. */
 export async function holdSteady(api) {
   if (STEADY && !api.remote) await api.del(OVERRIDE);
 }
@@ -178,7 +190,7 @@ export async function follow(api, jobId, { timeoutMs = 180000, onTick } = {}) {
 /**
  * Start a test agent as scripts/e2e-up.* do: the debug build (NC_E2E_AGENT_BIN), fault
  * injection on, its log in logs/<name>.log. Resolves with its pid once its local API answers
- * (with the steady CPU temperature applied, see STEADY).
+ * (with the steady reading applied, see STEADY).
  */
 export async function startAgent({ dir, name, apiPort, quicPort, timeoutMs = 60000 }) {
   const bin = process.env.NC_E2E_AGENT_BIN ?? join(REPO, "target", "debug", WINDOWS ? "nc-agent.exe" : "nc-agent");
