@@ -14,7 +14,7 @@ import { csvItems, droppedFiles, encodeFiles, folderFiles, MAX_FILES, MAX_FILE_B
 import type { DraftFile, ParameterDraft } from "../lib/jobWorkspace";
 import { MANIFEST, namesFromPackages, packageNames, packageProblem, packagesFromNames } from "../lib/packages";
 import { useAgent, usePoll } from "../lib/store";
-import type { BatchItem, Dataset, GpuCapacity, JobPlan, JobSpec, JobView, Packages, Priority, RoomView } from "../lib/types";
+import type { BatchItem, Dataset, EarlyStop, GpuCapacity, JobHistoryItem, JobPlan, JobSpec, JobView, Packages, Priority, RoomView, ServiceShare } from "../lib/types";
 
 const cudaDriverMajor = 13;
 const PRIORITY_HINT: Record<Priority, string> = {
@@ -50,6 +50,58 @@ export const RUNTIME_ICON: Record<RuntimeId, (size: number) => ReactNode> = {
 };
 
 type PickedFolder = { reviewed: DraftFile[]; skipped: number };
+
+/** Most jobs one job may start after (as the group host allows). */
+const MAX_AFTER = 32;
+
+/** Pipelines: the jobs of the group this one waits for, chosen from the recent ones that can
+ *  still succeed. */
+function RunAfter({ after, onChange, recent }: {
+  after: { id: string; name: string }[]; onChange: (next: { id: string; name: string }[]) => void; recent: JobHistoryItem[];
+}) {
+  const choices = recent.filter(job => job.state !== "FAILED" && job.state !== "CANCELLED" && !after.some(a => a.id === job.id));
+  const label = (job: JobHistoryItem) => `${job.name} · ${job.state === "SUCCEEDED" ? "finished" : job.state.toLowerCase()}`;
+  return (
+    <Field label="Run after" hint={after.length
+      ? "Starts once these jobs succeed, with their results in /nc/in/after/<job ID>.json. If one fails, this job does not run."
+      : "Start now, or wait for jobs of the group to succeed first."}>
+      <div className="flex flex-col gap-1.5">
+        {after.map(job => (
+          <div key={job.id} className="flex items-center justify-between gap-2 rounded-[6px] bg-surface-2 px-2.5 py-1.5 text-xs">
+            <span className="truncate text-ink">{job.name}</span>
+            <button type="button" className="shrink-0 text-ink-3 hover:text-ink" aria-label={`Do not wait for ${job.name}`}
+              onClick={() => onChange(after.filter(a => a.id !== job.id))}>Remove</button>
+          </div>
+        ))}
+        {after.length < MAX_AFTER && <select className={inputClass} value="" aria-label="Add a job to run after"
+          onChange={e => { const job = recent.find(j => j.id === e.target.value); if (job) onChange([...after, { id: job.id, name: job.name }]); }}>
+          <option value="">{after.length ? "Add another job…" : "No · start now"}</option>
+          {choices.map(job => <option key={job.id} value={job.id}>{label(job)}</option>)}
+        </select>}
+      </div>
+    </Field>
+  );
+}
+
+/** Service jobs: the script keeps running and serves a port the app can open (or empty: a job). */
+function ServesPort({ port, share, onPort, onShare, disabled }: {
+  port: string; share: ServiceShare; onPort: (v: string) => void; onShare: (v: ServiceShare) => void; disabled: boolean;
+}) {
+  return (
+    <Field label="Serves a port" hint={disabled ? "Batches, sweeps and split jobs cannot serve a port."
+      : port ? "Keeps running until you stop it; open it from the job's page. Listen on 127.0.0.1 at this port."
+      : "Optional: a web app or API the script serves, opened from this computer."}>
+      <div className="flex gap-2">
+        <input className={cx(inputClass, "w-20 shrink-0")} inputMode="numeric" placeholder="8080" value={port} disabled={disabled}
+          aria-label="Port the script listens on" onChange={e => onPort(e.target.value.replace(/[^0-9]/g, "").slice(0, 5))} />
+        <select className={cx(inputClass, "min-w-0 flex-1")} value={share} disabled={disabled || !port} aria-label="Who may open it" onChange={e => onShare(e.target.value as ServiceShare)}>
+          <option value="me">Only my computers</option>
+          <option value="group">Everyone in the group</option>
+        </select>
+      </div>
+    </Field>
+  );
+}
 
 /** The job editor: what to run (kind, code, inputs) on the left, how and where on the right. */
 /** A rerun of only the items or trials of a batch or sweep that did not succeed. */
@@ -93,6 +145,15 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
   const [retries, setRetries] = useState(base.max_retries);
   const manager = room.my_role === "owner" || room.my_role === "admin";
   const [priority, setPriority] = useState<Priority>(base.priority === "high" && !manager ? "normal" : base.priority ?? "normal");
+  // Pipelines: jobs this one starts after. A rerun keeps the ones that can still succeed.
+  const [after, setAfter] = useState<{ id: string; name: string }[]>(() =>
+    (replay?.after_steps ?? []).filter(st => st.state !== "FAILED" && st.state !== "CANCELLED").map(st => ({ id: st.id, name: st.name })));
+  const recent = usePoll(() => api.jobHistory(room.id), 0, [room.id]);
+  // Service: the port the script serves until stopped.
+  const [servePort, setServePort] = useState(base.service ? String(base.service.port) : "");
+  const [serveShare, setServeShare] = useState<ServiceShare>(base.service?.share ?? "me");
+  // Sweeps: stop trials that fall behind on a metric (median stopping rule).
+  const [stopEarly, setStopEarly] = useState<EarlyStop | null>(base.plan?.kind === "sweep" ? base.plan.stop_early ?? null : null);
   // Packages: typed names, or the folder's requirements.txt / package.json. A rerun keeps its
   // own packages (with any lock file) until they are edited.
   const [pkgText, setPkgText] = useState(() => namesFromPackages(base.packages));
@@ -311,10 +372,22 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
           plan = { ...plan, trials: trialsSubset };
           count = trialsSubset.length;
         }
+        if (stopEarly && plan.kind === "sweep") {
+          if (!/^[A-Za-z0-9][A-Za-z0-9_./-]{0,63}$/.test(stopEarly.metric)) throw new Error("Name the metric to compare trials on, as the script records it with ncompute.metric.");
+          if (!((stopEarly.after_steps ?? 0) >= 1)) throw new Error("Compare trials from step 1 or later.");
+          plan = { ...plan, stop_early: stopEarly };
+        }
       }
       if (plan && new TextEncoder().encode(JSON.stringify(plan)).length > 128 * 1024) throw new Error("Reduce the batch or sweep settings to 128 KiB.");
       if (mode === "training" && dataset && entry) project = { snapshot: dataset.id, entry };
       const partitioned = !!plan || count > 1 || auto;
+      let service: JobSpec["service"] = null;
+      if (servePort && mode !== "training") {
+        const port = Number(servePort);
+        if (partitioned) throw new Error("A job that serves a port runs as one job: clear the port, or do not split it.");
+        if (!(port >= 1024 && port <= 65535)) throw new Error("The script's port must be from 1024 to 65535.");
+        service = { port, share: serveShare };
+      }
       // The editor's file replaces any runtime's script from the job being rerun.
       const otherFiles = Object.fromEntries(Object.entries(base.inline_files).filter(([path]) => !RUNTIMES.some(item => item.file === path)));
       const packages = await packagesSetting();
@@ -323,9 +396,11 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
         resources: { ...base.resources, cpu_millicores: Math.round(cores * 1000), memory_bytes: Math.round(memMiB * 2 ** 20), gpu: gpuResources() },
         checkpoint: { ...base.checkpoint, adapter: checkpoint, interval_seconds: checkpoint === "pytorch" ? base.checkpoint.interval_seconds ?? 60 : base.checkpoint.interval_seconds },
         placement: placementHints(),
-        estimate: { ...base.estimate, class: estimateClass, reference_runtime_s: estimate === "" ? null : +estimate },
         mode: partitioned ? "DISTRIBUTED" : "AUTO",
         max_retries: retries, priority, partitions: auto ? null : partitioned ? count : null, max_partitions: auto ? parts : null,
+        after: mode === "training" ? [] : after.map(job => job.id),
+        service,
+        estimate: { ...base.estimate, class: estimateClass, reference_runtime_s: estimate === "" ? null : +estimate, long_running: !!service },
         reduce: !plan && (count > 1 || auto) && reduce,
         inline_files: mode === "project" || (mode === "training" && project?.entry) ? base.inline_files : { ...otherFiles, [r.file]: script },
       };
@@ -367,7 +442,7 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
   // The estimate of an automatic split needs the expected time; without it, show the usual one.
   const splitAuto = mode === "script" && autoSplit && estimate !== "" && parts >= 2;
   const estimateSpec: JobSpec | null = mode === "training" || !Number.isFinite(cores) || cores <= 0 || memMiB < 32 ? null : {
-    ...base, name: name.trim() || "Estimate", image, command, project: null, plan: null, collect_outputs: false, objects: [], packages: null, installs: null,
+    ...base, name: name.trim() || "Estimate", image, command, project: null, plan: null, collect_outputs: false, objects: [], packages: null, installs: null, after: [],
     inline_files: { [r.file]: "" },
     resources: { ...base.resources, cpu_millicores: Math.round(cores * 1000), memory_bytes: Math.round(memMiB * 2 ** 20), gpu: gpuResources() },
     placement: placementHints(),
@@ -525,6 +600,8 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
                     <option value="high" disabled={!manager}>High{manager ? "" : " · owners and admins"}</option>
                   </select>
                 </Field>
+                {mode !== "training" && <RunAfter after={after} onChange={setAfter} recent={recent.data ?? []} />}
+                {(mode === "script" || mode === "project") && <ServesPort port={servePort} share={serveShare} onPort={setServePort} onShare={setServeShare} disabled={parts > 1 || autoSplit} />}
                 {usesCuda && mode !== "training" && <Field label="Checkpoints" hint="Resume on another computer from the last saved training state.">
                   <select className={inputClass} value={checkpoint} onChange={e => setCheckpoint(e.target.value as JobSpec["checkpoint"]["adapter"])}>
                     <option value="none">None</option>
@@ -667,6 +744,26 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
           <Button variant="ghost" onClick={() => setParams(p => [...p, { name: "", values: "[1, 2]" }])} disabled={params.length >= 16}><Icon.Plus size={14} /> Add parameter</Button>
           <span className="num text-xs text-ink-2">{tasks > 0 ? `${tasks} ${tasks === 1 ? "trial" : "trials"}` : "Check the values"}</span>
         </div>
+        <label className="mt-2 flex items-center gap-2 text-xs text-ink">
+          <input type="checkbox" className="size-4 accent-[var(--accent)]" checked={!!stopEarly}
+            onChange={e => setStopEarly(e.target.checked ? { metric: "loss", goal: "min", after_steps: 5, min_trials: 3 } : null)} />
+          Stop trials that fall behind
+        </label>
+        {stopEarly && <div className="grid grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,0.8fr)] gap-2">
+          <label className="flex flex-col gap-1 text-xs text-ink-2">Metric
+            <input className={cx(inputClass, "font-mono text-xs")} value={stopEarly.metric} onChange={e => setStopEarly({ ...stopEarly, metric: e.target.value.trim() })} required />
+          </label>
+          <label className="flex flex-col gap-1 text-xs text-ink-2">Better is
+            <select className={inputClass} value={stopEarly.goal} onChange={e => setStopEarly({ ...stopEarly, goal: e.target.value as EarlyStop["goal"] })}>
+              <option value="min">Lower (loss)</option>
+              <option value="max">Higher (accuracy)</option>
+            </select>
+          </label>
+          <label className="flex flex-col gap-1 text-xs text-ink-2">From step
+            <input type="number" min={1} className={inputClass} value={stopEarly.after_steps ?? 5} onChange={e => setStopEarly({ ...stopEarly, after_steps: +e.target.value })} required />
+          </label>
+          <p className="col-span-3 text-[11px] text-ink-3">The script records it each step with <span className="font-mono">ncompute.metric({stopEarly.metric || "loss"}=..., step=epoch)</span>. A running trial whose best value is worse than the median of at least {stopEarly.min_trials ?? 3} other trials at the same step stops, and a waiting trial gets its computer.</p>
+        </div>}
       </div>
     );
   }

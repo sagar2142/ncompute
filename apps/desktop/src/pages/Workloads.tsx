@@ -1,15 +1,17 @@
 import { useState, type ReactNode } from "react";
 import { Icon } from "../components/icons";
+import { RunMetricsPanel, TrialMetrics, useJobMetrics } from "../components/MetricsPanel";
+import { ModelStart, NotebookStart, ServiceCard } from "../components/ServicePanel";
 import { Button, Card, cx, Empty, inputClass, KV, Notice, Page, Tag, Toggle } from "../components/ui";
 import { WaitingExplainer, waitingHeadline } from "../components/WaitingExplainer";
 import { AgentError, api } from "../lib/api";
 import { explainReason } from "../lib/explain";
-import { ago, bytes, duration, shortId } from "../lib/format";
+import { ago, bytes, duration, jobShortId } from "../lib/format";
 import { useJobAlertsSetting } from "../lib/jobAlerts";
 import { runtime as runtimeById, runtimeOf, type JobKind, type RuntimeId } from "../lib/jobRuntimes";
 import { failedOnly, pieceCounts, pieces } from "../lib/rerun";
 import { usePoll } from "../lib/store";
-import type { Dataset, EnvironmentView, JobHistoryItem, JobState, JobView, LocalTask } from "../lib/types";
+import type { Dataset, EnvironmentView, JobHistoryItem, JobState, JobView, LocalTask, StepView } from "../lib/types";
 import { JobComposer, RUNTIME_ICON, type RerunSubset } from "./JobComposer";
 import { JobRecipes, RECIPES, type Recipe } from "./JobRecipes";
 import { JobFilesPanel, PlanResults, ResultDownload } from "./JobWorkspaceDetail";
@@ -19,7 +21,7 @@ const TERMINAL: JobState[] = ["SUCCEEDED", "FAILED", "CANCELLED"];
 const ACTIVE: JobState[] = ["PENDING", "SCHEDULED", "RUNNING", "CHECKPOINTING", "MIGRATING"];
 
 type Draft = { kind?: JobKind; runtime?: RuntimeId; replay?: JobView | null; subset?: RerunSubset | null; dataset?: Dataset | null };
-type Pane = { kind: "start" } | { kind: "job"; id: string } | { kind: "recipe"; recipe: Recipe };
+type Pane = { kind: "start" } | { kind: "job"; id: string } | { kind: "recipe"; recipe: Recipe } | { kind: "service"; service: "notebook" | "model" };
 
 /** Job state chip: always text; color only reinforces (status hues are reserved for outcomes). */
 export function JobChip({ state }: { state: JobState }) {
@@ -157,6 +159,9 @@ export function Workloads({ go }: { go: (p: string) => void }) {
           page={cursors.length}
         />
         <div className="flex min-w-0 flex-col gap-5">
+          {pane.kind === "service" && room && canSubmit && (pane.service === "notebook"
+            ? <NotebookStart key={room.id} room={room} onStarted={openJob} onCancel={() => show({ kind: "start" })} />
+            : <ModelStart key={room.id} room={room} onStarted={openJob} onCancel={() => show({ kind: "start" })} />)}
           {pane.kind === "recipe" && room && <JobRecipes key={`${room.id}/${pane.recipe}`} room={room} recipe={pane.recipe} onSubmitted={openJob} onCancel={() => show({ kind: "start" })} />}
           {pane.kind === "job" && (
             detail.error ? <Notice tone="error">{detail.error.message}</Notice>
@@ -172,9 +177,11 @@ export function Workloads({ go }: { go: (p: string) => void }) {
                   if (replay && counts) startDraft({ replay, subset: { count: counts.failed, total: counts.total, noun: counts.noun } });
                 } : undefined}
                 deviceName={(id) => room?.devices.find((d) => d.id === id)?.name ?? "a computer that left the group"}
-                onStage={id => { setParent(sel.id); show({ kind: "job", id }); }} />
+                onStage={id => { setParent(sel.id); show({ kind: "job", id }); }}
+                onOpen={id => { setParent(null); show({ kind: "job", id }); }} />
           )}
-          {pane.kind === "start" && <StartGallery canSubmit={canSubmit} onDraft={startDraft} onRecipe={(recipe) => show({ kind: "recipe", recipe })} onDatasets={() => go("datasets")} onSchedules={() => go("schedules")} />}
+          {pane.kind === "start" && <StartGallery canSubmit={canSubmit} onDraft={startDraft} onRecipe={(recipe) => show({ kind: "recipe", recipe })} onDatasets={() => go("datasets")} onSchedules={() => go("schedules")}
+            onService={(service) => show({ kind: "service", service })} />}
           {pane.kind !== "job" && <LocalWork tasks={local.data ?? null} />}
         </div>
       </div>
@@ -227,6 +234,10 @@ function JobList({ title, entries, error, selected, onSelect, newer, older, page
           : <ul className="flex flex-col gap-0.5">{shown.map((j) => {
             const waiting = j.waiting_reason && !TERMINAL.includes(j.state);
             const on = selected === j.id;
+            // Where it runs: a batch or sweep runs as its parts (counted on the right), and a job
+            // that ended without a computer did not run.
+            const where = waiting ? waitingHeadline(j.waiting_reason!)
+              : j.device_name ?? (j.partitions != null ? null : TERMINAL.includes(j.state) ? "did not run" : "not placed yet");
             return (
               <li key={j.id}>
                 <button type="button" onClick={() => onSelect(j.id)} aria-current={on ? "true" : undefined}
@@ -238,8 +249,7 @@ function JobList({ title, entries, error, selected, onSelect, newer, older, page
                   </div>
                   <div className="mt-0.5 flex items-center gap-1.5 pl-[21px] text-[11px] text-ink-3">
                     <span className={cx(j.state === "FAILED" && "text-critical", j.state === "LOST" && "text-throttle")}>{stateLabel(j.state)}</span>
-                    <span aria-hidden>·</span>
-                    <span className="min-w-0 truncate">{waiting ? waitingHeadline(j.waiting_reason!) : j.device_name ?? "not placed yet"}</span>
+                    {where && <><span aria-hidden>·</span><span className="min-w-0 truncate">{where}</span></>}
                     {j.partitions != null && <span className="num ml-auto shrink-0">{j.partitions} {j.plan_kind === "sweep" ? "trials" : j.plan_kind === "batch" ? "items" : "parts"}</span>}
                   </div>
                   {j.progress && !TERMINAL.includes(j.state) && <div className="mt-1.5 pl-[21px]"><ProgressBar fraction={j.progress.fraction} tone="accent" /></div>}
@@ -261,8 +271,9 @@ function JobList({ title, entries, error, selected, onSelect, newer, older, page
 
 // ------------------------------------------------------------------ start
 
-function StartGallery({ canSubmit, onDraft, onRecipe, onDatasets, onSchedules }: {
+function StartGallery({ canSubmit, onDraft, onRecipe, onDatasets, onSchedules, onService }: {
   canSubmit: boolean; onDraft: (d: Draft) => void; onRecipe: (r: Recipe) => void; onDatasets: () => void; onSchedules: () => void;
+  onService: (s: "notebook" | "model") => void;
 }) {
   if (!canSubmit) {
     return (
@@ -286,6 +297,11 @@ function StartGallery({ canSubmit, onDraft, onRecipe, onDatasets, onSchedules }:
     { icon: <Icon.Layers size={17} />, title: "Batch", text: "One run per file or CSV row, spread across computers.", tags: ["Any runtime"], go: () => onDraft({ kind: "batch" }) },
     { icon: <Icon.Grid size={17} />, title: "Parameter sweep", text: "One trial per combination of values; compare results.", tags: ["Any runtime"], go: () => onDraft({ kind: "sweep" }) },
   ];
+  const serve: Tile[] = [
+    { icon: <Icon.Code size={17} />, title: "Notebook", text: "JupyterLab on a group computer, opened here.", tags: ["Python", "Jupyter"], go: () => onService("notebook") },
+    { icon: <Icon.Chip size={17} />, title: "Shared AI model", text: "A chat model the whole group can call.", tags: ["OpenAI API"], go: () => onService("model") },
+    { icon: <Icon.Link size={17} />, title: "Web app or API", text: "A script that serves a port, opened here.", tags: ["Any runtime"], go: () => onDraft({ kind: "script", runtime: "python" }) },
+  ];
   const ready: Tile[] = [
     { icon: <Icon.Table size={17} />, title: RECIPES.csv.title, text: RECIPES.csv.description, tags: ["No code"], go: () => onRecipe("csv") },
     { icon: <Icon.Image size={17} />, title: RECIPES.images.title, text: RECIPES.images.description, tags: ["No code"], go: () => onRecipe("images") },
@@ -301,6 +317,7 @@ function StartGallery({ canSubmit, onDraft, onRecipe, onDatasets, onSchedules }:
         <TileGroup label="Write code" tiles={code} />
         <TileGroup label="Machine learning" tiles={learn} />
         <TileGroup label="Scale out" tiles={scale} />
+        <TileGroup label="Keep running" tiles={serve} />
         <TileGroup label="Without code" tiles={ready} />
         <p className="text-xs text-ink-3">The runtime, resources and placement can be changed before you submit.</p>
       </div>
@@ -357,20 +374,24 @@ function LocalWork({ tasks }: { tasks: LocalTask[] | null }) {
 
 // ------------------------------------------------------------------ detail
 
-type Tab = "overview" | "output" | "files" | "results" | "stages" | "placement";
+type Tab = "overview" | "output" | "files" | "metrics" | "results" | "stages" | "placement";
 
-function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, onRerunFailed, onStage, deviceName }: {
+function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, onRerunFailed, onStage, onOpen, deviceName }: {
   job: JobView; parent: string | null; onBackToParent: () => void; onClose: () => void;
   onChanged: () => void; onRerun?: () => void; onRerunFailed?: () => void; onStage: (id: string) => void;
-  deviceName: (id: string) => string;
+  onOpen: (id: string) => void; deviceName: (id: string) => string;
 }) {
   const [err, setErr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const stages = !!job.children?.length && !job.spec.plan;
+  const metrics = useJobMetrics(job);
+  const runs = metrics.data?.runs ?? [];
+  const tracked = runs.some((r) => Object.keys(r.series).length > 0);
   const tabs: { id: Tab; label: string; count?: number }[] = [
     { id: "overview", label: "Overview" },
     { id: "output", label: "Output", count: job.log_tail.length || undefined },
     { id: "files", label: "Files" },
+    ...(tracked && job.kind !== "group" ? [{ id: "metrics" as const, label: "Metrics" }] : []),
     ...(job.spec.plan ? [{ id: "results" as const, label: job.spec.plan.kind === "sweep" ? "Trials" : "Items", count: job.children?.length }] : []),
     ...(stages ? [{ id: "stages" as const, label: "Stages", count: job.children!.length }] : []),
     { id: "placement", label: "Placement" },
@@ -402,7 +423,7 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
               <JobChip state={job.state} />
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-ink-2">
-              <button className="flex items-center gap-1 font-mono text-ink-3 hover:text-ink" onClick={copyId} title="Copy job ID">{shortId(job.id)} {copied ? <Icon.Check size={11} /> : <Icon.Copy size={11} />}</button>
+              <button className="flex items-center gap-1 font-mono text-ink-3 hover:text-ink" onClick={copyId} title="Copy job ID">{jobShortId(job.id)} {copied ? <Icon.Check size={11} /> : <Icon.Copy size={11} />}</button>
               <span aria-hidden>·</span><span>{rt.name} {known ? rt.version : ""}</span>
               {where && <><span aria-hidden>·</span><span>{where}</span></>}
               <span aria-hidden>·</span><span>{ago(job.created_at)} by {job.submitter_email}</span>
@@ -411,7 +432,8 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
           <div className="flex shrink-0 items-center gap-2">
             {rerunFailed && counts && <Button variant="primary" onClick={rerunFailed}><Icon.Refresh size={13} /> Rerun {pieces(counts.failed, counts.noun)}</Button>}
             {onRerun && <Button onClick={onRerun}><Icon.Refresh size={13} /> {rerunFailed ? "Rerun all" : "Rerun"}</Button>}
-            {!TERMINAL.includes(job.state) && <Button variant="danger" onClick={() => api.cancelJob(job.id).then(onChanged).catch((e) => setErr(String(e)))}>Cancel</Button>}
+            {!TERMINAL.includes(job.state) && <Button variant="danger" title={job.spec.service ? "Stop without keeping its files" : undefined}
+              onClick={() => api.cancelJob(job.id).then(onChanged).catch((e) => setErr(String(e)))}>Cancel</Button>}
             <button className="flex size-8 items-center justify-center rounded-[6px] text-ink-3 hover:bg-surface-3 hover:text-ink" onClick={onClose} aria-label="Close job" title="Close"><Icon.X size={14} /></button>
           </div>
         </div>
@@ -442,6 +464,7 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
 
       {tab === "overview" && (
         <div className="grid items-stretch gap-5 xl:grid-cols-2">
+          {job.spec.service && <div className="xl:col-span-2"><ServiceCard job={job} onChanged={onChanged} /></div>}
           <Card title="Run">
             <KV rows={[
               ["Runtime", known ? `${rt.name} ${rt.version}` : job.spec.image],
@@ -484,6 +507,16 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
               </table>
             </Card>
           </div>
+          {(!!job.after_steps?.length || !!job.next_steps?.length) && (
+            <div className="xl:col-span-2">
+              <Card title="Pipeline">
+                <div className="grid gap-4 text-xs sm:grid-cols-2">
+                  <StepList title="Runs after" empty="Nothing: it is the first step." steps={job.after_steps ?? []} onOpen={onOpen} />
+                  <StepList title="Then" empty="Nothing runs after it." steps={job.next_steps ?? []} onOpen={onOpen} />
+                </div>
+              </Card>
+            </div>
+          )}
           {!!job.objects?.length && (
             <div className="xl:col-span-2">
               <Card title="Objects published">
@@ -507,7 +540,13 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
         </Card>
       )}
       {tab === "files" && <JobFilesPanel job={job} />}
-      {tab === "results" && job.spec.plan && <PlanResults job={job} onStage={onStage} />}
+      {tab === "metrics" && <RunMetricsPanel runs={runs} />}
+      {tab === "results" && job.spec.plan && (
+        <div className="flex flex-col gap-5">
+          {tracked && job.spec.plan.kind === "sweep" && <TrialMetrics job={job} runs={runs} onStage={onStage} />}
+          <PlanResults job={job} onStage={onStage} />
+        </div>
+      )}
       {tab === "stages" && (
         <Card title="Stages">
           <ul className="flex flex-col gap-3 text-xs">
@@ -528,6 +567,22 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
       )}
       {tab === "placement" && <Placement job={job} />}
     </>
+  );
+}
+
+/** The jobs before or after one job of a pipeline, each opening its own detail. */
+function StepList({ title, empty, steps, onOpen }: { title: string; empty: string; steps: StepView[]; onOpen: (id: string) => void }) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <span className="font-medium text-ink-2">{title}</span>
+      {steps.length === 0 && <span className="text-ink-3">{empty}</span>}
+      {steps.map((st) => (
+        <button key={st.id} type="button" className="flex items-center justify-between gap-3 rounded-[6px] px-2 py-1 text-left hover:bg-surface-2" onClick={() => onOpen(st.id)}>
+          <span className="flex min-w-0 items-center gap-2 text-ink"><StateIcon state={st.state} /><span className="truncate">{st.name}</span></span>
+          <span className="shrink-0 text-ink-3">{stateLabel(st.state)}</span>
+        </button>
+      ))}
+    </div>
   );
 }
 

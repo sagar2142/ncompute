@@ -2,6 +2,7 @@
 //! Everything else on stdout/stderr is an ordinary log line.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const PREFIX: &str = "##NC ";
 const MAX_LINE_BYTES: usize = 16 * 1024;
@@ -63,6 +64,13 @@ pub enum WorkloadEvent {
     Log {
         message: String,
     },
+    /// Experiment tracking: named numbers, optionally at a step (`ncompute.metric(loss=0.3,
+    /// step=5)`). Names that are not plain and values that are not finite are dropped.
+    Metric {
+        values: BTreeMap<String, f64>,
+        #[serde(default)]
+        step: Option<u64>,
+    },
     Result {
         path: String,
         #[serde(default)]
@@ -118,6 +126,16 @@ pub fn parse_line(line: &str, stderr: bool) -> TaskEvent {
                 step,
                 message: message.map(|m| truncate(m, 512)),
             }),
+            Ok(WorkloadEvent::Metric { values, step }) => {
+                TaskEvent::Workload(WorkloadEvent::Metric {
+                    values: values
+                        .into_iter()
+                        .filter(|(k, v)| v.is_finite() && nc_core::job::valid_metric_name(k))
+                        .take(nc_core::job::MAX_METRICS_PER_EVENT)
+                        .collect(),
+                    step,
+                })
+            }
             Ok(ev) => TaskEvent::Workload(ev),
             Err(_) => TaskEvent::Malformed {
                 line: truncate(line.to_string(), 512),
@@ -168,6 +186,24 @@ mod tests {
                 step: Some(120),
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn metrics_keep_plain_names_and_finite_values() {
+        let e = parse_line(
+            r#"##NC {"event":"metric","t":1.0,"step":3,"values":{"loss":0.25,"val/acc":0.9,"bad name":1}}"#,
+            false,
+        );
+        let TaskEvent::Workload(WorkloadEvent::Metric { values, step }) = e else {
+            panic!("{e:?}");
+        };
+        assert_eq!(step, Some(3));
+        assert_eq!(values.keys().collect::<Vec<_>>(), ["loss", "val/acc"]);
+        // JSON has no NaN or infinity: such a line is not an event at all.
+        assert!(matches!(
+            parse_line(r#"##NC {"event":"metric","values":{"loss":NaN}}"#, false),
+            TaskEvent::Malformed { .. }
         ));
     }
 

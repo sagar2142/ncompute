@@ -17,8 +17,11 @@ const STEPS: { id: Step; label: string; hint: string }[] = [
   { id: "ready", label: "Get ready", hint: "Join code or job environments" },
 ];
 
-/** First run: from a fresh install to a signed-in computer shared into a group. */
-export function Onboarding({ onDone, initial = "welcome" }: { onDone: () => void; initial?: Step }) {
+/**
+ * First run: from a fresh install to a signed-in computer shared into a group. `joinCode` comes
+ * from an invite link that opened the app: the group step then starts on the join form with it.
+ */
+export function Onboarding({ onDone, initial = "welcome", joinCode }: { onDone: () => void; initial?: Step; joinCode?: string | null }) {
   const [step, setStep] = useState<Step>(initial);
   const [group, setGroup] = useState<HostedGroup | null>(null);
   const idx = STEPS.findIndex((s) => s.id === step);
@@ -59,10 +62,17 @@ export function Onboarding({ onDone, initial = "welcome" }: { onDone: () => void
       </aside>
       <main className="min-h-0 overflow-y-auto overflow-x-hidden bg-bg">
         <div className="mx-auto max-w-[600px] px-10 py-14">
+          {joinCode && (step === "welcome" || step === "prepare") && (
+            <div className="mb-6">
+              <Notice tone="info">You opened an invite link. Prepare this computer first; the join code is filled in for you at the group step.</Notice>
+            </div>
+          )}
           {step === "welcome" && <Welcome next={() => setStep("prepare")} />}
           {step === "prepare" && <Prepare back={() => setStep("welcome")} next={() => setStep("account")} />}
           {step === "account" && (
             <AccountStep
+              key={joinCode ?? ""}
+              joinCode={joinCode}
               back={() => setStep("prepare")}
               joined={() => setStep("ready")}
               hosted={(created) => {
@@ -238,8 +248,8 @@ function Prepare({ back, next }: { back: () => void; next: () => void }) {
   );
 }
 
-function AccountStep({ back, joined, hosted }: { back: () => void; joined: () => void; hosted: (group: HostedGroup) => void }) {
-  const [action, setAction] = useState<"host" | "join" | "restore" | null>(null);
+function AccountStep({ back, joined, hosted, joinCode }: { back: () => void; joined: () => void; hosted: (group: HostedGroup) => void; joinCode?: string | null }) {
+  const [action, setAction] = useState<"host" | "join" | "restore" | null>(joinCode ? "join" : null);
   const chooseAgain = () => setAction(null);
   return (
     <>
@@ -263,7 +273,7 @@ function AccountStep({ back, joined, hosted }: { back: () => void; joined: () =>
         <div className="panel p-6">
           {action === "host" ? <HostGroup onBack={chooseAgain} onDone={hosted} />
             : action === "restore" ? <RestoreGroup onBack={chooseAgain} onDone={joined} />
-            : <JoinForm onBack={chooseAgain} onDone={joined} />}
+            : <JoinForm initialCode={joinCode} onBack={chooseAgain} onDone={joined} />}
         </div>
       )}
     </>

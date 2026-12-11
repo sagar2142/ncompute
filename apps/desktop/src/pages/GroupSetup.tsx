@@ -1,6 +1,7 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { Icon } from "../components/icons";
-import { Button, CopyField, Field, inputClass, Notice } from "../components/ui";
+import { InviteShare } from "../components/InviteShare";
+import { Button, Field, inputClass, Notice } from "../components/ui";
 import { api } from "../lib/api";
 import { useAgent } from "../lib/store";
 import type { JoinCodeResponse } from "../lib/types";
@@ -66,14 +67,16 @@ export function GroupInvite({ group, done }: { group: HostedGroup; done: () => v
   return (
     <div className="flex flex-col gap-4">
       <p className="text-[13px] leading-relaxed text-ink-2">
-        Open Ncompute on another computer on the same local network, choose Join a group, and paste this code. Keep Ncompute open on this computer.
+        Send the invite link or message to a computer on the same local network: the link opens Ncompute there with this code filled in. Keep Ncompute open
+        on this computer.
       </p>
       <p className="text-[13px] leading-relaxed text-ink-2">
         To run jobs on this computer, turn on resource sharing from Home.
       </p>
-      <div className="panel flex flex-col gap-3 p-5">
-        <CopyField label="Join code" value={group.invite.join_code} />
-        <p className="text-xs text-ink-3">Expires {new Date(group.invite.expires_at).toLocaleDateString()}. You can create another code from Groups.</p>
+      <div className="panel p-5">
+        <InviteShare code={group.invite.join_code} group={group.name} expiresAt={group.invite.expires_at}>
+          <p className="text-xs text-ink-3">Expires {new Date(group.invite.expires_at).toLocaleDateString()}. You can create another code from Groups.</p>
+        </InviteShare>
       </div>
       <div className="flex justify-end">
         <Button variant="primary" size="lg" onClick={done}>Open Ncompute <Icon.Arrow size={15} /></Button>

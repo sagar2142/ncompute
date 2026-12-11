@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 pub async fn background(s: Arc<AppState>) {
     let mut last_retention: Option<std::time::Instant> = None;
+    let mut last_early_stop: Option<std::time::Instant> = None;
     let mut tick = tokio::time::interval(s.config.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -34,6 +35,19 @@ pub async fn background(s: Arc<AppState>) {
         }
         if let Err(e) = crate::groups::sweep(&s).await {
             tracing::error!(error = %e, "group sweep failed");
+        }
+        if let Err(e) = crate::pipelines::sweep(&s).await {
+            tracing::error!(error = %e, "pipeline sweep failed");
+        }
+        // Comparing trials reads their metrics: a few times a minute is enough.
+        if last_early_stop.is_none_or(|t| t.elapsed() >= EARLY_STOP_EVERY.min(s.config.tick * 5)) {
+            last_early_stop = Some(std::time::Instant::now());
+            if let Err(e) = crate::experiments::stop_weak_trials(&s).await {
+                tracing::error!(error = %e, "early stopping failed");
+            }
+            if let Err(e) = crate::services::sweep(&s).await {
+                tracing::error!(error = %e, "service stop sweep failed");
+            }
         }
         if last_retention.is_none_or(|t| t.elapsed() >= s.config.retention.sweep_every) {
             last_retention = Some(std::time::Instant::now());
@@ -75,6 +89,9 @@ pub async fn placement_pass(s: &AppState) {
         tracing::error!(error = %e, "making room for waiting jobs failed");
     }
 }
+
+/// How often running sweeps' trials are compared for early stopping (at most).
+const EARLY_STOP_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Waiting jobs tried per tick, in fair order.
 const PLACEMENTS_PER_TICK: usize = 32;
@@ -189,6 +206,22 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
     let submitter: Option<DeviceId> = row.get::<Option<uuid::Uuid>, _>(4).map(DeviceId);
     let prev_reason: Option<String> = row.get(5);
 
+    // Pipelines: the jobs it runs after must have succeeded (a failed one fails it, in
+    // `pipelines::sweep`).
+    if let Some(why) = crate::pipelines::waiting(s, &spec)
+        .await
+        .map_err(|e| anyhow::anyhow!("{:?}", e.body))?
+    {
+        if prev_reason.as_deref() != Some(why.as_str()) {
+            sqlx::query("UPDATE jobs SET waiting_reason = $2, updated_at = now() WHERE id = $1")
+                .bind(job.0)
+                .bind(&why)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        return Ok(None);
+    }
     // Object inputs (Phase 12) must exist before the job can run anywhere.
     let objects = match crate::objects::resolve(s, room, &spec)
         .await

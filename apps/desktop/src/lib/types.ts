@@ -382,6 +382,51 @@ export interface JobSpec {
   packages?: Packages | null;
   /** Set by the group host on the job that installs an environment. */
   installs?: PackageKind | null;
+  /**
+   * Pipelines: jobs of the group this one runs after. It starts once all of them succeeded and
+   * gets their results in /nc/in/after/<job id>.json; if one fails, it fails without running.
+   */
+  after?: string[];
+  /**
+   * Service jobs: the workload serves this port (on 127.0.0.1 in its sandbox) until it is
+   * stopped. Members open it through their own computer's app, which forwards a local port.
+   */
+  service?: ServiceSpec | null;
+}
+
+/** Pipelines: steps submitted together, each after the steps it names (by key). */
+export interface PipelineStepRequest {
+  key: string;
+  spec: JobSpec;
+  after?: string[];
+  /** Objects other steps publish, mounted at /nc/in/objects/<name>; it runs after them too. */
+  objects?: { step: string; name: string }[];
+  files?: Record<string, string>;
+}
+export interface PipelineRequest { name: string; steps: PipelineStepRequest[]; request_id?: string }
+export interface PipelineView { name: string; steps: { key: string; job: JobView }[] }
+
+/** Who may connect to a service: the computers of the account that started it, or the group. */
+export type ServiceShare = "me" | "group";
+export interface ServiceSpec { port: number; share?: ServiceShare }
+
+/** A port of this computer forwarded to a service. */
+export interface ServiceForward {
+  job_id: string;
+  port: number;
+  url: string;
+  connections: number;
+  last_error: string | null;
+}
+
+/** A service as this computer sees it: `ready` once its port accepts connections. */
+export interface ServiceStatus {
+  job_id: string;
+  state: JobState;
+  holder_name: string | null;
+  ready: boolean;
+  reason: string | null;
+  forward: ServiceForward | null;
 }
 
 export type Priority = "low" | "normal" | "high";
@@ -405,7 +450,33 @@ export type ParameterValue = string | number | boolean | null;
 export type JobPlan =
   | { kind: "batch"; items: BatchItem[] }
   /** `trials`: only these combinations (indices into the full grid, ascending); absent: all. */
-  | { kind: "sweep"; parameters: Record<string, ParameterValue[]>; trials?: number[] };
+  | { kind: "sweep"; parameters: Record<string, ParameterValue[]>; trials?: number[]; stop_early?: EarlyStop | null };
+
+/**
+ * A sweep's early stopping (median stopping rule): from step `after_steps`, a running trial
+ * whose best `metric` so far is worse than the median of at least `min_trials` other trials'
+ * at the same step is stopped, and its computer goes to a waiting trial.
+ */
+export interface EarlyStop {
+  metric: string;
+  goal: "min" | "max";
+  after_steps?: number;
+  min_trials?: number;
+}
+
+/** Experiment tracking: what `ncompute.metric(...)` recorded, per run (each trial of a sweep). */
+export interface JobMetrics {
+  runs: RunMetrics[];
+}
+
+export interface RunMetrics {
+  job_id: string;
+  name: string;
+  state: JobState;
+  partition: number | null;
+  /** Metric name → [step, value] pairs in step order (thinned to at most 500 points). */
+  series: Record<string, [number, number][]>;
+}
 export type JobFileInfo = { path: string; bytes: number };
 export type DatasetFile = JobFileInfo & { chunks: string[] };
 export type Dataset = {
@@ -601,6 +672,18 @@ export interface JobView {
   children?: ChildJobView[];
   objects?: ObjectView[];
   environment?: EnvironmentView | null;
+  /** Pipelines: the jobs it runs after, and the jobs that run after it. */
+  after_steps?: StepView[];
+  next_steps?: StepView[];
+  /** A service asked to stop and keep its files, not yet stopped. */
+  stopping?: boolean;
+}
+
+/** A job of a pipeline, as listed on the jobs before and after it. */
+export interface StepView {
+  id: string;
+  name: string;
+  state: JobState;
 }
 
 /** A published object (distributed object memory). */

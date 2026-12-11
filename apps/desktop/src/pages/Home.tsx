@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Icon } from "../components/icons";
+import { InviteShare } from "../components/InviteShare";
 import { Bar, Button, Card, Columns, CopyField, cx, Empty, Grid, imageLabel, Modal, Notice, Page, Progress, StatusBadge, Tag, Toggle } from "../components/ui";
 import { AgentError, api } from "../lib/api";
 import { bytes, pct, temp } from "../lib/format";
@@ -374,13 +375,22 @@ export function InviteDialog({ room, onClose }: { room: RoomView; onClose: () =>
         </div>
       ) : (
         <p className="text-[13px] leading-relaxed text-ink-2">
-          Open Ncompute on the device, choose <b>Join a group</b>, and paste the code. The code includes the information the app needs to verify the group host.
+          Send the invite link: it opens Ncompute on the other computer with the code filled in. Or open Ncompute there, choose <b>Join a group</b>, and
+          paste the code. The code includes what the app needs to verify the group host.
         </p>
       )}
       {code && (
-        <div className="mt-4 flex flex-col gap-2">
-          <CopyField value={code.join_code} label="Join code" />
-          <p className="text-[11px] text-ink-3">Valid for 7 days, up to 10 devices. Send the code privately.</p>
+        <div className="mt-4">
+          {worker ? (
+            <div className="flex flex-col gap-2">
+              <CopyField value={code.join_code} label="Join code" />
+              <p className="text-[11px] text-ink-3">Valid for 7 days, up to 10 devices. Send the code privately.</p>
+            </div>
+          ) : (
+            <InviteShare code={code.join_code} group={room.name} expiresAt={code.expires_at}>
+              <p className="text-[11px] text-ink-3">Valid for 7 days, up to 10 devices.</p>
+            </InviteShare>
+          )}
         </div>
       )}
       {error && (

@@ -242,6 +242,7 @@ pub(crate) async fn submit_with_workers(
     }
     let mut tx = s.pool.begin().await?;
     crate::objects::validate_scopes(&mut tx, room, &req.spec).await?;
+    crate::pipelines::validate(&mut tx, room, &req.spec).await?;
     crate::workspaces::prepare(&mut tx, room, id, &mut req.spec, &req.files).await?;
     // An automatic split is decided now; the stored job carries the chosen `partitions`.
     let split = choose_split(&mut tx, s, room, &req.spec, req.submitter_device).await?;
@@ -446,6 +447,15 @@ pub async fn cancel(
     user: UserAuth,
     Path(id): Path<uuid::Uuid>,
 ) -> ApiResult<JobView> {
+    cancel_for(&s, user.account_id, id).await.map(Json)
+}
+
+/// Cancel a job (and the stages of a DISTRIBUTED one) for its submitter or a group manager.
+pub(crate) async fn cancel_for(
+    s: &AppState,
+    account: AccountId,
+    id: uuid::Uuid,
+) -> Result<JobView, AppError> {
     let row = sqlx::query(
         "SELECT room_id, submitter_id, lease_holder, current_epoch FROM jobs WHERE id = $1",
     )
@@ -456,8 +466,8 @@ pub async fn cancel(
     let (room, submitter, holder, epoch): (uuid::Uuid, uuid::Uuid, Option<uuid::Uuid>, i64) =
         (row.get(0), row.get(1), row.get(2), row.get(3));
     let mut holders = Vec::new();
-    let role = room_role(&s, room, &user).await?;
-    if submitter != user.account_id.0 && !role.can_manage() {
+    let role = room_role_for(s, room, account).await?;
+    if submitter != account.0 && !role.can_manage() {
         return Err(AppError::forbidden(
             "only the submitter or a room manager can cancel",
         ));
@@ -485,7 +495,7 @@ pub async fn cancel(
         audit::append_tx(
             &mut tx,
             Event {
-                actor_account: Some(user.account_id),
+                actor_account: Some(account),
                 actor_device: None,
                 action: "job.cancel",
                 target: Some(format!("job:{id}")),
@@ -501,7 +511,7 @@ pub async fn cancel(
     for d in wake.into_iter().chain(holders) {
         s.notifier.wake(d);
     }
-    view(&s, id).await.map(Json)
+    view(s, id).await
 }
 
 // ---------------------------------------------------------------- device side
@@ -598,7 +608,7 @@ async fn renew_inner(
 ) -> Result<RenewResponse, AppError> {
     let mut tx = s.pool.begin().await?;
     let Some(row) = sqlx::query(
-        "SELECT log_tail FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
+        "SELECT log_tail, stop_requested_at IS NOT NULL FROM jobs WHERE id = $1 AND current_epoch = $2 AND lease_holder = $3
            AND lease_expires_at > clock_timestamp() - $4::interval
            AND state IN ('SCHEDULED','RUNNING','CHECKPOINTING','MIGRATING') AND EXISTS (SELECT 1 FROM room_devices rd WHERE rd.room_id = jobs.room_id AND rd.device_id = $3) FOR UPDATE",
     )
@@ -612,6 +622,7 @@ async fn renew_inner(
         return Err(stale());
     };
     let tail = merge_tail(row.get(0), &req.log_lines);
+    let stop: bool = row.get(1);
     sqlx::query(
         "UPDATE jobs SET lease_expires_at = now() + $2::interval,
                 state = CASE WHEN state = 'SCHEDULED' THEN 'RUNNING' ELSE state END,
@@ -632,6 +643,7 @@ async fn renew_inner(
     .bind(starting)
     .execute(&mut *tx)
     .await?;
+    crate::experiments::record(&mut tx, p.job, &req.metrics).await?;
     if starting {
         sqlx::query("UPDATE job_executions SET state = 'RUNNING', started_at = now() WHERE job_id = $1 AND epoch = $2 AND state = 'GRANTED'")
             .bind(p.job)
@@ -642,6 +654,7 @@ async fn renew_inner(
     tx.commit().await?;
     Ok(RenewResponse {
         lease_ttl_ms: s.config.lease_ttl.num_milliseconds() as u64,
+        stop,
     })
 }
 
@@ -688,6 +701,7 @@ pub async fn complete(
     };
     let (attempts, max_retries): (i32, i32) = (row.get(0), row.get(1));
     let tail = merge_tail(row.get(2), &req.log_lines);
+    crate::experiments::record(&mut tx, p.job, &req.metrics).await?;
     let ok = req.exit_code == 0 && !req.oom_killed;
     let exit = serde_json::json!({
         "exit_code": req.exit_code, "oom_killed": req.oom_killed, "error": req.error, "duration_ms": req.duration_ms
@@ -836,7 +850,8 @@ pub(crate) async fn view(s: &AppState, id: uuid::Uuid) -> Result<JobView, AppErr
     let r = sqlx::query(
         "SELECT j.room_id, a.email, j.name, j.state, j.current_epoch, j.lease_holder, d.name, j.attempts,
                 j.max_retries, j.progress, j.result, j.error, j.waiting_reason, j.log_tail, j.created_at,
-                j.started_at, j.finished_at, j.spec, j.kind, j.parent_id, j.partition
+                j.started_at, j.finished_at, j.spec, j.kind, j.parent_id, j.partition,
+                j.stop_requested_at IS NOT NULL
          FROM jobs j JOIN accounts a ON a.id = j.submitter_id LEFT JOIN devices d ON d.id = j.lease_holder
          WHERE j.id = $1",
     )
@@ -914,6 +929,7 @@ pub(crate) async fn view(s: &AppState, id: uuid::Uuid) -> Result<JobView, AppErr
     let objects = crate::objects::for_scope(s, id).await?;
     let spec: JobSpec = serde_json::from_value(r.get(17)).map_err(anyhow::Error::from)?;
     let environment = crate::environments::view(s, r.get(0), &spec).await?;
+    let (after_steps, next_steps) = crate::pipelines::steps(s, id, &spec).await?;
     Ok(JobView {
         id: JobId(id),
         room_id: RoomId(r.get(0)),
@@ -946,5 +962,12 @@ pub(crate) async fn view(s: &AppState, id: uuid::Uuid) -> Result<JobView, AppErr
         children,
         objects,
         environment,
+        after_steps,
+        next_steps,
+        stopping: r.get::<bool, _>(21)
+            && !matches!(
+                JobState::parse(&r.get::<String, _>(3)),
+                Some(JobState::Succeeded | JobState::Failed | JobState::Cancelled)
+            ),
     })
 }

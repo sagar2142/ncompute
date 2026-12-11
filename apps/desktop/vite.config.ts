@@ -7,7 +7,6 @@ import { join } from "node:path";
 import { timingSafeEqual } from "node:crypto";
 
 const maxBody = 16 * 1024 * 1024;
-const allowedHosts = new Set(["127.0.0.1:5173", "localhost:5173"]);
 
 /**
  * Browser-only development bridge.
@@ -28,6 +27,9 @@ function agentDevBridge(): Plugin {
     name: "nc-agent-dev-bridge",
     apply: "serve",
     configureServer(server) {
+      // The port it serves on (5173, or another one given with --port).
+      const port = server.config.server.port ?? 5173;
+      const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
       server.middlewares.use("/agent", async (req, res) => {
         const fail = (status: number, code: string, message: string) => {
           res.statusCode = status;

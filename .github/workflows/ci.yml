@@ -80,6 +80,11 @@ jobs:
       - run: npm run -w apps/desktop typecheck
       - run: npm run -w apps/desktop test
       - run: npm run -w apps/desktop build
+      - name: VS Code extension
+        run: |
+          npm run -w apps/vscode typecheck
+          npm run -w apps/vscode test
+          npm run -w apps/vscode build
 
   python:
     runs-on: ubuntu-24.04

@@ -318,3 +318,79 @@ json.dump(r, open("/nc/out/gpu.json", "w"))
     assert_eq!(r["count"], 1, "exactly the granted GPU");
     assert_eq!(r["matmul_finite"], true);
 }
+
+#[tokio::test]
+async fn relays_connections_to_a_port_the_workload_serves() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(sb) = sandbox().await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("nc-test-relay-{}", std::process::id());
+    // An echo server on the sandbox's loopback that upper-cases what it gets, one line per
+    // connection; it starts listening after a moment.
+    let script = r#"
+import socket, threading, time
+time.sleep(1.5)
+srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 8765)); srv.listen(8)
+def serve(c):
+    data = b""
+    while not data.endswith(b"\n"):
+        b = c.recv(65536)
+        if not b:
+            break
+        data += b
+    c.sendall(data.upper()); c.close()
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=serve, args=(c,), daemon=True).start()
+"#;
+    let task = sb
+        .launch(&spec(dir.path(), &name, script, 128 << 20))
+        .await
+        .unwrap();
+    let cid = task.container_id.clone();
+    // Not listening yet: the relay says so.
+    match sb.connect_port(&cid, 8765, true).await {
+        Err(relay::RelayError::NotReady(_)) => {}
+        Err(e) => panic!("unexpected error: {e}"),
+        Ok(_) => {} // the server was quick
+    }
+    let mut ready = false;
+    for _ in 0..40 {
+        if sb.connect_port(&cid, 8765, true).await.is_ok() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(ready, "the server never accepted connections");
+
+    // A connection, bytes both ways, binary-safe and larger than one frame.
+    let mut payload: Vec<u8> = (0..200_000u32)
+        .map(|i| b"abcxyz\x00\xff"[i as usize % 8])
+        .collect();
+    payload.retain(|b| *b != b'\n');
+    payload.push(b'\n');
+    let conn = sb.connect_port(&cid, 8765, false).await.unwrap();
+    let (mut client, server_side) = tokio::io::duplex(1 << 16);
+    let (sr, sw) = tokio::io::split(server_side);
+    let relay = tokio::spawn(relay::bridge(sr, sw, conn));
+    client.write_all(&payload).await.unwrap();
+    client.shutdown().await.unwrap(); // half-close: the server's answer still arrives
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), client.read_to_end(&mut got))
+        .await
+        .expect("answer in time")
+        .unwrap();
+    assert_eq!(got, payload.to_ascii_uppercase());
+    let (sent, received) = relay.await.unwrap().unwrap();
+    assert_eq!(received, payload.len() as u64);
+    assert!(sent <= payload.len() as u64);
+
+    // Nothing on another port.
+    assert!(matches!(
+        sb.connect_port(&cid, 8766, true).await,
+        Err(relay::RelayError::NotReady(_))
+    ));
+    sb.remove(&cid).await.unwrap();
+}

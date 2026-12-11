@@ -6,6 +6,7 @@
 //! Protobuf in `nc-proto`) are thin mappings over them.
 
 pub mod environment;
+pub mod experiment;
 pub mod hardware;
 pub mod health;
 pub mod ids;

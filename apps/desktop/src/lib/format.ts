@@ -53,6 +53,12 @@ export function shortId(id: string | null | undefined, n = 8): string {
   return id ? id.slice(0, n) : "—";
 }
 
+/** The eight characters shown for a job, as `ncompute jobs` shows them (and finds the job by):
+ * job IDs are ordered by time, so jobs started in the same minute share their first characters. */
+export function jobShortId(id: string): string {
+  return id.replace(/-/g, "").slice(-8);
+}
+
 export function fingerprint(hex: string): string {
   return (hex.match(/.{1,4}/g) ?? []).slice(0, 8).join(" ");
 }

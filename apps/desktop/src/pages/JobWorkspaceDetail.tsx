@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { fmt } from "../components/StepChart";
 import { Button, Card, Notice } from "../components/ui";
 import { AgentError, api, isDesktop } from "../lib/api";
 import { bytes } from "../lib/format";
@@ -139,7 +140,7 @@ export function PlanResults({ job, onStage }: { job: JobView; onStage: (id: stri
                   <tr key={stage.id} className="border-t border-line align-top">
                     <td className="p-2"><button type="button" className="text-left hover:underline" onClick={() => onStage(stage.id)}>{planLabel(plan, index)}</button></td>
                     <td className="p-2">{stage.state.toLowerCase()}{(entry?.error ?? stage.error) && <p className="mt-1 text-critical">{entry?.error ?? stage.error}</p>}</td>
-                    {metrics.length ? metrics.map(name => <td className="p-2 font-mono" key={name}>{typeof values?.[name] === "number" ? String(values[name]) : "—"}</td>)
+                    {metrics.length ? metrics.map(name => <td className="p-2 font-mono" key={name} title={typeof values?.[name] === "number" ? String(values[name]) : undefined}>{typeof values?.[name] === "number" ? fmt(values[name] as number) : "—"}</td>)
                       : <td className="max-w-48 truncate p-2">{entry?.result != null ? JSON.stringify(entry.result) : "—"}</td>}
                   </tr>
                 );

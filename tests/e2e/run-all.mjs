@@ -39,6 +39,12 @@ const SCENARIOS = [
   { file: "19-cli-notebook.mjs" },
   { file: "20-fair-share.mjs", ref: true, cpArgs: `${BASE_CP_ARGS} --preempt-after-s 5 --preempt-min-run-s 10` },
   { file: "21-packages.mjs" },
+  { file: "22-pipelines.mjs" },
+  { file: "23-metrics-early-stop.mjs" },
+  { file: "24-services.mjs" },
+  { file: "25-shared-model.mjs" },
+  { file: "26-notebook.mjs" },
+  { file: "27-health-stop-comes-back.mjs" },
 ];
 const FAILURE = /MISMATCH|unexpected outcome|did not resume|dead device was re-granted|NOT VERIFIED|NOT EXERCISED|NOT automatic|^FAILED/m;
 

@@ -36,7 +36,7 @@ def cell(agent, line, source, namespace=None):
 def test_the_last_line_is_the_cells_value_and_prints_stream(agent):
     value, out, _ = cell(agent, "--cpu 2", "import math\nprint('working')\nprint('still')\nmath.factorial(10)\n")
     assert value == 3628800
-    assert out.splitlines() == ["Started job " + next(iter(agent.jobs))[:8] + " in Lab", "Running on DESK",
+    assert out.splitlines() == ["Started job " + cli.short_id(next(iter(agent.jobs))) + " in Lab", "Running on DESK",
                                 "working", "still", "Succeeded on DESK"]
     spec = agent.specs[0][1]
     assert spec["image"] == "ncompute/worker-python:3.12-cpu"

@@ -36,11 +36,12 @@ fn ensure_fabric(s: &Shared, device_id: DeviceId) -> anyhow::Result<Option<Arc<F
     }
     let bind: SocketAddr = s.config.quic_bind.parse()?;
     let fabric = Fabric::bind(s.identity.clone(), device_id, bind)?;
-    fabric.spawn_accept(Arc::new(
-        nc_transfer::TransferServer::new(s.cas.clone())
+    fabric.spawn_accept(Arc::new(crate::tunnel::PeerHandler {
+        transfer: nc_transfer::TransferServer::new(s.cas.clone())
             .with_upload_limiter(s.upload.clone())
             .with_images(Arc::new(crate::images::Provider(Arc::downgrade(s)))),
-    ));
+        state: Arc::downgrade(s),
+    }));
     tracing::info!(addr = %fabric.local_addr()?, "peer fabric listening (QUIC)");
     *slot = Some(fabric.clone());
     Ok(Some(fabric))

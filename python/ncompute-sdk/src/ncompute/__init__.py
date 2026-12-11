@@ -17,13 +17,15 @@ through the Ncompute app (see ``ncompute.remoting``).
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import sys
 import time
 from typing import Any
 
 __all__ = [
-    "progress", "result", "log", "job_id", "epoch", "partition", "shard_range", "is_reduce", "partials",
+    "progress", "result", "log", "metric", "job_id", "epoch", "partition", "shard_range", "is_reduce", "partials",
     "OUT_DIR", "IN_DIR", "CKPT_DIR", "CONTROL_DIR",
 ]
 
@@ -59,6 +61,41 @@ def progress(fraction: float, step: int | None = None, message: str | None = Non
 def log(message: str) -> None:
     """Structured log line (plain print() output is captured too)."""
     _emit("log", message=str(message))
+
+
+_METRIC_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,63}")
+
+
+def metric(values: "dict[str, float] | None" = None, /, *, step: int | None = None, **more: float) -> None:
+    """Record numbers for this run's charts and for comparing trials of a sweep:
+
+        ncompute.metric(loss=0.31, accuracy=0.88, step=epoch)
+        ncompute.metric({"val/loss": 0.4}, step=epoch)      # names that are not Python names
+
+    Names are 1-64 of letters, digits and ``_ . / -``; values are finite numbers; at most 32 per
+    call. ``step`` is the training step or epoch (a whole number, 0 or more): without it, each
+    call is the step after the previous one. Recording the same step again replaces it (as a
+    run that resumes from a checkpoint does). A sweep can stop trials that fall behind on one
+    of these metrics, so their computers go to the trials still waiting.
+    """
+    data = {**(values or {}), **more}
+    if not data:
+        raise ValueError("record at least one metric, like ncompute.metric(loss=0.3)")
+    if len(data) > 32:
+        raise ValueError("record at most 32 metrics in one call")
+    clean = {}
+    for name, value in data.items():
+        if not isinstance(name, str) or not _METRIC_NAME.fullmatch(name):
+            raise ValueError(f"metric name {name!r} must be 1-64 of letters, digits, _ . / -")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) and not hasattr(value, "__float__"):
+            raise ValueError(f"metric {name} must be a number, not {type(value).__name__}")
+        number = float(value)  # also numpy and torch scalars
+        if not math.isfinite(number):
+            raise ValueError(f"metric {name} is {number}: only finite numbers can be charted")
+        clean[name] = number
+    if step is not None and (isinstance(step, bool) or not isinstance(step, int) or step < 0):
+        raise ValueError("step must be a whole number, 0 or more")
+    _emit("metric", step=step, values=clean)
 
 
 def result(value: Any) -> str:

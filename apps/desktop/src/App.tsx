@@ -10,7 +10,7 @@ import { useTrayFeedback } from "./components/Tray";
 import { UpdateProvider, useUpdates, type UpdateInfo } from "./lib/updates";
 import { About, UpdateDialog } from "./pages/About";
 import { Account } from "./pages/Account";
-import { HostGroupScreen, ReconnectScreen, useAccountName } from "./pages/Auth";
+import { HostGroupScreen, JoinInviteDialog, ReconnectScreen, useAccountName } from "./pages/Auth";
 import { Dashboard } from "./pages/Dashboard";
 import { Devices } from "./pages/Devices";
 import { Engine } from "./pages/Engine";
@@ -18,6 +18,7 @@ import { Hardware } from "./pages/Hardware";
 import { Home } from "./pages/Home";
 import { Migration } from "./pages/Migration";
 import { Onboarding, type Step } from "./pages/Onboarding";
+import { useInviteLink } from "./lib/inviteLinks";
 import { Performance } from "./pages/Performance";
 import { Rooms } from "./pages/Rooms";
 import { Security } from "./pages/Security";
@@ -140,6 +141,8 @@ function Shell() {
   const collapsed = narrow && !pinnedOpen;
   const updates = useUpdates();
   const [updating, setUpdating] = useState<UpdateInfo | null>(null);
+  // An invite link (`ncompute://join/<code>`) that opened the app or was clicked while it runs.
+  const [invite, clearInvite] = useInviteLink();
   const openUpdate = () => setUpdating(updates.available);
   // Development only: `?onboarding=<step>` previews the first-run flow.
   const preview = import.meta.env.DEV ? (new URLSearchParams(window.location.search).get("onboarding") as Step | null) : null;
@@ -181,7 +184,9 @@ function Shell() {
     return (
       <><Onboarding
         initial={preview ?? "welcome"}
+        joinCode={invite}
         onDone={() => {
+          clearInvite();
           setFirstRun(false);
           go("home");
         }}
@@ -196,7 +201,8 @@ function Shell() {
       }}
     />{trayFeedback}</>
   );
-  if (!cp.signed_in_as) return <><ReconnectScreen onDone={() => go("home")} onHost={() => setHosting(true)} />{trayFeedback}</>;
+  if (!cp.signed_in_as)
+    return <><ReconnectScreen inviteCode={invite} onDone={() => { clearInvite(); go("home"); }} onHost={() => setHosting(true)} />{trayFeedback}</>;
 
   const section = sectionOf(page);
   return (
@@ -325,6 +331,16 @@ function Shell() {
       <WhatsNew />
       {trayFeedback}
       {updating && <UpdateDialog info={updating} onClose={() => setUpdating(null)} />}
+      {invite && (
+        <JoinInviteDialog
+          code={invite}
+          onClose={clearInvite}
+          onJoined={() => {
+            clearInvite();
+            go("rooms");
+          }}
+        />
+      )}
     </div>
   );
 }

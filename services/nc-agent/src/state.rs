@@ -110,6 +110,8 @@ pub struct AppState {
     pub engine_wake: tokio::sync::Notify,
     /// Standard job images: pinned list, exports for peers, transfers from peers.
     pub images: crate::images::Images,
+    /// Service jobs: local ports forwarded to services, and access answers (`tunnel`).
+    pub tunnels: crate::tunnel::Tunnels,
     /// `POST /v1/agent/shutdown`.
     pub shutdown_requested: tokio::sync::Notify,
 }

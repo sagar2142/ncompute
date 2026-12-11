@@ -11,6 +11,7 @@ import base64
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -37,7 +38,11 @@ class FakeAgent:
         self.outputs = {}
         self.cancelled = []
         self.history = {}
+        self.metrics = {}
         self.auth = []
+        self.services = {}   # job id -> {"process", "port", "work", "spec"}
+        self.forwards = {}   # job id -> local port
+        self.stopped = []
         agent = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -75,7 +80,14 @@ class FakeAgent:
                     job_id = parts[2]
                     if len(parts) == 3:
                         return self.reply(200, agent.view(job_id))
+                    if parts[3:] == ["service"]:
+                        return self.reply(200, agent.service_status(job_id))
                     files = agent.outputs.get(job_id, {})
+                    if parts[3:] == ["metrics"]:
+                        job = agent.jobs[job_id]
+                        return self.reply(200, {"runs": [{"job_id": job_id, "name": job["name"], "state": job["state"],
+                                                          "partition": None,
+                                                          "series": agent.metrics.get(job_id, {})}]})
                     if parts[3:] == ["files"]:
                         return self.reply(200, {"project": [], "inline": [], "output_warning": None,
                                                 "outputs": [{"path": p, "bytes": len(d)} for p, d in files.items()]})
@@ -94,6 +106,14 @@ class FakeAgent:
                     spec = body["spec"] if parts[3] == "workspace-jobs" else body
                     agent.specs.append((parts[2], spec))
                     return self.reply(200, agent.run(parts[2], spec, body.get("files", {})))
+                if parts[:2] == ["v1", "rooms"] and parts[3:] == ["pipelines"]:
+                    agent.requests.append(("pipelines", body))
+                    return self.reply(200, agent.pipeline(parts[2], body))
+                if parts[:2] == ["v1", "jobs"] and parts[3:] == ["service", "open"]:
+                    return self.reply(*agent.open_forward(parts[2], body.get("port", 0)))
+                if parts[:2] == ["v1", "jobs"] and parts[3:] == ["stop"]:
+                    agent.stopped.append(parts[2])
+                    return self.reply(200, agent.stop_service(parts[2]))
                 if parts[:2] == ["v1", "jobs"] and parts[3:] == ["cancel"]:
                     agent.cancelled.append(parts[2])
                     agent.jobs[parts[2]]["state"] = "CANCELLED"
@@ -116,17 +136,58 @@ class FakeAgent:
                     "lease_holder_name": step.get("on"), "log_tail": lines, "result": None, "error": None}
         return job
 
-    def run(self, group_id, spec, files):
-        job_id = str(uuid.uuid4())
+    def pipeline(self, group_id, body):
+        """Like the group host: steps in an order where each comes after the ones it names."""
+        ids = {st["key"]: str(uuid.uuid4()) for st in body["steps"]}
+        pending, done = list(body["steps"]), []
+        while pending:
+            ready = [st for st in pending
+                     if all(k in done for k in st.get("after", []) + [o["step"] for o in st.get("objects", [])])]
+            assert ready, "the steps wait for each other in a circle"
+            for st in ready:
+                spec = json.loads(json.dumps(st["spec"]))
+                after = st.get("after", []) + [o["step"] for o in st.get("objects", [])]
+                spec["after"] = list(dict.fromkeys(ids[k] for k in after))
+                spec["objects"] = spec.get("objects", []) + [{"scope": ids[o["step"]], "name": o["name"]}
+                                                             for o in st.get("objects", [])]
+                spec["env"] = {**spec.get("env", {}), "NC_PIPELINE": body["name"], "NC_STEP": st["key"],
+                               **{f"NC_AFTER_{k.upper().replace('-', '_')}": f"/nc/in/after/{ids[k]}.json"
+                                  for k in st.get("after", [])}}
+                self.specs.append((group_id, spec))
+                self.run(group_id, spec, st.get("files", {}), job_id=ids[st["key"]])
+                done.append(st["key"])
+                pending.remove(st)
+        return {"name": body["name"], "steps": [{"key": k, "job": {"id": ids[k], "state": "PENDING"}} for k in done]}
+
+    def run(self, group_id, spec, files, job_id=None):
+        job_id = job_id or str(uuid.uuid4())
         work = self.tmp / job_id[:8]
         (work / "in").mkdir(parents=True)
         (work / "out").mkdir()
+        # Pipelines: the results of the jobs it runs after; a failed one means it never runs.
+        blocked = None
+        for earlier in spec.get("after", []):
+            prior = self.jobs.get(earlier)
+            if prior is None or prior["state"] != "SUCCEEDED":
+                blocked = f"Did not run: “{prior['name'] if prior else earlier}”, which it runs after, failed."
+                break
+            (work / "in" / "after").mkdir(exist_ok=True)
+            (work / "in" / "after" / f"{earlier}.json").write_text(json.dumps(prior["result"]), encoding="utf-8")
+        if blocked:
+            self.jobs[job_id] = {"id": job_id, "name": spec["name"], "state": "FAILED", "lease_holder_name": None,
+                                 "executions": [], "waiting_reason": None, "result": None, "error": blocked,
+                                 "log_tail": [], "attempts": 0, "max_retries": spec["max_retries"],
+                                 "created_at": "2026-12-07T10:00:00Z"}
+            return {"id": job_id, "state": "PENDING"}
         for name, data in files.items():
             target = work / "in" / "project" / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(base64.b64decode(data))
         for name, text in spec["inline_files"].items():
             (work / "in" / name).write_text(text, encoding="utf-8")
+        for o in spec.get("objects", []):  # published objects, as the agent mounts them
+            shutil.copytree(self.tmp / o["scope"][:8] / "out" / "objects" / o["name"],
+                            work / "in" / "objects" / o["name"])
         args = list(spec["command"])
         entry = (spec.get("project") or {}).get("entry")
         if entry:
@@ -142,12 +203,26 @@ class FakeAgent:
             args[0] = shutil.which("bash") or "bash"
         # The worker images have the SDK installed; the agent adds a project's folder to the path.
         path = [str(work / "in" / "project")] if spec.get("project") else []
-        env = {**os.environ, **spec.get("env", {}), "NC_IN_DIR": str(work / "in"), "NC_OUT_DIR": str(work / "out"),
+        own = {k: v.replace("/nc/in", str(work / "in")) for k, v in spec.get("env", {}).items()}
+        env = {**os.environ, **own, "NC_IN_DIR": str(work / "in"), "NC_OUT_DIR": str(work / "out"),
                "PYTHONIOENCODING": "utf-8", "PYTHONPATH": os.pathsep.join([*path, SDK])}
+        if spec.get("service"):
+            return self.start_service(group_id, job_id, spec, args, env, work)
         p = subprocess.run(args, env=env, cwd=work / "out", capture_output=True, text=True, encoding="utf-8",
                            timeout=60)
         result_file = work / "out" / "result.json"
         ok = p.returncode == 0
+        series, step = {}, 0
+        for line in p.stdout.splitlines():
+            if line.startswith("##NC "):
+                event = json.loads(line[5:])
+                if event.get("event") == "metric":
+                    at = event["step"] if event.get("step") is not None else step
+                    step = max(step, at + 1)
+                    for name, value in event["values"].items():
+                        series.setdefault(name, []).append([at, value])
+        if series:
+            self.metrics[job_id] = series
         lines = p.stdout.splitlines() + [f"[stderr] {line}" for line in p.stderr.splitlines()]
         self.jobs[job_id] = {
             "id": job_id,
@@ -168,11 +243,111 @@ class FakeAgent:
                 p.relative_to(work / "out").as_posix(): p.read_bytes()
                 for p in sorted((work / "out").rglob("*")) if p.is_file()
             }
+        objects = work / "out" / "objects"
+        if ok and objects.is_dir():
+            self.jobs[job_id]["objects"] = [{"name": d.name, "holders": ["d1"]} for d in sorted(objects.iterdir())]
         self.history.setdefault(group_id, []).insert(0, {
             "id": job_id, "name": spec["name"], "state": self.jobs[job_id]["state"],
             "created_at": "2026-12-07T10:00:00Z", "device_name": "DESK",
         })
         return {"id": job_id, "state": "PENDING"}
 
+    # ---------------------------------------------------------------- services
+
+    def start_service(self, group_id, job_id, spec, args, env, work):
+        """A service runs until stopped, on this computer's loopback (its port, as in a sandbox)."""
+        process = subprocess.Popen(args, env=env, cwd=work / "out", stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+        self.services[job_id] = {"process": process, "port": spec["service"]["port"], "work": work, "spec": spec}
+        self.jobs[job_id] = {
+            "id": job_id, "name": spec["name"], "state": "RUNNING", "lease_holder_name": "DESK",
+            "executions": [{"device_name": "DESK", "state": "RUNNING"}], "waiting_reason": None, "result": None,
+            "error": None, "log_tail": [], "attempts": 1, "max_retries": spec["max_retries"],
+            "created_at": "2026-12-07T10:00:00Z", "spec": spec,
+        }
+        self.history.setdefault(group_id, []).insert(0, {
+            "id": job_id, "name": spec["name"], "state": "RUNNING", "created_at": "2026-12-07T10:00:00Z",
+            "device_name": "DESK"})
+        return {"id": job_id, "state": "PENDING"}
+
+    def service_status(self, job_id):
+        job, svc = self.jobs[job_id], self.services.get(job_id)
+        if svc and svc["process"].poll() is not None:  # it ended on its own: failed
+            out = svc["process"].stdout.read()
+            job.update(state="FAILED", error=f"exit code {svc['process'].returncode}", lease_holder_name=None,
+                       log_tail=out.splitlines()[-200:])
+            del self.services[job_id]
+            svc = None
+        ready = False
+        if svc and job["state"] == "RUNNING":
+            try:
+                socket.create_connection(("127.0.0.1", svc["port"]), timeout=1).close()
+                ready = True
+            except OSError:
+                pass
+        fwd = self.forwards.get(job_id)
+        return {"job_id": job_id, "state": job["state"], "holder_name": "DESK", "ready": ready, "reason": None,
+                "forward": None if fwd is None else {"port": fwd, "url": f"http://127.0.0.1:{fwd}/"}}
+
+    def open_forward(self, job_id, port):
+        svc = self.services.get(job_id)
+        if svc is None:
+            return 400, {"code": "INVALID", "message": "That job does not serve a port."}
+        if job_id in self.forwards:
+            port = self.forwards[job_id]
+            return 200, {"job_id": job_id, "port": port, "url": f"http://127.0.0.1:{port}/"}
+        listener = socket.socket()
+        try:
+            listener.bind(("127.0.0.1", port))
+        except OSError as e:
+            listener.close()
+            return 400, {"code": "INVALID", "message": f"Could not listen on 127.0.0.1:{port}: {e}"}
+        listener.listen(16)
+        port = listener.getsockname()[1]
+        self.forwards[job_id] = port
+
+        def pump(src, dst):
+            try:
+                while True:
+                    b = src.recv(65536)
+                    if not b:
+                        break
+                    dst.sendall(b)
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+        def accept():
+            while True:
+                try:
+                    client, _ = listener.accept()
+                except OSError:
+                    return
+                server = socket.create_connection(("127.0.0.1", svc["port"]))
+                threading.Thread(target=pump, args=(client, server), daemon=True).start()
+                threading.Thread(target=pump, args=(server, client), daemon=True).start()
+
+        svc["listener"] = listener
+        threading.Thread(target=accept, daemon=True).start()
+        return 200, {"job_id": job_id, "port": port, "url": f"http://127.0.0.1:{port}/"}
+
+    def stop_service(self, job_id):
+        """Stop and keep its files: the workload ends, and the job succeeds with its outputs."""
+        svc, job = self.services.pop(job_id), self.jobs[job_id]
+        svc["process"].terminate()
+        out, _ = svc["process"].communicate(timeout=30)
+        if svc.get("listener"):
+            svc["listener"].close()
+        self.forwards.pop(job_id, None)
+        work = svc["work"]
+        job.update(state="SUCCEEDED", lease_holder_name=None,
+                   log_tail=[line for line in out.splitlines() if not line.startswith("##NC ")][-200:])
+        if svc["spec"].get("collect_outputs"):
+            self.outputs[job_id] = {p.relative_to(work / "out").as_posix(): p.read_bytes()
+                                    for p in sorted((work / "out").rglob("*")) if p.is_file()}
+        return {**job, "state": "RUNNING", "stopping": True}
+
     def close(self):
+        for svc in self.services.values():
+            svc["process"].kill()
         self.server.shutdown()

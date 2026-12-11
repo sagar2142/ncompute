@@ -2470,3 +2470,517 @@ async fn packages_are_installed_once_per_group_and_mounted() {
     assert_eq!(install_jobs(&pool).await.len(), 3);
     db.drop().await;
 }
+
+fn step(key: &str, after: &[&str]) -> serde_json::Value {
+    let mut b = job_spec(key);
+    json!({ "key": key, "spec": b["spec"].take(), "after": after })
+}
+
+async fn post_pipeline(c: &Ctx, body: &serde_json::Value) -> reqwest::Response {
+    c.http
+        .post(format!("{}/v1/rooms/{}/pipelines", c.base, c.room))
+        .bearer_auth(&c.user)
+        .json(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn pipeline_steps_run_in_order_get_earlier_results_and_stop_after_a_failure() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    // A circle is refused before anything is submitted.
+    let r = post_pipeline(
+        &c,
+        &json!({ "name": "circle", "steps": [step("a", &["b"]), step("b", &["a"])] }),
+    )
+    .await;
+    assert_eq!(r.status(), 400);
+    assert!(r.text().await.unwrap().contains("circle"));
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 0);
+
+    let request = uuid::Uuid::new_v4();
+    let body = json!({ "name": "nightly", "request_id": request, "steps": [
+        step("eval", &["train"]), step("prep", &[]), step("train", &["prep"]), step("report", &["prep"]),
+    ] });
+    let r = post_pipeline(&c, &body).await;
+    assert_eq!(r.status(), 200);
+    let p: PipelineView = r.json().await.unwrap();
+    let keys: Vec<&str> = p.steps.iter().map(|s| s.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        ["prep", "train", "report", "eval"],
+        "each after the steps it runs after"
+    );
+    let id = |k: &str| p.steps.iter().find(|s| s.key == k).unwrap().job.id;
+    // The same request submits nothing twice.
+    let again: PipelineView = post_pipeline(&c, &body).await.json().await.unwrap();
+    assert_eq!(
+        again.steps.iter().map(|s| s.job.id).collect::<Vec<_>>(),
+        p.steps.iter().map(|s| s.job.id).collect::<Vec<_>>()
+    );
+
+    let train = job(&c, id("train")).await;
+    assert_eq!(train.lease_holder, None);
+    assert_eq!(
+        train.waiting_reason.as_deref(),
+        Some("Waiting for “prep” to finish")
+    );
+    assert_eq!(train.spec.env["NC_STEP"], "train");
+    assert_eq!(train.spec.env["NC_PIPELINE"], "nightly");
+    assert_eq!(
+        train.spec.env["NC_AFTER_PREP"],
+        format!("/nc/in/after/{}.json", id("prep"))
+    );
+    assert_eq!(
+        train
+            .after_steps
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["prep"]
+    );
+    let prep = job(&c, id("prep")).await;
+    assert_eq!(
+        prep.next_steps
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["train", "report"]
+    );
+
+    // prep runs and succeeds; train is placed and its agent gets prep's result.
+    wait_holder(&c, id("prep")).await;
+    assert_eq!(exec(&c, id("prep"), 1, "start", json!({})).await, 200);
+    assert_eq!(
+        exec(&c, id("prep"), 1, "complete", done(json!({ "rows": 3 }), 0)).await,
+        200
+    );
+    wait_holder(&c, id("train")).await;
+    let results: serde_json::Value = c
+        .http
+        .get(format!("{}/v1/jobs/{}/after-results", c.base, id("train")))
+        .bearer_auth(&c.device_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(results, json!({ id("prep").to_string(): { "rows": 3 } }));
+    // Only the job's own executor may read them.
+    let r = c
+        .http
+        .get(format!("{}/v1/jobs/{}/after-results", c.base, id("eval")))
+        .bearer_auth(&c.device_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+
+    // train is cancelled: eval, which runs after it, fails without running; report runs.
+    let r = c
+        .http
+        .post(format!("{}/v1/jobs/{}/cancel", c.base, id("train")))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let eval = wait_group(&c, id("eval"), |v| {
+        v.state == nc_core::job::JobState::Failed
+    })
+    .await;
+    assert_eq!(eval.state, nc_core::job::JobState::Failed);
+    assert_eq!(
+        eval.error.as_deref(),
+        Some("Did not run: “train”, which it runs after, was cancelled.")
+    );
+    assert!(eval.executions.is_empty(), "never ran");
+    wait_holder(&c, id("report")).await;
+
+    // A job waiting for an object of a job that failed fails too.
+    let producer = submit(&c, "producer").await;
+    let mut b = job_spec("consumer");
+    b["spec"]["objects"] = json!([{ "scope": producer.id, "name": "weights" }]);
+    let consumer: JobView = c
+        .http
+        .post(format!("{}/v1/rooms/{}/jobs", c.base, c.room))
+        .bearer_auth(&c.user)
+        .json(&b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    c.http
+        .post(format!("{}/v1/jobs/{}/cancel", c.base, producer.id))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap();
+    let v = wait_group(&c, consumer.id, |v| {
+        v.state == nc_core::job::JobState::Failed
+    })
+    .await;
+    assert_eq!(
+        v.error.as_deref(),
+        Some("Did not run: “producer”, which it runs after, was cancelled.")
+    );
+    // A job runs only after jobs of its own group.
+    let mut b = job_spec("stranger");
+    b["spec"]["after"] = json!([uuid::Uuid::new_v4()]);
+    let r = c
+        .http
+        .post(format!("{}/v1/rooms/{}/jobs", c.base, c.room))
+        .bearer_auth(&c.user)
+        .json(&b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    db.drop().await;
+}
+
+fn renew_with(points: &[(u64, f64)]) -> serde_json::Value {
+    let metrics: Vec<_> = points
+        .iter()
+        .map(|(step, loss)| json!({ "step": step, "values": { "loss": loss, "bad name": 1.0 }, "at": chrono::Utc::now() }))
+        .collect();
+    json!({ "progress": null, "log_lines": [], "metrics": metrics })
+}
+
+#[tokio::test]
+async fn sweeps_record_metrics_and_stop_trials_that_fall_behind() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let mut body = job_spec("tune");
+    body["spec"]["mode"] = json!("DISTRIBUTED");
+    body["spec"]["partitions"] = json!(4);
+    body["spec"]["plan"] = json!({ "kind": "sweep", "parameters": { "lr": [0.1, 0.2, 0.3, 0.4] },
+        "stop_early": { "metric": "loss", "goal": "min", "after_steps": 2, "min_trials": 3 } });
+    let g: JobView = c
+        .http
+        .post(format!("{}/v1/rooms/{}/jobs", c.base, c.room))
+        .bearer_auth(&c.user)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(g.children.len(), 4, "{:?}", g.error);
+    let trials: Vec<nc_core::JobId> = g.children.iter().map(|ch| ch.id).collect();
+    for t in &trials {
+        wait_holder(&c, *t).await;
+        assert_eq!(exec(&c, *t, 1, "start", json!({})).await, 200);
+    }
+    // Three trials learn; the fourth does not.
+    for (i, t) in trials.iter().enumerate().take(3) {
+        let curve: Vec<(u64, f64)> = (0..4)
+            .map(|s| (s, 1.0 / (s as f64 + 1.0) + i as f64 * 0.01))
+            .collect();
+        assert_eq!(exec(&c, *t, 1, "renew", renew_with(&curve)).await, 200);
+    }
+    let weak = trials[3];
+    assert_eq!(
+        exec(&c, weak, 1, "renew", renew_with(&[(0, 1.0), (1, 0.99)])).await,
+        200
+    );
+    // Before its warm-up (step 2) it is not compared.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(job(&c, weak).await.state, nc_core::job::JobState::Running);
+    assert_eq!(
+        exec(&c, weak, 1, "renew", renew_with(&[(2, 0.98)])).await,
+        200
+    );
+    let v = wait_group(&c, weak, |v| v.state == nc_core::job::JobState::Cancelled).await;
+    assert_eq!(v.state, nc_core::job::JobState::Cancelled);
+    let why = v.error.unwrap_or_default();
+    assert!(
+        why.starts_with("Stopped early: best loss 0.98 by step 2 was higher than the median 0.34"),
+        "{why}"
+    );
+    // Its computer is told: further renewals are fenced.
+    assert_eq!(
+        exec(&c, weak, 1, "renew", renew_with(&[(3, 0.97)])).await,
+        409
+    );
+
+    // Every trial's curve is there for charts; names that are not plain were dropped.
+    let m: JobMetrics = c
+        .http
+        .get(format!("{}/v1/jobs/{}/metrics", c.base, g.id))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(m.runs.len(), 4);
+    assert_eq!(m.runs[0].series.keys().collect::<Vec<_>>(), ["loss"]);
+    assert_eq!(m.runs[0].series["loss"].len(), 4);
+    assert_eq!(
+        m.runs[3].series["loss"],
+        vec![(0, 1.0), (1, 0.99), (2, 0.98)]
+    );
+    assert_eq!(m.runs[3].state, nc_core::job::JobState::Cancelled);
+
+    // The others finish: a trial stopped early is not a failure of the sweep.
+    for t in trials.iter().take(3) {
+        assert_eq!(
+            exec(&c, *t, 1, "complete", done(json!({ "loss": 0.25 }), 0)).await,
+            200
+        );
+    }
+    let g = wait_group(&c, g.id, |v| v.state.is_terminal()).await;
+    assert_eq!(g.state, nc_core::job::JobState::Succeeded, "{:?}", g.error);
+    db.drop().await;
+}
+
+/// A device row for `account`, in the test room unless `in_room` is false.
+async fn fake_device(
+    c: &Ctx,
+    pool: &sqlx::PgPool,
+    account: uuid::Uuid,
+    in_room: bool,
+) -> uuid::Uuid {
+    let id = uuid::Uuid::new_v4();
+    let fp: Vec<u8> = blake3::hash(id.as_bytes()).as_bytes().to_vec();
+    sqlx::query(
+        "INSERT INTO devices(id, owner_id, name, spki_fingerprint, public_key, cert_der, os, arch, agent_version, inventory)
+         VALUES ($1, $2, 'laptop', $3, '\\x00', '\\x00', 'windows', 'x86_64', '0.0.0', '{}')",
+    )
+    .bind(id)
+    .bind(account)
+    .bind(fp)
+    .execute(pool)
+    .await
+    .unwrap();
+    if in_room {
+        sqlx::query("INSERT INTO room_devices(room_id, device_id, added_by) VALUES ($1, $2, $3)")
+            .bind(c.room.0)
+            .bind(id)
+            .bind(account)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    id
+}
+
+async fn may_connect(c: &Ctx, job: nc_core::JobId, device: uuid::Uuid) -> (u16, serde_json::Value) {
+    let r = c
+        .http
+        .get(format!("{}/v1/jobs/{job}/service/peers/{device}", c.base))
+        .bearer_auth(&c.device_token)
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or_default())
+}
+
+async fn renew_stop(c: &Ctx, job: nc_core::JobId, epoch: u64) -> bool {
+    let r: serde_json::Value = c
+        .http
+        .post(format!("{}/v1/executions/{job}/{epoch}/renew", c.base))
+        .bearer_auth(&c.device_token)
+        .json(&json!({ "progress": null, "log_lines": [] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    r["stop"].as_bool().unwrap_or(false)
+}
+
+#[tokio::test]
+async fn services_admit_only_allowed_devices_and_stop_keeping_their_files() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let me: uuid::Uuid = sqlx::query_scalar("SELECT owner_id FROM devices WHERE id = $1")
+        .bind(c.device.0)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let member_token = add_member(&c, &db.pool, "member@example.com").await;
+    let member: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE email = 'member@example.com'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let my_laptop = fake_device(&c, &db.pool, me, true).await;
+    let their_laptop = fake_device(&c, &db.pool, member, true).await;
+    let elsewhere = fake_device(&c, &db.pool, member, false).await;
+
+    // A privileged port is refused.
+    let mut body = job_spec("notebook");
+    body["spec"]["service"] = json!({ "port": 80 });
+    assert_eq!(submit_as(&c, &c.user, &body).await.status(), 400);
+
+    body["spec"]["service"] = json!({ "port": 8888 });
+    let nb = submitted(&c, &c.user, &body).await;
+    assert_eq!(nb.spec.service.map(|s| s.port), Some(8888));
+    // Not running yet: nobody may connect (the device does not hold it).
+    assert_eq!(may_connect(&c, nb.id, my_laptop).await.0, 404);
+    let v = wait_holder(&c, nb.id).await;
+    let epoch = v.epoch.0;
+    assert_eq!(exec(&c, nb.id, epoch, "start", json!(null)).await, 200);
+
+    // `share: me`: only the starter's own computers.
+    let (status, a) = may_connect(&c, nb.id, my_laptop).await;
+    assert_eq!(
+        (status, a["allowed"].as_bool(), a["port"].as_u64()),
+        (200, Some(true), Some(8888))
+    );
+    assert_eq!(
+        may_connect(&c, nb.id, their_laptop).await.1["allowed"],
+        json!(false)
+    );
+    assert_eq!(
+        may_connect(&c, nb.id, elsewhere).await.1["allowed"],
+        json!(false)
+    );
+    assert_eq!(
+        may_connect(&c, nb.id, uuid::Uuid::new_v4()).await.1["allowed"],
+        json!(false)
+    );
+    // A computer of the starter's that was removed loses access.
+    let removed = fake_device(&c, &db.pool, me, true).await;
+    assert_eq!(
+        may_connect(&c, nb.id, removed).await.1["allowed"],
+        json!(true)
+    );
+    sqlx::query("UPDATE devices SET revoked_at = now() WHERE id = $1")
+        .bind(removed)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        may_connect(&c, nb.id, removed).await.1["allowed"],
+        json!(false)
+    );
+
+    // Another member cannot stop it; a job that is not a service cannot be stopped.
+    let r = c
+        .http
+        .post(format!("{}/v1/jobs/{}/stop", c.base, nb.id))
+        .bearer_auth(&member_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let plain = submit(&c, "plain").await;
+    let r = c
+        .http
+        .post(format!("{}/v1/jobs/{}/stop", c.base, plain.id))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+
+    // Stop and keep its files: the holder learns it from its renewal, reports the exit,
+    // and the job succeeds with its outputs.
+    assert!(!renew_stop(&c, nb.id, epoch).await);
+    let stopped: JobView = c
+        .http
+        .post(format!("{}/v1/jobs/{}/stop", c.base, nb.id))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(stopped.stopping);
+    assert_eq!(stopped.state, nc_core::job::JobState::Running);
+    assert!(renew_stop(&c, nb.id, epoch).await);
+    assert_eq!(
+        exec(&c, nb.id, epoch, "complete", done(json!(null), 0)).await,
+        200
+    );
+    let v = job(&c, nb.id).await;
+    assert_eq!(v.state, nc_core::job::JobState::Succeeded, "{:?}", v.error);
+    assert!(!v.stopping);
+
+    // `share: group`: every member who runs jobs; a stopped service that never started is
+    // cancelled.
+    let mut body = job_spec("model");
+    body["spec"]["service"] = json!({ "port": 8000, "share": "group" });
+    let model = submitted(&c, &c.user, &body).await;
+    let v = wait_holder(&c, model.id).await;
+    assert_eq!(
+        exec(&c, model.id, v.epoch.0, "start", json!(null)).await,
+        200
+    );
+    assert_eq!(
+        may_connect(&c, model.id, their_laptop).await.1["allowed"],
+        json!(true)
+    );
+    assert_eq!(
+        may_connect(&c, model.id, elsewhere).await.1["allowed"],
+        json!(false)
+    );
+    sqlx::query("UPDATE room_members SET role = 'viewer' WHERE account_id = $1")
+        .bind(member)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        may_connect(&c, model.id, their_laptop).await.1["allowed"],
+        json!(false),
+        "viewers do not"
+    );
+
+    let mut body = job_spec("queued");
+    body["spec"]["service"] = json!({ "port": 8000 });
+    body["spec"]["resources"]["cpu_millicores"] = json!(64_000);
+    let queued = submitted(&c, &c.user, &body).await;
+    let v: JobView = c
+        .http
+        .post(format!("{}/v1/jobs/{}/stop", c.base, queued.id))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v.state, nc_core::job::JobState::Cancelled);
+
+    // A holder that does not stop it in time: cancelled by the sweep.
+    let _: JobView = c
+        .http
+        .post(format!("{}/v1/jobs/{}/stop", c.base, model.id))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET stop_requested_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(model.id.0)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let v = wait_group(&c, model.id, |v| v.state.is_terminal()).await;
+    assert_eq!(v.state, nc_core::job::JobState::Cancelled);
+    db.drop().await;
+}

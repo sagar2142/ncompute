@@ -82,6 +82,8 @@ fn spec() -> JobSpec {
         priority: Default::default(),
         packages: None,
         installs: None,
+        after: vec![],
+        service: None,
     }
 }
 

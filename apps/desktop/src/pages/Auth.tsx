@@ -2,8 +2,9 @@ import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "re
 import { BrandMark } from "../components/BrandMark";
 import { NearbyGroups } from "../components/NearbyGroups";
 import { Icon } from "../components/icons";
-import { Button, cx, Field, inputClass, Notice } from "../components/ui";
+import { Button, cx, Field, inputClass, Modal, Notice } from "../components/ui";
 import { AgentError, api } from "../lib/api";
+import { codeFromText } from "../lib/invite";
 import { useAgent } from "../lib/store";
 import { GroupInvite, GroupOption, HostGroup, type HostedGroup } from "./GroupSetup";
 
@@ -40,10 +41,15 @@ export function useAccountName(): { name: string; email: string; deviceAccount: 
   }, [status]);
 }
 
-/** Join code + name (+ share the graphics card): joins the group and shares this computer. */
-export function JoinForm({ onDone, onBack }: { onDone: () => void; onBack?: () => void }) {
+/**
+ * Join code + name (+ share the graphics card): joins the group and shares this computer.
+ * The code field also takes an invite link or a whole invite message; `initialCode` comes from
+ * an invite link that opened the app, and joining still waits for the person to confirm.
+ */
+export function JoinForm({ onDone, onBack, initialCode }: { onDone: () => void; onBack?: () => void; initialCode?: string | null }) {
   const { status, inventory, refreshStatus } = useAgent();
-  const [code, setCode] = useState("");
+  const [code, setCode] = useState(initialCode ?? "");
+  const joinCode = codeFromText(code);
   const [name, setName] = useState(status?.control_plane.display_name ?? "");
   const gpu = inventory?.gpus[0];
   const [shareGpu, setShareGpu] = useState(true);
@@ -59,7 +65,7 @@ export function JoinForm({ onDone, onBack }: { onDone: () => void; onBack?: () =
     setBusy(true);
     setError(null);
     try {
-      await api.joinWithCode(code.trim(), name.trim(), !!gpu && shareGpu);
+      await api.joinWithCode(joinCode, name.trim(), !!gpu && shareGpu);
       await refreshStatus();
       onDone();
     } catch (err) {
@@ -71,8 +77,12 @@ export function JoinForm({ onDone, onBack }: { onDone: () => void; onBack?: () =
 
   return (
     <form onSubmit={submit} className="flex flex-col gap-4">
-      <NearbyGroups />
-      <Field label="Join code" hint="From the person who runs your group. It tells this computer exactly which host to trust.">
+      {initialCode ? (
+        <Notice tone="info">Opened from an invite link. Join only if you expected an invite to this group: its members' jobs will run on this computer, within your limits.</Notice>
+      ) : (
+        <NearbyGroups />
+      )}
+      <Field label="Join code" hint="From the person who runs your group: the code, the invite link or the whole invite message. It tells this computer exactly which host to trust.">
         <textarea
           className={cx(inputClass, "h-auto resize-none py-2 font-mono text-[13px] uppercase leading-relaxed tracking-wider")}
           rows={2}
@@ -81,11 +91,11 @@ export function JoinForm({ onDone, onBack }: { onDone: () => void; onBack?: () =
           onChange={(e) => { setCode(e.target.value); setCheckResult(null); }}
           required
           spellCheck={false}
-          autoFocus
+          autoFocus={!initialCode}
         />
       </Field>
       <Field label="Your name" hint="How your group sees you and this computer.">
-        <input className={inputClass} value={name} onChange={(e) => setName(e.target.value)} required maxLength={60} autoComplete="name" placeholder="For example Maria" />
+        <input className={inputClass} value={name} onChange={(e) => setName(e.target.value)} required maxLength={60} autoComplete="name" placeholder="For example Maria" autoFocus={!!initialCode && !name} />
       </Field>
       {gpu ? (
         <label className="flex cursor-pointer items-start gap-3 rounded-[6px] bg-surface-2 p-3">
@@ -111,10 +121,10 @@ export function JoinForm({ onDone, onBack }: { onDone: () => void; onBack?: () =
       </div>
       {error && <Notice tone="error">{error}</Notice>}
       {checkResult && <Notice tone="info">{checkResult}</Notice>}
-      <Button disabled={checking || busy || !code.trim()} onClick={async () => {
+      <Button disabled={checking || busy || !joinCode} onClick={async () => {
         setChecking(true); setError(null); setCheckResult(null);
         try {
-          const checks = await api.checkGroup(code.trim());
+          const checks = await api.checkGroup(joinCode);
           const where = checks.found_on_network ? "Host verified at its new address on this network." : "Host verified.";
           setCheckResult(checks.engine_ready
             ? `${where} This computer's job engine is ready.`
@@ -123,7 +133,7 @@ export function JoinForm({ onDone, onBack }: { onDone: () => void; onBack?: () =
           setError(err instanceof Error ? err.message : String(err));
         } finally { setChecking(false); }
       }}>{checking ? "Checking the host…" : "Check group connection"}</Button>
-      <Button type="submit" variant="primary" size="lg" full disabled={busy || checking || !code.trim() || !name.trim()}>
+      <Button type="submit" variant="primary" size="lg" full disabled={busy || checking || !joinCode || !name.trim()}>
         {busy ? (
           <>
             <Icon.Spinner size={15} /> Joining
@@ -184,12 +194,15 @@ function SidePoint({ icon, title, children }: { icon: ReactNode; title: string; 
  * This computer has a group but no session: it was disconnected by its owner, or its
  * session ended and the agent could not sign in again. Joining with a code reconnects it.
  */
-export function ReconnectScreen({ onDone, onHost }: { onDone: () => void; onHost: () => void }) {
+export function ReconnectScreen({ onDone, onHost, inviteCode }: { onDone: () => void; onHost: () => void; inviteCode?: string | null }) {
   const { status, refreshStatus } = useAgent();
   const [waited, setWaited] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [joining, setJoining] = useState(false);
+  const [joining, setJoining] = useState(!!inviteCode);
+  useEffect(() => {
+    if (inviteCode) setJoining(true);
+  }, [inviteCode]);
   useEffect(() => {
     // The agent signs in again by itself after a session ends: give it a moment first.
     const t = setTimeout(() => setWaited(true), status?.control_plane.session_expired ? 0 : 8000);
@@ -227,7 +240,7 @@ export function ReconnectScreen({ onDone, onHost }: { onDone: () => void; onHost
   }
   if (joining) return (
     <AuthFrame title="Join your group" subtitle={`${status?.device_name ?? "This computer"} is not connected to a group. Paste a join code from the group's host to connect it.`}>
-      <JoinForm onDone={onDone} onBack={() => setJoining(false)} />
+      <JoinForm key={inviteCode ?? ""} initialCode={inviteCode} onDone={onDone} onBack={() => setJoining(false)} />
     </AuthFrame>
   );
   return (
@@ -255,5 +268,49 @@ export function HostGroupScreen({ onBack, onDone }: { onBack: () => void; onDone
     <AuthFrame title="Host a group" subtitle="Create a group on this computer. Ncompute will connect this computer to the new group.">
       <HostGroup onBack={onBack} onDone={setGroup} />
     </AuthFrame>
+  );
+}
+
+/**
+ * An invite link clicked while this computer is already in a group. Another room on the same
+ * host is simply joined; a code for another host moves this computer to that group, so the
+ * dialog says so before the person confirms.
+ */
+export function JoinInviteDialog({ code, onClose, onJoined }: { code: string; onClose: () => void; onJoined: () => void }) {
+  const [info, setInfo] = useState<{ connected: boolean; current_host: boolean } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    setInfo(null);
+    setError(null);
+    api.codeInfo(code).then(
+      (i) => live && setInfo(i),
+      (e) => live && setError(joinError(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [code]);
+  return (
+    <Modal title="Join a group from an invite link" onClose={onClose} width={480}>
+      {error ? (
+        <div className="flex flex-col gap-3">
+          <Notice tone="error">{error}</Notice>
+          <div className="flex justify-end"><Button onClick={onClose}>Close</Button></div>
+        </div>
+      ) : !info ? (
+        <div className="flex items-center gap-2 py-6 text-[13px] text-ink-2"><Icon.Spinner size={15} /> Reading the invite…</div>
+      ) : (
+        <div className="flex max-h-[70vh] flex-col gap-3 overflow-y-auto">
+          {info.connected && !info.current_host && (
+            <Notice tone="warn">
+              This invite is for another group host. Joining moves this computer to that group: it stops taking jobs from your current group, and you can
+              come back later with a join code from your current host.
+            </Notice>
+          )}
+          <JoinForm key={code} initialCode={code} onDone={onJoined} onBack={onClose} />
+        </div>
+      )}
+    </Modal>
   );
 }

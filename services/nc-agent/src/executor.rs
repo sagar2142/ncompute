@@ -16,8 +16,8 @@ use crate::state::Shared;
 use chrono::Utc;
 use nc_api::control::{
     AssignmentsResponse, CheckpointRegistration, CheckpointView, CommandAck, CommandEnvelope,
-    CompleteRequest, DeviceCommand, ExecutionRef, JobProgress, RejectRequest, RenewRequest,
-    RenewResponse, RestoreSource,
+    CompleteRequest, DeviceCommand, ExecutionRef, JobProgress, MetricPoint, RejectRequest,
+    RenewRequest, RenewResponse, RestoreSource,
 };
 use nc_cas::files::{DirExt, open_root};
 use nc_core::health::Severity;
@@ -56,7 +56,8 @@ const STANDARD_IMAGES: &[&str] = &[
 enum StopReason {
     /// The control plane no longer considers this execution current. Do not report.
     Fenced,
-    /// This device stopped the work (owner revocation, critical health, game mode).
+    /// This device stopped the work for now (critical health, the owner lowered its sharing
+    /// limits). The job goes elsewhere, or comes back once the condition passes.
     Local,
     /// This device stopped all of its work and stopped sharing for now (emergency stop, the
     /// app closing, the engine removed). The job may come back once it shares again.
@@ -82,6 +83,9 @@ struct Task {
     started_at: chrono::DateTime<Utc>,
     progress: Option<JobProgress>,
     pending_logs: VecDeque<String>,
+    /// Experiment tracking: metrics not yet sent, and the step the next one without a step gets.
+    pending_metrics: VecDeque<MetricPoint>,
+    next_metric_step: u64,
     stop: CancellationToken,
     stop_reason: Option<(StopReason, String)>,
     /// Migration destination waiting for ownership (exempt from `valid`-set fencing).
@@ -105,6 +109,10 @@ struct Task {
     /// Command to fail if this never-owned execution ends in error (the latest one the
     /// migration is waiting on).
     fail_cmd: Option<i64>,
+    /// Service jobs: the port the workload serves, and whether it was asked to stop and keep
+    /// its files (its exit then counts as a success).
+    service_port: Option<u16>,
+    stopping: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -804,6 +812,8 @@ async fn run(
             started_at: Utc::now(),
             progress: None,
             pending_logs: VecDeque::new(),
+            pending_metrics: VecDeque::new(),
+            next_metric_step: 0,
             stop: stop.clone(),
             stop_reason: None,
             held: prepared_cmd.is_some(),
@@ -819,6 +829,8 @@ async fn run(
             restore_waiting: None,
             prewarm_source: None,
             fail_cmd: prepared_cmd,
+            service_port: spec.service.map(|svc| svc.port),
+            stopping: false,
         },
     );
     s.executor.starting.lock().remove(&job);
@@ -859,23 +871,26 @@ async fn run(
                 )
                 .await;
         }
-        (Some((why @ (StopReason::Local | StopReason::Paused), msg)), _) => {
+        (Some((StopReason::Local | StopReason::Paused, msg)), _) => {
             let _ =
                 s.db.audit(
                     "exec.stopped_locally",
                     serde_json::json!({ "job": job, "epoch": epoch, "reason": msg }),
                 )
                 .await;
-            // Paused: sharing is off or the device goes offline, which the control plane sees
-            // and waits out; the job need not leave this device for good.
-            let retry_later = why == StopReason::Paused;
+            // Every local stop is for a passing reason (critical health, lowered sharing
+            // limits, sharing paused, the app closing): the control plane holds this device
+            // back for a while and checks its health and capacity again before placing the
+            // job here, rather than excluding it from the job for good. A job only this device
+            // may run (the computer that installs packages, a pinned job) would otherwise wait
+            // forever after one hot or busy moment.
             let _: Result<serde_json::Value, _> = post_json(
                 &s,
                 &http,
                 &path("reject"),
                 &RejectRequest {
                     reason: msg,
-                    retry_later,
+                    retry_later: true,
                 },
             )
             .await;
@@ -897,6 +912,7 @@ async fn run(
                 duration_ms: 0,
                 outputs: Default::default(),
                 output_warning: None,
+                metrics: vec![],
             };
             let _: Result<serde_json::Value, _> =
                 post_json(&s, &http, &path("complete"), &done).await;
@@ -997,6 +1013,13 @@ async fn execute(
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         std::fs::write(&p, content).map_err(|e| e.to_string())?;
+    }
+    // Pipelines: the results of the jobs it runs after, as /nc/in/after/<job id>.json.
+    if !spec.after.is_empty() {
+        tokio::select! {
+            _ = stop.cancelled() => return Err("stopped while getting earlier results".into()),
+            r = fetch_after_results(s, http, job, ws) => r?,
+        }
     }
     // Object inputs (Phase 12) and the job's packages (ADR-0029): fetched from their holders,
     // mounted read-only under /nc/in.
@@ -1355,6 +1378,17 @@ async fn execute(
     // Objects the workload left in /nc/out/objects/<name>/ are published before completion
     // is reported, so consumers never see a finished producer without its objects.
     let mut exit = exit;
+    let stopped_service = s
+        .executor
+        .tasks
+        .lock()
+        .get(&job)
+        .is_some_and(|t| t.stopping && t.stop_reason.is_none());
+    if stopped_service && !exit.oom_killed {
+        // Asked to stop and keep its files: however the server ended on SIGTERM.
+        exit.exit_code = 0;
+        exit.error = None;
+    }
     if exit.exit_code == 0
         && !exit.oom_killed
         && let Err(e) = publish_objects(s, http, job, epoch, ws).await
@@ -1376,12 +1410,17 @@ async fn execute(
     } else {
         Default::default()
     };
-    let pending: Vec<String> = s
+    let (pending, metrics): (Vec<String>, Vec<MetricPoint>) = s
         .executor
         .tasks
         .lock()
         .get_mut(&job)
-        .map(|t| t.pending_logs.drain(..).collect())
+        .map(|t| {
+            (
+                t.pending_logs.drain(..).collect(),
+                t.pending_metrics.drain(..).collect(),
+            )
+        })
         .unwrap_or_default();
     Ok(CompleteRequest {
         exit_code: exit.exit_code,
@@ -1392,8 +1431,50 @@ async fn execute(
         duration_ms: t_launch.elapsed().as_millis() as u64,
         outputs,
         output_warning,
+        metrics,
     })
 }
+
+/// How long a service has to end after SIGTERM when asked to stop, before SIGKILL.
+const SERVICE_STOP_GRACE_S: i64 = 30;
+
+/// A service job was asked to stop and keep its files: SIGTERM its workload (SIGKILL after
+/// the grace). Its exit is then reported as a success.
+fn stop_service(s: &Shared, job: JobId) {
+    let cid = {
+        let mut tasks = s.executor.tasks.lock();
+        let Some(t) = tasks.get_mut(&job) else { return };
+        if t.stopping || t.service_port.is_none() {
+            return;
+        }
+        t.stopping = true;
+        t.container_id.clone()
+    };
+    let Some(cid) = cid else { return };
+    tracing::info!(%job, "service asked to stop: ending its workload, keeping its files");
+    let s = s.clone();
+    tokio::spawn(async move {
+        if let Some(sandbox) = s.executor.sandbox()
+            && let Err(e) = sandbox.stop(&cid, SERVICE_STOP_GRACE_S).await
+        {
+            tracing::warn!(%job, error = %e, "could not stop the service's workload");
+        }
+    });
+}
+
+/// The container and port of a service job this device runs, if it serves one.
+pub fn service_target(s: &Shared, job: JobId) -> Option<(String, u16)> {
+    let tasks = s.executor.tasks.lock();
+    let t = tasks.get(&job)?;
+    if t.stopping || t.stop_reason.is_some() || t.held {
+        return None;
+    }
+    Some((t.container_id.clone()?, t.service_port?))
+}
+
+/// Metrics kept for the next renewal, and the most one renewal sends.
+const MAX_PENDING_METRICS: usize = 5_000;
+const METRICS_PER_RENEWAL: usize = 1_000;
 
 /// How soon a failed lease renewal is tried again.
 const RENEW_RETRY: Duration = Duration::from_secs(1);
@@ -1443,13 +1524,17 @@ fn spawn_renewals(
                 continue;
             }
             last_attempt = Instant::now();
-            let (progress, logs) = {
+            let (progress, logs, metrics) = {
                 let mut t = s.executor.tasks.lock();
                 match t.get_mut(&job) {
-                    Some(task) => (
-                        task.progress.clone(),
-                        task.pending_logs.drain(..).take(100).collect::<Vec<_>>(),
-                    ),
+                    Some(task) => {
+                        let n = task.pending_metrics.len().min(METRICS_PER_RENEWAL);
+                        (
+                            task.progress.clone(),
+                            task.pending_logs.drain(..).take(100).collect::<Vec<_>>(),
+                            task.pending_metrics.drain(..n).collect::<Vec<_>>(),
+                        )
+                    }
                     None => break,
                 }
             };
@@ -1461,6 +1546,7 @@ fn spawn_renewals(
                 &RenewRequest {
                     progress,
                     log_lines: logs,
+                    metrics,
                 },
             )
             .await
@@ -1472,6 +1558,9 @@ fn spawn_renewals(
                     write_lease_file(&ws, d, epoch);
                     every = Duration::from_millis((r.lease_ttl_ms / 3).clamp(1000, 10_000));
                     failing = false;
+                    if r.stop {
+                        stop_service(&s, job);
+                    }
                 }
                 Err(ControlError::Api { status: 409, .. }) => {
                     s.executor.stop(
@@ -1510,6 +1599,22 @@ fn record(s: &Shared, job: JobId, epoch: Epoch, ev: TaskEvent) {
                 None
             }
             TaskEvent::Workload(WorkloadEvent::Log { message }) => Some(message),
+            TaskEvent::Workload(WorkloadEvent::Metric { values, step }) => {
+                if !values.is_empty() {
+                    let step = step.unwrap_or(t.next_metric_step);
+                    t.next_metric_step = t.next_metric_step.max(step.saturating_add(1));
+                    t.pending_metrics.push_back(MetricPoint {
+                        step,
+                        values,
+                        at: Utc::now(),
+                    });
+                    // A workload recording faster than renewals send keeps its latest points.
+                    while t.pending_metrics.len() > MAX_PENDING_METRICS {
+                        t.pending_metrics.pop_front();
+                    }
+                }
+                None
+            }
             TaskEvent::Workload(WorkloadEvent::Checkpoint {
                 seq,
                 step,
@@ -1982,6 +2087,35 @@ fn proxy_allow(w: &nc_core::policy::WorkloadPermissions) -> Vec<String> {
 /// it under `ws/in/objects/<name>`, or where the control plane mounts it (a job's package
 /// environment, ADR-0029). This computer then counts as a holder of the environment, so the
 /// group's next job here needs no transfer. Returns the bytes that crossed the network.
+/// Write the results of the jobs this one runs after to `in/after/<job id>.json`.
+async fn fetch_after_results(
+    s: &Shared,
+    http: &reqwest::Client,
+    job: JobId,
+    ws: &Path,
+) -> Result<(), String> {
+    let (base, _, token) = control::device_ctx(s, http)
+        .await
+        .map_err(|e| e.to_string())?;
+    let r = http
+        .get(format!("{base}/v1/jobs/{job}/after-results"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let results: std::collections::BTreeMap<uuid::Uuid, serde_json::Value> = control::decode(r)
+        .await
+        .map_err(|e| format!("results of earlier steps: {e}"))?;
+    let dir = ws.join("in").join(nc_core::job::AFTER_DIR);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    for (id, value) in results {
+        // Keys are parsed as UUIDs, so a file name never leaves the directory.
+        let bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(format!("{id}.json")), bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 async fn fetch_object_inputs(
     s: &Shared,
     http: &reqwest::Client,

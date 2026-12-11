@@ -7,6 +7,7 @@ mod automations;
 mod datasets;
 pub mod environments;
 pub mod error;
+pub(crate) mod experiments;
 pub mod fairshare;
 pub mod group_backup;
 pub(crate) mod groups;
@@ -14,9 +15,11 @@ mod host;
 pub mod limits;
 pub mod mirror;
 pub(crate) mod objects;
+pub(crate) mod pipelines;
 mod placement;
 mod rebalance;
 mod routes;
+pub(crate) mod services;
 mod updates;
 mod workspaces;
 
@@ -246,6 +249,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/rooms/{id}/jobs", get(jobs::list).post(jobs::submit))
         .route("/v1/rooms/{id}/jobs/estimate", post(jobs::estimate))
         .route(
+            "/v1/rooms/{id}/pipelines",
+            post(crate::pipelines::submit).layer(axum::extract::DefaultBodyLimit::max(
+                nc_core::workspace::FILE_REQUEST_LIMIT,
+            )),
+        )
+        .route(
             "/v1/rooms/{id}/automations",
             get(automations::list).post(automations::create),
         )
@@ -320,6 +329,16 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(crate::objects::register),
         )
         .route("/v1/jobs/{id}/inputs", get(crate::objects::inputs))
+        .route(
+            "/v1/jobs/{id}/after-results",
+            get(crate::pipelines::results),
+        )
+        .route("/v1/jobs/{id}/metrics", get(crate::experiments::metrics))
+        .route("/v1/jobs/{id}/stop", post(crate::services::stop))
+        .route(
+            "/v1/jobs/{id}/service/peers/{device}",
+            get(crate::services::access),
+        )
         .route("/v1/objects/{id}/held", post(crate::environments::held))
         .route(
             "/v1/jobs/{id}/objects/{name}/pin",

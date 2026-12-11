@@ -141,6 +141,27 @@ pub fn valid_object_name(n: &str) -> bool {
 
 /// Most object inputs one job may declare.
 pub const MAX_OBJECT_INPUTS: usize = 64;
+/// Experiment tracking: most metric names one job may record, and points per name.
+pub const MAX_METRIC_NAMES: usize = 64;
+pub const MAX_METRIC_POINTS: usize = 10_000;
+/// Most metrics in one `ncompute.metric(...)` call.
+pub const MAX_METRICS_PER_EVENT: usize = 32;
+
+/// Metric names: 1–64 of `A-Z a-z 0-9 _ . / -`, starting with a letter or digit
+/// (`loss`, `val/accuracy`, `lr.group-0`).
+pub fn valid_metric_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 64
+        && n.as_bytes()[0].is_ascii_alphanumeric()
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+}
+
+/// Most jobs one job may run after (`JobSpec::after`).
+pub const MAX_AFTER: usize = 32;
+/// Directory under `/nc/in` with the results of the jobs a job runs after,
+/// `after/<job id>.json`; its agent fetches them when the job starts.
+pub const AFTER_DIR: &str = "after";
 /// Inline file holding every partition's result for the reduce stage.
 pub const PARTIALS_FILE: &str = "partials.json";
 
@@ -340,6 +361,46 @@ pub struct JobSpec {
     /// the package registry (owner `allow_package_installs`) and publishes object `env`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installs: Option<crate::environment::EnvironmentKind>,
+    /// Pipelines: jobs of the group this one runs after. It is placed only once every one of
+    /// them succeeded, and gets their results as `/nc/in/after/<job id>.json`. If one fails or
+    /// is cancelled, this job fails without running (and so do the jobs that run after it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<crate::ids::JobId>,
+    /// Service jobs: the workload serves a TCP port (a notebook, a model, a web app) and runs
+    /// until it is stopped. Members reach it through their own computer's agent, which
+    /// forwards a local port over the peer fabric to the sandbox (it has no network).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceSpec>,
+}
+
+/// What a service job serves, and to whom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceSpec {
+    /// The port the workload listens on inside its sandbox, on 127.0.0.1 (1024–65535: the
+    /// workload runs unprivileged).
+    pub port: u16,
+    #[serde(default)]
+    pub share: ServiceShare,
+}
+
+/// Who may connect to a service.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceShare {
+    /// Only the computers of the account that started it (a notebook: it runs your code).
+    #[default]
+    Me,
+    /// Every member of the group (a shared model).
+    Group,
+}
+
+impl ServiceShare {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Me => "me",
+            Self::Group => "group",
+        }
+    }
 }
 
 impl JobSpec {
@@ -456,6 +517,37 @@ impl JobSpec {
                 ));
             }
         }
+        if self.after.len() > MAX_AFTER {
+            return Err(format!(
+                "A job can run after at most {MAX_AFTER} other jobs."
+            ));
+        }
+        let mut earlier = std::collections::HashSet::new();
+        if !self.after.iter().all(|j| earlier.insert(j)) {
+            return Err("A job is listed twice in `after`.".into());
+        }
+        if self
+            .inline_files
+            .keys()
+            .any(|p| p.split('/').next() == Some(AFTER_DIR))
+        {
+            return Err(format!(
+                "The {AFTER_DIR} directory is reserved for the results of earlier steps."
+            ));
+        }
+        if let Some(svc) = &self.service {
+            if svc.port < 1024 {
+                return Err("A service listens on a port from 1024 to 65535.".into());
+            }
+            if self.partitions.is_some() || self.max_partitions.is_some() || self.plan.is_some() {
+                return Err(
+                    "A service runs as one job: it cannot be split, batched or swept.".into(),
+                );
+            }
+            if self.installs.is_some() {
+                return Err("A job that installs packages is not a service.".into());
+            }
+        }
         if let Some(p) = &self.packages {
             p.validate()?;
             if p.kind == crate::environment::EnvironmentKind::Node && self.image != NODE_IMAGE {
@@ -553,12 +645,80 @@ mod tests {
             priority: Priority::Normal,
             packages: None,
             installs: None,
+            after: vec![],
+            service: None,
         };
         assert!(spec.validate().is_ok());
-        for bad in ["../x", "/etc/passwd", "a/../../b", "a\\b", ""] {
+        for bad in [
+            "../x",
+            "/etc/passwd",
+            "a/../../b",
+            "a\\b",
+            "",
+            "after/x.json",
+        ] {
             spec.inline_files = BTreeMap::from([(bad.to_string(), String::new())]);
             assert!(spec.validate().is_err(), "{bad:?} accepted");
         }
+    }
+
+    #[test]
+    fn steps_run_after_a_bounded_set_of_distinct_jobs() {
+        let mut spec: JobSpec = serde_json::from_value(serde_json::json!({
+            "name": "s", "image": "img", "command": [], "env": {},
+            "resources": { "cpu_millicores": 1000, "memory_bytes": 67108864u64, "storage_bytes": 0, "gpu": null },
+            "checkpoint": { "adapter": "none", "interval_seconds": null, "replicas": 1 }, "inputs": [],
+            "mode": "AUTO", "placement": { "prefer_device": null, "avoid_devices": [], "pin_device": null },
+            "estimate": { "class": "c", "reference_runtime_s": null, "work_units": null, "long_running": false },
+            "max_retries": 1, "network": false, "partitions": null, "inline_files": {}
+        }))
+        .unwrap();
+        assert!(spec.after.is_empty(), "older clients omit it");
+        assert!(!serde_json::to_string(&spec).unwrap().contains("after"));
+        let a = crate::ids::JobId(uuid::Uuid::new_v4());
+        spec.after = vec![a];
+        assert!(spec.validate().is_ok());
+        assert_eq!(
+            spec.stage(JobKind::Partition, 0).after,
+            vec![a],
+            "stages wait too"
+        );
+        spec.after = vec![a, a];
+        assert!(spec.validate().is_err(), "twice");
+        spec.after = (0..=MAX_AFTER)
+            .map(|_| crate::ids::JobId(uuid::Uuid::new_v4()))
+            .collect();
+        assert!(spec.validate().is_err(), "too many");
+    }
+
+    #[test]
+    fn services_serve_an_unprivileged_port_as_one_job() {
+        let mut spec: JobSpec = serde_json::from_value(serde_json::json!({
+            "name": "s", "image": "img", "command": [], "env": {},
+            "resources": { "cpu_millicores": 1000, "memory_bytes": 67108864u64, "storage_bytes": 0, "gpu": null },
+            "checkpoint": { "adapter": "none", "interval_seconds": null, "replicas": 1 }, "inputs": [],
+            "mode": "AUTO", "placement": { "prefer_device": null, "avoid_devices": [], "pin_device": null },
+            "estimate": { "class": "c", "reference_runtime_s": null, "work_units": null, "long_running": false },
+            "max_retries": 1, "network": false, "partitions": null, "inline_files": {},
+            "service": { "port": 8888 }
+        }))
+        .unwrap();
+        let svc = spec.service.unwrap();
+        assert_eq!(
+            svc.share,
+            ServiceShare::Me,
+            "only your own computers by default"
+        );
+        assert!(spec.validate().is_ok());
+        spec.service = Some(ServiceSpec {
+            port: 80,
+            share: ServiceShare::Group,
+        });
+        assert!(spec.validate().is_err(), "privileged port");
+        spec.service = Some(svc);
+        spec.partitions = Some(2);
+        spec.mode = ExecutionMode::Distributed;
+        assert!(spec.validate().is_err(), "split");
     }
 
     #[test]
@@ -697,6 +857,16 @@ mod tests {
         spec.reduce = true;
         assert!(spec.validate().is_err(), "reduce without partitions");
         assert_eq!(JobKind::parse("reduce"), Some(JobKind::Reduce));
+    }
+
+    #[test]
+    fn metric_names_are_plain() {
+        for ok in ["loss", "val/accuracy", "lr.group-0", "Top5"] {
+            assert!(valid_metric_name(ok), "{ok}");
+        }
+        for bad in ["", "/x", "a b", "a\u{e9}", &"x".repeat(65)] {
+            assert!(!valid_metric_name(bad), "{bad:?}");
+        }
     }
 
     #[test]

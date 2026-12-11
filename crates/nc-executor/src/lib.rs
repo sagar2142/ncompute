@@ -22,6 +22,7 @@
 
 pub mod egress;
 pub mod protocol;
+pub mod relay;
 
 use bollard::Docker;
 use bollard::container::{

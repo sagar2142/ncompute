@@ -196,9 +196,16 @@ fn decide(spec: &JobSpec, stages: &[Stage]) -> Outcome {
     parts.sort_by_key(|p| p.partition);
     if spec.plan.is_some() {
         if parts.len() == k && parts.iter().all(|p| p.state.is_terminal()) {
+            // A trial stopped early (it fell behind the others) is not a failure.
             let failures = parts
                 .iter()
-                .filter(|p| p.state != JobState::Succeeded)
+                .filter(|p| {
+                    p.state != JobState::Succeeded
+                        && !(p.state == JobState::Cancelled
+                            && p.error
+                                .as_deref()
+                                .is_some_and(|e| e.starts_with(nc_core::experiment::STOPPED_EARLY)))
+                })
                 .count();
             let results: Vec<_> = parts
                 .iter()

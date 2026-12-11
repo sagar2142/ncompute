@@ -9,6 +9,8 @@
 //! that is already running (development) is used as it is.
 
 mod files;
+mod invite;
+mod links;
 mod tray;
 mod updates;
 
@@ -300,15 +302,37 @@ pub fn run() {
         .build()
         .unwrap_or_default();
     let app = tauri::Builder::default()
+        // First: a second start (the Start menu, or an invite link while the app runs) brings
+        // this window forward and hands it the link, instead of starting another app and agent.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            invite::open(app, args);
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(Http(http))
         .manage(updates::Pending::default())
         .manage(OwnAgent(Mutex::new(None)))
+        .manage(invite::Pending::default())
         .manage(tray::Preferences::load())
         .on_window_event(tray::window_event)
         .setup(|app| {
+            // Invite links open this app: register `ncompute://` for this user (no administrator
+            // rights), pointing at this executable, then take a link this start was given.
+            #[cfg(windows)]
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                if let Err(e) = app.deep_link().register_all() {
+                    eprintln!("invite links are unavailable: {e}");
+                }
+            }
+            invite::open(app.handle(), std::env::args().skip(1));
             if let Err(e) = tray::install(app.handle()) {
                 eprintln!("system tray is unavailable: {e}");
             }
@@ -331,7 +355,9 @@ pub fn run() {
             updates::update_install,
             updates::app_version,
             files::import_cuda_runtime,
-            files::save_job_file
+            files::save_job_file,
+            invite::take_invite,
+            links::open_local_url
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| {

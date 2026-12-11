@@ -99,3 +99,22 @@ class Agent:
 
     def cancel(self, job_id: str) -> None:
         self.request("POST", f"/v1/jobs/{job_id}/cancel", {})
+
+    # Service jobs: a workload that serves a port (a notebook, a model, a web app).
+
+    def open_service(self, job_id: str, port: int = 0) -> dict:
+        """Forward a port of this computer to the service (0: any free one). Returns
+        ``{"port", "url", ...}``; the forward closes when the service ends."""
+        return self.request("POST", f"/v1/jobs/{job_id}/service/open", {"port": port})
+
+    def service(self, job_id: str) -> dict:
+        """The service's state, whether its port accepts connections (``ready``), and this
+        computer's forward to it, if open."""
+        return self.request("GET", f"/v1/jobs/{job_id}/service")
+
+    def close_service(self, job_id: str) -> None:
+        self.request("DELETE", f"/v1/jobs/{job_id}/service/open")
+
+    def stop(self, job_id: str) -> dict:
+        """Stop a service and keep its files (its outputs are saved, as for a finished job)."""
+        return self.request("POST", f"/v1/jobs/{job_id}/stop", {})

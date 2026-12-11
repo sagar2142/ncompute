@@ -1,7 +1,8 @@
 import type { EstimateResponse } from "./estimate";
 import type { Nearby } from "../components/NearbyGroups";
-import type { AccountAuthRequest, AccountAuthResponse, AuditEntry, ConnectedAccount, DeviceView, EngineView, ImageView, JoinCodeResponse, HardwareInventory, JobSpec, JobView, LocalTask, MigrationView, Notification, PeersResponse, PeerTrustResponse, RebalanceDecisionView, RoomView, SharingPolicy, StatusResponse, StoreStatus, TelemetryLatest, TelemetrySample } from "./types";
+import type { AccountAuthRequest, AccountAuthResponse, AuditEntry, ConnectedAccount, DeviceView, EngineView, ImageView, JoinCodeResponse, HardwareInventory, JobMetrics, JobSpec, JobView, LocalTask, MigrationView, Notification, PeersResponse, PeerTrustResponse, RebalanceDecisionView, RoomView, SharingPolicy, StatusResponse, StoreStatus, TelemetryLatest, TelemetrySample } from "./types";
 import type { BackupHostStatus, HostView, JobFileKind, JobHistoryItem, WorkspaceFiles } from "./types";
+import type { PipelineRequest, PipelineView, ServiceForward, ServiceStatus } from "./types";
 
 export class AgentError extends Error {
   constructor(
@@ -72,6 +73,8 @@ export const api = {
   importCuda: () => desktopFile("import_cuda_runtime"),
   saveJobFile: (job: string, object: string | null, index: number, name: string) => desktopFile("save_job_file", { job, object, index, name }),
   artifactFiles: (job: string, name: string) => call<import("./types").JobFileInfo[]>("GET", `/v1/jobs/${job}/artifacts/${name}/files`),
+  /** Whether a join code is for the group host this computer is signed in to now (no network). */
+  codeInfo: (join_code: string) => call<{ connected: boolean; current_host: boolean }>("POST", "/v1/onboard/code-info", { join_code }),
   checkGroup: (join_code: string) => call<{ host_reachable: boolean; engine_ready: boolean; found_on_network?: boolean }>("POST", "/v1/onboard/check", { join_code }),
   /** Group hosts announcing themselves on the local network (takes about 2.5 s). */
   nearbyGroups: () => call<Nearby[]>("GET", "/v1/discovery/nearby"),
@@ -137,9 +140,17 @@ export const api = {
   jobHistory: (roomId: string, before?: string) =>
     call<JobHistoryItem[]>("GET", `/v1/rooms/${roomId}/job-history?limit=31${before ? `&before=${before}` : ""}`),
   workspaceFiles: (jobId: string) => call<WorkspaceFiles>("GET", `/v1/jobs/${jobId}/files`),
+  jobMetrics: (jobId: string) => call<JobMetrics>("GET", `/v1/jobs/${jobId}/metrics`),
   workspaceDownload: (jobId: string, kind: JobFileKind, index: number) =>
     call<{ path: string; data: string }>("GET", `/v1/jobs/${jobId}/files/${kind}/${index}`),
   cancelJob: (id: string) => call<JobView>("POST", `/v1/jobs/${id}/cancel`),
+  /** Service jobs: stop and keep the files (its outputs are collected, like a finished job's). */
+  stopService: (id: string) => call<JobView>("POST", `/v1/jobs/${id}/stop`),
+  serviceStatus: (id: string) => call<ServiceStatus>("GET", `/v1/jobs/${id}/service`),
+  /** Forward a port of this computer to the service (0: any free one). */
+  openService: (id: string, port = 0) => call<ServiceForward>("POST", `/v1/jobs/${id}/service/open`, { port }),
+  closeService: (id: string) => call<{ closed: boolean }>("DELETE", `/v1/jobs/${id}/service/open`),
+  submitPipeline: (roomId: string, body: PipelineRequest) => call<PipelineView>("POST", `/v1/rooms/${roomId}/pipelines`, body),
   localTasks: () => call<LocalTask[]>("GET", "/v1/workloads/local"),
   migrate: (jobId: string, dest: string | null) => call<MigrationView>("POST", `/v1/jobs/${jobId}/migrate`, { dest_device: dest, reason: "manual (desktop)" }),
   migrations: (roomId: string) => call<MigrationView[]>("GET", `/v1/rooms/${roomId}/migrations`),
@@ -158,6 +169,20 @@ export const api = {
   resumeHost: () => call<void>("POST", "/v1/onboard/resume-host"),
   joinCode: (roomId: string) => call<JoinCodeResponse>("POST", `/v1/rooms/${roomId}/join-code`),
 };
+
+/** Open a service's local address (http://127.0.0.1:<port>/…) in the browser. */
+export async function openLocalUrl(url: string): Promise<void> {
+  if (!inTauri) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  try { await invoke("open_local_url", { url }); }
+  catch (error) {
+    const e = error as { message?: string };
+    throw new Error(e.message ?? String(error));
+  }
+}
 
 /** Measures real round-trip latency of the local API from the UI (Performance page). */
 export async function timedStatus(): Promise<{ ms: number; status: StatusResponse }> {

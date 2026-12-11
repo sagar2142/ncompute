@@ -6,9 +6,12 @@
     ncompute jobs                                # recent jobs in your groups
     ncompute logs last --follow
     ncompute outputs 3f2a1c -o results/
+    ncompute run train.py --after last           # runs once your newest job succeeded
+    ncompute pipeline nightly.toml               # several steps, each after the ones it names
+    ncompute metrics last                        # what ncompute.metric(...) recorded, per trial
 
-It talks to the Ncompute app on this computer, like ``ncompute.remote``. A job ID can be
-shortened to its first characters, or ``last`` for your group's newest job.
+It talks to the Ncompute app on this computer, like ``ncompute.remote``. A job is named by its
+ID, the short ID that ``ncompute jobs`` shows, or ``last`` for your group's newest job.
 
 Inside the job your files are in ``/nc/in/project`` and the working directory is ``/nc/out``:
 files written there come back with the job (``ncompute outputs``), and ``result.json`` there
@@ -206,9 +209,13 @@ def build_spec(*, name: str, entry: str, runtime: str, args: list[str], cpu: flo
     }
 
 
-def submit_files(agent: Agent, group_id: str, spec: dict, files: dict[str, bytes]) -> dict:
+def encode_files(files: dict[str, bytes]) -> tuple[dict[str, str], int]:
     encoded = {path: base64.b64encode(data).decode("ascii") for path, data in files.items()}
-    size = sum(len(k) + len(v) for k, v in encoded.items())
+    return encoded, sum(len(k) + len(v) for k, v in encoded.items())
+
+
+def submit_files(agent: Agent, group_id: str, spec: dict, files: dict[str, bytes]) -> dict:
+    encoded, size = encode_files(files)
     if size > MAX_REQUEST_BYTES:
         raise UsageError("The files add up to more than about 11 MiB. Leave some out with --exclude, "
                          "or share large data as a dataset in the app.")
@@ -318,8 +325,15 @@ def _history(agent: Agent, groups: list[dict], limit: int) -> list[dict]:
     return items[:limit]
 
 
+def short_id(job_id: str) -> str:
+    """The eight characters shown for a job. Job IDs are ordered by time (UUIDv7), so their first
+    characters are the same for every job started in the same minute: the random end tells
+    them apart."""
+    return job_id.replace("-", "")[-8:]
+
+
 def resolve_job(agent: Agent, ref: str, group: str | None = None) -> str:
-    """A full job ID from an ID, its first characters, or ``last``."""
+    """A full job ID from an ID, its short form, its first characters, or ``last``."""
     try:
         return str(uuid.UUID(ref))
     except ValueError:
@@ -330,13 +344,14 @@ def resolve_job(agent: Agent, ref: str, group: str | None = None) -> str:
             raise UsageError("No jobs yet")
         return recent[0]["id"]
     if len(ref) < 4 or not re.fullmatch(r"[0-9a-fA-F-]+", ref):
-        raise UsageError(f"{ref!r} is not a job ID. Use the ID from 'ncompute jobs' (its first characters are enough).")
-    found = [i["id"] for i in recent if i["id"].lower().startswith(ref.lower())]
+        raise UsageError(f"{ref!r} is not a job ID. Use the ID from 'ncompute jobs'.")
+    key = ref.lower().replace("-", "")
+    found = [i["id"] for i in recent if (h := i["id"].lower().replace("-", "")).startswith(key) or h.endswith(key)]
     if len(found) == 1:
         return found[0]
     if found:
         raise UsageError(f"{ref} matches {len(found)} jobs: give more of the ID")
-    raise UsageError(f"No recent job starts with {ref}")
+    raise UsageError(f"No recent job has the ID {ref}")
 
 
 def _safe_target(root: Path, rel: str) -> Path:
@@ -438,7 +453,7 @@ def cmd_jobs(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
         return 0
     rows = [["ID", "STATE", "NAME", "COMPUTER", "STARTED"] + (["GROUP"] if len(groups) > 1 else [])]
     for i in items:
-        rows.append([i["id"][:8], i["state"].lower(), i["name"], i.get("device_name") or "", _age(i.get("created_at"))]
+        rows.append([short_id(i["id"]), i["state"].lower(), i["name"], i.get("device_name") or "", _age(i.get("created_at"))]
                     + ([i["group"]] if len(groups) > 1 else []))
     _table(rows, out)
     return 0
@@ -456,6 +471,8 @@ def cmd_show(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
         ("Progress", f"{p.get('fraction', 0):.0%}" + (f" - {p['message']}" if p.get("message") else "") if p else ""),
         ("Attempts", f"{job.get('attempts', 0)} of {job.get('max_retries', 0) + 1}"),
         ("Packages", f"{job['environment']['summary']} ({job['environment']['state']})" if job.get("environment") else ""),
+        ("After", ", ".join(f"{s['name']} ({s['state'].lower()})" for s in job.get("after_steps") or [])),
+        ("Then", ", ".join(f"{s['name']} ({s['state'].lower()})" for s in job.get("next_steps") or [])),
         ("Submitted", _age(job.get("created_at"))),
         ("Finished", _age(job.get("finished_at"))),
     ]
@@ -481,7 +498,7 @@ def cmd_logs(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
 def cmd_cancel(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
     job_id = resolve_job(agent, a.job, a.group)
     agent.cancel(job_id)
-    out.write(f"Cancelled {job_id[:8]}\n")
+    out.write(f"Cancelled {short_id(job_id)}\n")
     return 0
 
 
@@ -491,6 +508,43 @@ def cmd_result(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
         sys.stderr.write(describe(job) + "\n")
         return 1
     _print_result(unwrap(job.get("result")), out)
+    return 0
+
+
+def _num(v: float) -> str:
+    return f"{v:.4g}"
+
+
+def cmd_metrics(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
+    job_id = resolve_job(agent, a.job, a.group)
+    data = agent.request("GET", f"/v1/jobs/{job_id}/metrics")
+    if a.json:
+        out.write(json.dumps(data, indent=2) + "\n")
+        return 0
+    runs = data.get("runs") or []
+    names = sorted({n for r in runs for n in r.get("series", {})})
+    if not names:
+        out.write("No metrics recorded. Record them in the job with ncompute.metric(loss=..., step=...).\n")
+        return 0
+    job = agent.job(job_id)
+    plan = (job.get("spec") or {}).get("plan") or {}
+    label = "TRIAL" if plan.get("kind") == "sweep" else "RUN"
+    rows = [[label, "STATE"] + [f"{n} (last, best)" for n in names]]
+    for r in runs:
+        cells = [r["name"], r["state"].lower()]
+        for n in names:
+            points = r.get("series", {}).get(n) or []
+            if not points:
+                cells.append("—")
+                continue
+            values = [v for _, v in points]
+            step, last = points[-1]
+            cells.append(f"{_num(last)} @{step}, {_num(min(values))}..{_num(max(values))}")
+        rows.append(cells)
+    _table(rows, out)
+    stopped = [r["name"] for r in runs if r["state"] == "CANCELLED"]
+    if stopped and plan.get("stop_early"):
+        sys.stderr.write(f"Stopped early: {', '.join(stopped)}\n")
     return 0
 
 
@@ -536,20 +590,32 @@ def cmd_run(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
         runtime=runtime, args=a.args, cpu=a.cpu, memory=a.memory, gpu=a.gpu, retries=a.retries, env=env,
         placement_=placement(group, a.on or None), estimate_s=a.estimate, priority=a.priority, packages=packages,
     )
+    if a.after:
+        spec["after"] = list(dict.fromkeys(resolve_job(agent, ref, a.group) for ref in a.after))
+    if a.serve is not None:
+        if not 1024 <= a.serve <= 65535:
+            raise UsageError("--serve takes a port from 1024 to 65535 (the program listens on 127.0.0.1)")
+        spec["service"] = {"port": a.serve, "share": a.share}
+        spec["estimate"]["long_running"] = True
     job = submit_files(agent, group["id"], spec, files)
     note = f", {skipped} left out" if skipped else ""
-    sys.stderr.write(f"Started {job['id'][:8]} in {group['name']} ({len(files)} file{'s' * (len(files) != 1)}{note})\n")
+    sys.stderr.write(f"Started {short_id(job['id'])} in {group['name']} ({len(files)} file{'s' * (len(files) != 1)}{note})\n")
     if job.get("environment"):
         state = "ready" if job["environment"].get("state") == "ready" else "installed once for the group first"
         sys.stderr.write(f"Packages from {source}: {job['environment']['summary']} ({state})\n")
     if a.detach:
         out.write(job["id"] + "\n")
         return 0
+    if a.serve is not None:
+        job = wait_ready(agent, job["id"], status=sys.stderr)
+        open_service(agent, job, port=0, browser=False, out=out)
+        sys.stderr.write(f"Serving. Stop it with 'ncompute stop {short_id(job['id'])}' (its files are kept).\n")
+        return 0
     try:
         job = follow(agent, job["id"], out=out)
     except KeyboardInterrupt:
         sys.stderr.write(f"\nStopped watching; the job keeps running. "
-                         f"See it with 'ncompute logs {job['id'][:8]} -f', stop it with 'ncompute cancel {job['id'][:8]}'.\n")
+                         f"See it with 'ncompute logs {short_id(job['id'])} -f', stop it with 'ncompute cancel {short_id(job['id'])}'.\n")
         return 130
     if job["state"] != "SUCCEEDED":
         return 1
@@ -557,6 +623,381 @@ def cmd_run(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
     if a.output:
         save_outputs(agent, job["id"], Path(a.output), sys.stderr)
     return 0
+
+
+# ---------------------------------------------------------------- services
+
+NOTEBOOK_PACKAGES = "jupyterlab==4.6.7"
+MODEL_PACKAGES = "transformers==4.57.6"
+DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+MODEL_PORT = 8000
+NOTEBOOK_PORT = 8888
+MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
+SERVICE_WAIT_S = 3600.0
+
+
+def _script(name: str) -> str:
+    """A launcher shipped with this package, sent with the job as its main.py."""
+    return Path(__file__).with_name(name).read_text(encoding="utf-8")
+
+
+def service_spec(*, name: str, image: str, program: str, args: list[str], port: int, share: str, cpu: float,
+                 memory: int | str, gpu: int | str | None, placement_: dict, env: dict[str, str] | None = None,
+                 packages: dict | None = None, objects: list[dict] | None = None, outputs: bool = True) -> dict:
+    """A job that serves `port` until it is stopped (`ncompute stop`)."""
+    return {
+        "name": name,
+        "image": image,
+        "command": ["/nc/in/main.py", *args],
+        "env": env or {},
+        "resources": {
+            "cpu_millicores": max(100, int(round(cpu * 1000))),
+            "memory_bytes": _bytes(memory),
+            "storage_bytes": 0,
+            "gpu": None if gpu is None else {"vram_bytes": _bytes(gpu)},
+        },
+        "checkpoint": {"adapter": "none", "interval_seconds": None, "replicas": 2},
+        "inputs": [],
+        "mode": "AUTO",
+        "placement": placement_,
+        "estimate": {"class": "service", "reference_runtime_s": None, "work_units": None, "long_running": True},
+        "max_retries": 2,
+        "network": False,
+        "partitions": None,
+        "inline_files": {"main.py": program},
+        "objects": objects or [],
+        "collect_outputs": outputs,
+        "service": {"port": port, "share": share},
+        **({} if packages is None else {"packages": packages}),
+    }
+
+
+def service_url(job: dict, forward: dict) -> str:
+    """The address to open: a notebook's carries its token."""
+    url = forward["url"]
+    token = ((job.get("spec") or {}).get("env") or {}).get("NC_NOTEBOOK_TOKEN")
+    return f"{url}lab?token={token}" if token else url
+
+
+def wait_ready(agent: Agent, job_id: str, *, status: TextIO, poll: float | None = None,
+               timeout: float = SERVICE_WAIT_S, waiting_on: str | None = None) -> dict:
+    """Wait until the service accepts connections; say what it waits for meanwhile. With
+    `waiting_on`, an earlier job (a model download) is described while it runs."""
+    poll = POLL_SECONDS * 2 if poll is None else poll
+    said = None
+    deadline = time.monotonic() + timeout
+    while True:
+        job = agent.job(job_id)
+        if job["state"] in TERMINAL:
+            raise UsageError(f"The service ended before it was ready: {describe(job)}")
+        if job.get("stopping"):
+            raise UsageError("The service is stopping.")
+        line = None
+        if waiting_on and job["state"] == "PENDING":
+            first = agent.job(waiting_on)
+            if first["state"] in ("FAILED", "CANCELLED"):
+                raise UsageError(f"{first['name']}: {describe(first)}")
+            if first["state"] not in TERMINAL:
+                p = first.get("progress") or {}
+                msg = f" {p.get('message')}" if p.get("message") else ""
+                line = f"{first['name']}: {describe(first, progress=False)}{msg}"
+        if line is None and job["state"] == "RUNNING":
+            st = agent.service(job_id)
+            if st.get("ready"):
+                return job
+            where = job.get("lease_holder_name") or "its computer"
+            line = f"Starting on {where}…"
+        if line is None:
+            line = describe(job, progress=False)
+        if line != said:
+            status.write(line + "\n")
+            status.flush()
+            said = line
+        if time.monotonic() > deadline:
+            raise UsageError("The service is still not ready. Check it with 'ncompute logs " + short_id(job_id) + "'.")
+        time.sleep(poll)
+
+
+def open_service(agent: Agent, job: dict, *, port: int, browser: bool, out: TextIO, quiet: bool = False) -> str:
+    try:
+        forward = agent.open_service(job["id"], port)
+    except AgentError as e:
+        if port and e.status == 400 and "listen" in str(e):
+            sys.stderr.write(f"Port {port} is taken on this computer; using another one.\n")
+            forward = agent.open_service(job["id"], 0)
+        else:
+            raise
+    url = service_url(job, forward)
+    if not quiet:
+        out.write(url + "\n")
+        out.flush()
+    if browser:
+        import webbrowser
+
+        webbrowser.open(url)
+    return url
+
+
+def cmd_open(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
+    job_id = resolve_job(agent, a.job, a.group)
+    job = agent.job(job_id)
+    if not (job.get("spec") or {}).get("service"):
+        raise UsageError("That job does not serve a port: only services can be opened.")
+    if not a.no_wait:
+        job = wait_ready(agent, job_id, status=sys.stderr)
+    open_service(agent, job, port=a.port, browser=not a.no_browser, out=out)
+    return 0
+
+
+def cmd_stop(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
+    job_id = resolve_job(agent, a.job, a.group)
+    job = agent.stop(job_id)
+    if job["state"] == "CANCELLED":
+        out.write(f"Cancelled {short_id(job_id)} (it had not started)\n")
+        return 0
+    out.write(f"Stopping {short_id(job_id)}; its files are kept\n")
+    if not a.output:
+        return 0
+    job = follow(agent, job_id, out=open(os.devnull, "w"), status=sys.stderr)
+    if job["state"] != "SUCCEEDED":
+        return 1
+    save_outputs(agent, job_id, Path(a.output), sys.stderr)
+    return 0
+
+
+def _runtime_image(runtime: str, gpu: str | None) -> tuple[str, str | None]:
+    if gpu is not None or runtime == "cuda":
+        return GPU_IMAGE, gpu or "512 MiB"
+    return RUNTIMES[runtime][0], None
+
+
+def cmd_notebook(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
+    import secrets
+
+    group = find_group(agent, a.group, "--group NAME")
+    image, gpu = _runtime_image(a.runtime, a.gpu)
+    extra = [p for p in re.split(r"[\s,]+", a.packages or "") if p]
+    packages = packages_setting("python", [NOTEBOOK_PACKAGES, *extra])
+    spec = service_spec(
+        name=a.name or "Notebook", image=image, program=_script("_serve_notebook.py"), args=[str(NOTEBOOK_PORT)],
+        port=NOTEBOOK_PORT, share="me", cpu=a.cpu, memory=a.memory, gpu=gpu,
+        placement_=placement(group, a.on or None), env={"NC_NOTEBOOK_TOKEN": secrets.token_hex(24)},
+        packages=packages,
+    )
+    job = agent.submit(group["id"], spec)
+    sys.stderr.write(f"Started notebook {short_id(job['id'])} in {group['name']}. Notebooks are saved in its folder; "
+                     f"'ncompute stop {short_id(job['id'])} -o FOLDER' stops it and saves them here.\n")
+    if a.detach:
+        out.write(job["id"] + "\n")
+        return 0
+    job = wait_ready(agent, job["id"], status=sys.stderr)
+    open_service(agent, job, port=a.port, browser=not a.no_browser, out=out)
+    return 0
+
+
+def _earlier_download(agent: Agent, group: dict, model: str) -> str | None:
+    """A model download of the group that succeeded and whose files are still held."""
+    for job in _history(agent, [group], 100):
+        if job.get("name") != f"Model download: {model}" or job.get("state") != "SUCCEEDED":
+            continue
+        full = agent.job(job["id"])
+        if any(o.get("name") == "model" and o.get("holders") for o in full.get("objects") or []):
+            return job["id"]
+    return None
+
+
+def model_specs(model: str, *, cpu: float, memory: int | str, gpu: str | None, share: str,
+                placement_: dict, objects: list[dict]) -> tuple[dict, dict]:
+    """The download job and the serving job of a shared model."""
+    image = GPU_IMAGE if gpu is not None else PYTORCH_CPU_IMAGE
+    serve = service_spec(
+        name=f"Model: {model}", image=image, program=_script("_serve_model.py"),
+        args=["--model", "/nc/in/objects/model", "--name", model, "--port", str(MODEL_PORT),
+              "--threads", str(max(1, int(cpu)))],
+        port=MODEL_PORT, share=share, cpu=cpu, memory=memory, gpu=gpu, placement_=placement_,
+        packages=packages_setting("python", [MODEL_PACKAGES]), objects=objects, outputs=False,
+    )
+    download = {
+        **service_spec(name=f"Model download: {model}", image=CPU_IMAGE, program=_script("_fetch_model.py"),
+                       args=[model], port=MODEL_PORT, share="me", cpu=1, memory="512 MiB", gpu=None,
+                       placement_={"prefer_device": None, "avoid_devices": [], "pin_device": None}, outputs=False),
+        "network": True,
+        "estimate": {"class": "model-download", "reference_runtime_s": 600, "work_units": None,
+                     "long_running": False},
+    }
+    del download["service"]
+    return download, serve
+
+
+def cmd_model(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
+    model = a.model
+    if not MODEL_ID.match(model):
+        raise UsageError(f"{model!r} is not a Hugging Face model name like {DEFAULT_MODEL}")
+    group = find_group(agent, a.group, "--group NAME")
+    where = placement(group, a.on or None)
+    earlier = None if a.download else _earlier_download(agent, group, model)
+    waiting_on = None
+    if earlier:
+        _, serve = model_specs(model, cpu=a.cpu, memory=a.memory, gpu=a.gpu, share=a.share, placement_=where,
+                               objects=[{"scope": earlier, "name": "model"}])
+        job = agent.submit(group["id"], serve)
+        sys.stderr.write(f"Starting {model} from the group's copy ({short_id(job['id'])})\n")
+    else:
+        download, serve = model_specs(model, cpu=a.cpu, memory=a.memory, gpu=a.gpu, share=a.share,
+                                      placement_=where, objects=[])
+        body = {"name": f"model {model}"[:120], "request_id": str(uuid.uuid4()), "steps": [
+            {"key": "download", "spec": download, "after": [], "objects": []},
+            {"key": "serve", "spec": serve, "after": [], "objects": [{"step": "download", "name": "model"}]},
+        ]}
+        pipeline = agent.request("POST", f"/v1/rooms/{group['id']}/pipelines", body)
+        steps = {s["key"]: s["job"] for s in pipeline["steps"]}
+        job, waiting_on = steps["serve"], steps["download"]["id"]
+        sys.stderr.write(f"Downloading {model} once for the group (it needs a computer that allows network "
+                         f"access), then starting it ({short_id(job['id'])})\n")
+    if a.detach:
+        out.write(job["id"] + "\n")
+        return 0
+    job = wait_ready(agent, job["id"], status=sys.stderr, waiting_on=waiting_on)
+    url = open_service(agent, job, port=a.port, browser=False, out=out, quiet=True)
+    out.write(f"{model} is ready.\n"
+              f"  OpenAI-compatible API: {url}v1   (model \"{model}\", any API key)\n"
+              f"  Everyone in {group['name']} can use it: 'ncompute open {short_id(job['id'])}' on their computer.\n"
+              f"  Stop it with 'ncompute stop {short_id(job['id'])}'.\n")
+    return 0
+
+
+# ---------------------------------------------------------------- pipelines
+
+STEP_KEYS = {"name", "run", "entry", "runtime", "cpu", "memory", "gpu", "args", "env", "retries", "priority",
+             "packages", "requirements", "no_packages", "on", "exclude", "after", "inputs", "estimate"}
+STEP_NAME = re.compile(r"[a-z0-9_-]{1,40}")
+
+
+def load_pipeline(path: Path) -> dict:
+    """A pipeline file: TOML (Python 3.11 or newer) or JSON."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as e:
+        raise UsageError(f"Cannot read {path}: {e.strerror or e}") from None
+    if path.suffix.lower() == ".json":
+        try:
+            data = json.loads(text)
+        except ValueError as e:
+            raise UsageError(f"{path.name} is not valid JSON: {e}") from None
+    else:
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            raise UsageError("Reading TOML needs Python 3.11 or newer: write the pipeline as JSON instead") from None
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as e:
+            raise UsageError(f"{path.name} is not valid TOML: {e}") from None
+    if not isinstance(data, dict):
+        raise UsageError(f"{path.name} must describe a pipeline (a name and its steps)")
+    return data
+
+
+def pipeline_request(agent: Agent, group: dict, path: Path, data: dict) -> dict:
+    """The pipeline's steps as jobs, with their files, for the app."""
+    name = str(data.get("name") or path.stem)
+    raw = data.get("step", data.get("steps"))
+    if not isinstance(raw, list) or not raw:
+        raise UsageError(f"{path.name} has no steps: add a [[step]] table for each")
+    steps, total = [], 0
+    for n, st in enumerate(raw, 1):
+        if not isinstance(st, dict):
+            raise UsageError(f"Step {n} must be a table of settings")
+        unknown = sorted(set(st) - STEP_KEYS)
+        if unknown:
+            raise UsageError(f"Step {n} has unknown settings: {', '.join(unknown)}")
+        key = str(st.get("name", ""))
+        if not STEP_NAME.fullmatch(key):
+            raise UsageError(f"Step {n} needs a name of 1-40 lowercase letters, digits, _ or -")
+        if not st.get("run"):
+            raise UsageError(f"Step {key} needs run = \"script.py\" (or a folder)")
+        target = (path.parent / str(st["run"])).resolve()
+        if not target.exists():
+            raise UsageError(f"Step {key}: {st['run']} does not exist next to {path.name}")
+        files, _ = collect_files(target, list(st.get("exclude", [])))
+        if target.is_file():
+            entry = target.name
+        else:
+            entry = str(st["entry"]).replace("\\", "/") if st.get("entry") else default_entry(sorted(files))
+            if entry not in files:
+                raise UsageError(f"Step {key}: {entry} is not in {st['run']}")
+        gpu = st.get("gpu")
+        gpu = "512 MiB" if gpu is True else (None if gpu in (None, False) else str(gpu))
+        runtime = runtime_for(entry, st.get("runtime"), gpu is not None)
+        packages, _ = packages_for(runtime, target, files, names=st.get("packages"), requirements=st.get("requirements"),
+                                   use_folder=not st.get("no_packages", False))
+        on = st.get("on")
+        spec = build_spec(
+            name=f"{name}: {key}", entry=entry, runtime=runtime, args=[str(x) for x in st.get("args", [])],
+            cpu=float(st.get("cpu", 1.0)), memory=st.get("memory", "1 GiB"), gpu=gpu,
+            retries=int(st.get("retries", 2)), env={str(k): str(v) for k, v in (st.get("env") or {}).items()},
+            placement_=placement(group, [on] if isinstance(on, str) else on), estimate_s=st.get("estimate"),
+            priority=str(st.get("priority", "normal")), packages=packages,
+        )
+        objects = []
+        for ref in st.get("inputs", []):
+            step, sep, obj = str(ref).partition("/")
+            if not sep or not step or not obj:
+                raise UsageError(f"Step {key}: inputs are \"step/object\", not {ref!r}")
+            objects.append({"step": step, "name": obj})
+        encoded, size = encode_files(files)
+        total += size
+        steps.append({"key": key, "spec": spec, "after": [str(x) for x in st.get("after", [])],
+                      "objects": objects, "files": encoded})
+    if total > MAX_REQUEST_BYTES:
+        raise UsageError("The steps' files add up to more than about 11 MiB. Leave some out with exclude = [...], "
+                         "or share large data as a dataset in the app.")
+    return {"name": name, "steps": steps, "request_id": str(uuid.uuid4())}
+
+
+def follow_pipeline(agent: Agent, steps: list[dict], out: TextIO, poll: float | None = None) -> list[dict]:
+    """Say when a step's state changes until every step has ended; the steps' jobs at the end."""
+    poll = POLL_SECONDS if poll is None else poll
+    width = max(len(s["key"]) for s in steps)
+    said: dict[str, tuple] = {}
+    while True:
+        jobs = []
+        for st in steps:
+            job = agent.job(st["job"]["id"])
+            jobs.append(job)
+            key = (job["state"], job.get("waiting_reason"), job.get("lease_holder_name"))
+            if said.get(st["key"]) != key:
+                said[st["key"]] = key
+                sys.stderr.write(f"{st['key']:<{width}}  {describe(job, progress=False)}\n")
+                sys.stderr.flush()
+        if all(j["state"] in TERMINAL for j in jobs):
+            return jobs
+        time.sleep(poll)
+
+
+def cmd_pipeline(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
+    path = Path(a.file)
+    data = load_pipeline(path)
+    group = find_group(agent, a.group, "--group NAME")
+    request = pipeline_request(agent, group, path, data)
+    p = agent.request("POST", f"/v1/rooms/{group['id']}/pipelines", request)
+    steps = p["steps"]
+    sys.stderr.write(f"Started pipeline {p['name']} in {group['name']}: "
+                     f"{', '.join(s['key'] for s in steps)}\n")
+    if a.detach:
+        for st in steps:
+            out.write(f"{st['key']}\t{st['job']['id']}\n")
+        return 0
+    try:
+        jobs = follow_pipeline(agent, steps, out)
+    except KeyboardInterrupt:
+        sys.stderr.write("\nStopped watching; the pipeline keeps running. See it with 'ncompute jobs'.\n")
+        return 130
+    ok = all(j["state"] == "SUCCEEDED" for j in jobs)
+    last = jobs[-1]
+    if ok and last.get("result") is not None:
+        _print_result(unwrap(last["result"]), out)
+    return 0 if ok else 1
 
 
 def parser() -> argparse.ArgumentParser:
@@ -567,7 +1008,7 @@ def parser() -> argparse.ArgumentParser:
 
     def job_cmd(name: str, help: str) -> argparse.ArgumentParser:
         c = sub.add_parser(name, help=help, description=help, parents=[common])
-        c.add_argument("job", help="job ID, its first characters, or 'last'")
+        c.add_argument("job", help="job ID, its short ID from 'ncompute jobs', or 'last'")
         return c
 
     sub.add_parser("status", help="is the app running, and your groups")
@@ -600,7 +1041,23 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--estimate", type=int, metavar="SECONDS", help="rough runtime, to help placement")
     run.add_argument("--detach", "-d", action="store_true", help="print the job ID and return at once")
     run.add_argument("--output", "-o", metavar="FOLDER", help="save the job's output files here when it succeeds")
+    run.add_argument("--after", action="append", default=[], metavar="JOB",
+                     help="run only after this job succeeded (an ID, a short ID, or 'last'; repeat for "
+                          "several). Its result is in /nc/in/after/<job ID>.json")
+    run.add_argument("--serve", type=int, metavar="PORT",
+                     help="the script serves this port (on 127.0.0.1) until stopped: print a local address for it")
+    run.add_argument("--share", choices=("me", "group"), default="me",
+                     help="with --serve: who may connect (default: only your computers)")
     run.set_defaults(args=[])
+    pipe = sub.add_parser(
+        "pipeline", help="run a pipeline: steps that run after each other", parents=[common],
+        description="Run the steps of a pipeline file (TOML or JSON). Each step runs once the steps it names in "
+                    "'after' succeeded, and gets their results in /nc/in/after/. If a step fails, the steps after "
+                    "it do not run.",
+        epilog='example step: [[step]]  name = "train"  run = "train.py"  after = ["prep"]  inputs = ["prep/data"]',
+    )
+    pipe.add_argument("file", help="the pipeline file, like nightly.toml")
+    pipe.add_argument("--detach", "-d", action="store_true", help="print each step's job ID and return at once")
     jobs = sub.add_parser("jobs", help="recent jobs", parents=[common])
     jobs.add_argument("--limit", "-n", type=int, default=20)
     jobs.add_argument("--json", action="store_true")
@@ -610,6 +1067,41 @@ def parser() -> argparse.ArgumentParser:
     logs.add_argument("--follow", "-f", action="store_true", help="keep showing new lines until the job ends")
     job_cmd("cancel", "stop a job")
     job_cmd("result", "print a job's result")
+    metrics = job_cmd("metrics", "what a job (or each trial of a sweep) recorded with ncompute.metric")
+    metrics.add_argument("--json", action="store_true", help="every point, as JSON")
+    opener = job_cmd("open", "open a service (a notebook, a model, a web app) on this computer")
+    opener.add_argument("--port", type=int, default=0, help="the local port to use (default: any free one)")
+    opener.add_argument("--no-browser", action="store_true", help="only print the address")
+    opener.add_argument("--no-wait", action="store_true", help="do not wait until the service is ready")
+    stop = job_cmd("stop", "stop a service and keep its files")
+    stop.add_argument("--output", "-o", metavar="FOLDER", help="wait until it stopped and save its files here")
+    nb = sub.add_parser("notebook", help="start JupyterLab on a computer of your group", parents=[common],
+                        description="Start JupyterLab on a computer of your group and open it here. It runs until "
+                                    "you stop it ('ncompute stop'); notebooks are kept as the job's files.")
+    nb.add_argument("--runtime", choices=("python", "pytorch", "cuda"), default="python",
+                    help="the environment (default python; cuda with --gpu)")
+    nb.add_argument("--gpu", nargs="?", const="512 MiB", metavar="MEMORY", help="needs a GPU with this much memory")
+    nb.add_argument("--cpu", type=float, default=2.0, help="CPU cores to reserve (default 2)")
+    nb.add_argument("--memory", default="4 GiB", help='memory to reserve (default "4 GiB")')
+    nb.add_argument("--packages", metavar="LIST", help='more packages, like "pandas matplotlib"')
+    nb.add_argument("--on", action="append", metavar="COMPUTER", help="run only on this computer")
+    nb.add_argument("--name", help="job name (default: Notebook)")
+    nb.add_argument("--port", type=int, default=0, help="the local port to use (default: any free one)")
+    nb.add_argument("--no-browser", action="store_true", help="only print the address")
+    nb.add_argument("--detach", "-d", action="store_true", help="print the job ID and return at once")
+    md = sub.add_parser("model", help="share an AI model with your group (OpenAI-compatible API)", parents=[common],
+                        description="Run a Hugging Face chat model on a computer of your group and serve it with an "
+                                    "OpenAI-compatible API. It is downloaded once (by a computer that allows network "
+                                    "access) and kept by the group's computers.")
+    md.add_argument("model", nargs="?", default=DEFAULT_MODEL, help=f"Hugging Face model (default {DEFAULT_MODEL})")
+    md.add_argument("--gpu", nargs="?", const="2 GiB", metavar="MEMORY", help="run on a GPU with this much memory")
+    md.add_argument("--cpu", type=float, default=2.0, help="CPU cores to reserve (default 2)")
+    md.add_argument("--memory", default="4 GiB", help='memory to reserve (default "4 GiB")')
+    md.add_argument("--on", action="append", metavar="COMPUTER", help="run only on this computer")
+    md.add_argument("--share", choices=("group", "me"), default="group", help="who may use it (default: the group)")
+    md.add_argument("--port", type=int, default=MODEL_PORT, help=f"the local port to use (default {MODEL_PORT})")
+    md.add_argument("--download", action="store_true", help="download it again even if the group has it")
+    md.add_argument("--detach", "-d", action="store_true", help="print the job ID and return at once")
     outputs = job_cmd("outputs", "list or save a job's output files")
     outputs.add_argument("--output", "-o", metavar="FOLDER", help="save them here")
     return p
@@ -618,6 +1110,8 @@ def parser() -> argparse.ArgumentParser:
 COMMANDS = {
     "status": cmd_status, "computers": cmd_computers, "run": cmd_run, "jobs": cmd_jobs, "show": cmd_show,
     "logs": cmd_logs, "cancel": cmd_cancel, "result": cmd_result, "outputs": cmd_outputs,
+    "pipeline": cmd_pipeline, "metrics": cmd_metrics, "open": cmd_open, "stop": cmd_stop,
+    "notebook": cmd_notebook, "model": cmd_model,
 }
 
 

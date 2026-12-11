@@ -123,7 +123,9 @@ pub async fn queue(s: &AppState) -> sqlx::Result<Queue> {
         "SELECT j.id, j.room_id, j.submitter_id, j.spec->>'priority',
                 COALESCE((j.spec #>> '{{resources,cpu_millicores}}')::bigint, 0),
                 jsonb_typeof(j.spec #> '{{resources,gpu}}') = 'object', j.created_at
-         FROM jobs j WHERE j.state IN ('PENDING','LOST') AND NOT {HELD} ORDER BY j.created_at LIMIT $1",
+         FROM jobs j WHERE j.state IN ('PENDING','LOST') AND NOT {HELD} AND NOT {UNFINISHED}
+         ORDER BY j.created_at LIMIT $1",
+        UNFINISHED = crate::pipelines::UNFINISHED,
     )))
     .bind(WAITING_LIMIT)
     .fetch_all(&s.pool)
@@ -226,8 +228,9 @@ pub async fn make_room(s: &AppState) -> anyhow::Result<()> {
          WHERE state IN ('PENDING','LOST') AND spec->>'priority' IS DISTINCT FROM 'low'
            AND created_at < now() - $1::interval
            AND NOT EXISTS (SELECT 1 FROM jobs v WHERE v.preempted_for = j.id)
-           AND NOT {HELD}
+           AND NOT {HELD} AND NOT {UNFINISHED}
          ORDER BY CASE WHEN spec->>'priority' = 'high' THEN 0 ELSE 1 END, created_at LIMIT 8",
+        UNFINISHED = crate::pipelines::UNFINISHED,
     )))
     .bind(format!("{} seconds", cfg.preempt_after.num_seconds()))
     .fetch_all(&s.pool)

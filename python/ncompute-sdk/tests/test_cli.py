@@ -176,7 +176,7 @@ def test_jobs_logs_show_result_and_cancel(agent, tmp_path, capsys):
     assert run(agent, "jobs") == 0
     table = capsys.readouterr().out.splitlines()
     assert table[0].split() == ["ID", "STATE", "NAME", "COMPUTER", "STARTED"]
-    assert table[1].split()[:4] == [job_id[:8], "succeeded", "answer", "DESK"]
+    assert table[1].split()[:4] == [cli.short_id(job_id), "succeeded", "answer", "DESK"]
 
     assert run(agent, "logs", job_id[:6], "--follow") == 0
     assert capsys.readouterr().out.splitlines() == ["thinking"]
@@ -196,9 +196,22 @@ def test_job_ids_must_be_clear(agent, tmp_path, capsys):
     assert run(agent, "result", "abcd") == 2
     assert "abcd matches 2 jobs" in capsys.readouterr().err
     assert run(agent, "result", "ffff") == 2
-    assert "No recent job starts with ffff" in capsys.readouterr().err
+    assert "No recent job has the ID ffff" in capsys.readouterr().err
     assert run(agent, "result", "../../v1/status") == 2
     assert "is not a job ID" in capsys.readouterr().err
+
+
+def test_short_ids_tell_apart_jobs_started_in_the_same_minute(agent, capsys):
+    # Job IDs are UUIDv7: two jobs started together share their first characters.
+    a, b = "01a2609c-6f1e-7a10-8c3d-5b2e9f0a1c44", "01a2609c-7a02-7c55-9e01-d4c3b2a19f87"
+    agent.history["g1"] = [{"id": a, "name": "Notebook", "state": "SUCCEEDED", "result": {"n": 1}},
+                           {"id": b, "name": "Install Python packages: jupyterlab", "state": "SUCCEEDED"}]
+    assert (cli.short_id(a), cli.short_id(b)) == ("9f0a1c44", "b2a19f87")
+    assert cli.resolve_job(Agent(agent.endpoint), cli.short_id(a)) == a
+    assert cli.resolve_job(Agent(agent.endpoint), "a1c44") == a, "the end of the ID is enough"
+    assert cli.resolve_job(Agent(agent.endpoint), "01a2609c-6f1e") == a, "so is enough of its start"
+    assert run(agent, "result", "01a2609c") == 2
+    assert "matches 2 jobs" in capsys.readouterr().err
 
 
 def test_status_and_computers(agent, capsys):
@@ -319,3 +332,19 @@ def test_package_mistakes_are_reported_before_sending(agent, tmp_path, capsys):
     assert run(agent, "run", str(script), "--packages=-r other.txt") == 2
     assert run(agent, "run", str(script), "--requirements", str(tmp_path / "missing.txt")) == 2
     assert len(agent.specs) == count
+
+
+def test_metrics_show_the_last_value_and_range_per_run(agent, tmp_path, capsys):
+    script = write(tmp_path / "w" / "learn.py", "\n".join([
+        "import ncompute",
+        "for epoch in range(3):",
+        "    ncompute.metric(loss=1.0 / (epoch + 1), step=epoch)",
+        "ncompute.metric({'val/acc': 0.9})",
+    ]))
+    assert run(agent, "run", str(script), "-d") == 0
+    job_id = capsys.readouterr().out.strip()
+    assert run(agent, "metrics", job_id[:8]) == 0
+    out = capsys.readouterr().out
+    assert "loss (last, best)" in out and "val/acc (last, best)" in out
+    assert "0.3333 @2, 0.3333..1" in out
+    assert "0.9 @3, 0.9..0.9" in out, "a metric without a step is the step after the previous one"

@@ -58,3 +58,8 @@ apps/desktop/src-tauri/resources/
 
 # Signed app releases made by scripts/release.ps1 (published, not committed)
 /release/
+
+# VS Code extension packages (npm run -w apps/vscode package)
+*.vsix
+# Copied from the repository root when packaging
+apps/vscode/LICENSE

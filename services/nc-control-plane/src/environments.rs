@@ -33,12 +33,14 @@ pub const KEEP_UNUSED_DAYS: i64 = 14;
 const INSTALL: &str = r#""""Install the packages a group's jobs list (ADR-0029) and publish them as object `env`."""
 import base64
 import hashlib
+import http.client
 import io
 import os
 import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.request
 
 import ncompute
@@ -50,15 +52,25 @@ WORK = "/nc/out/.install"
 # checked against its published SHA-512 before it runs.
 NPM_VERSION = "11.21.3"
 NPM_SHA512 = "5Cf+jE+XctbhH/zjOOqXC+ity7eec/Tkk4Ql38tf6w+1htp2wYPHmE4c1R1Es3DY227Ac14+SLrlYJwkBicbTg=="
+# Downloads are tried this many times before the install fails.
+ATTEMPTS = 3
 
 
 def npm_cli():
     if shutil.which("npm"):
         return ["npm"]
     url = f"https://registry.npmjs.org/npm/-/npm-{NPM_VERSION}.tgz"
-    print(f"fetching npm {NPM_VERSION}", flush=True)
-    with urllib.request.urlopen(url, timeout=300) as r:
-        data = r.read()
+    for attempt in range(1, ATTEMPTS + 1):
+        print(f"fetching npm {NPM_VERSION}", flush=True)
+        try:
+            with urllib.request.urlopen(url, timeout=60) as r:
+                data = r.read()
+            break
+        except (OSError, http.client.HTTPException) as e:
+            if attempt == ATTEMPTS:
+                sys.exit(f"could not fetch npm {NPM_VERSION}: {e}")
+            print(f"fetching npm failed ({e}); trying again", file=sys.stderr, flush=True)
+            time.sleep(10 * attempt)
     if base64.b64encode(hashlib.sha512(data).digest()).decode() != NPM_SHA512:
         sys.exit(f"npm {NPM_VERSION} from the registry does not match its published checksum")
     with tarfile.open(fileobj=io.BytesIO(data)) as t:
@@ -71,14 +83,14 @@ env = dict(
     os.environ,
     HOME=WORK,
     TMPDIR=WORK,
-    PIP_NO_CACHE_DIR="1",
+    PIP_CACHE_DIR=os.path.join(WORK, "pip-cache"),
     PIP_DISABLE_PIP_VERSION_CHECK="1",
     PIP_NO_INPUT="1",
     npm_config_cache=os.path.join(WORK, "npm-cache"),
     npm_config_update_notifier="false",
 )
 if KIND == "python":
-    cmd = [sys.executable, "-m", "pip", "install", "--target", OUT, "--prefer-binary",
+    cmd = [sys.executable, "-m", "pip", "install", "--target", OUT, "--prefer-binary", "--retries", "10", "--timeout", "60",
            "--no-warn-script-location", "--progress-bar", "off", "-r", "/nc/in/requirements.txt"]
     cwd = WORK
     shown = "pip install -r requirements.txt"
@@ -93,11 +105,35 @@ else:
         "ci" if locked else "install", "--omit=dev", "--ignore-scripts", "--no-bin-links",
         "--no-audit", "--no-fund"]
     shown = "npm " + ("ci" if locked else "install") + " --omit=dev --ignore-scripts"
-print("$ " + shown, flush=True)
-code = subprocess.call(cmd, cwd=cwd, env=env)
-if code:
-    print(f"installing the packages failed (exit code {code})", file=sys.stderr, flush=True)
-    sys.exit(code)
+# A download cut short on a slow or unreliable link fails the whole install (pip reports a
+# hash mismatch): try again, reusing what was downloaded (the caches are in WORK). A package
+# or version that does not exist, or packages that conflict, fail at once.
+FINAL = ("No matching distribution", "Could not find a version", "ResolutionImpossible", "conflicting dependencies",
+         "Invalid requirement", "E404", "ETARGET", "ERESOLVE", "EBADENGINE")
+
+
+def install():
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stderr=subprocess.PIPE, text=True, errors="replace")
+    tail = []
+    for line in p.stderr:
+        sys.stderr.write(line)
+        sys.stderr.flush()
+        tail = (tail + [line])[-200:]
+    return p.wait(), "".join(tail)
+
+
+for attempt in range(1, ATTEMPTS + 1):
+    print("$ " + shown, flush=True)
+    code, errors = install()
+    if code == 0:
+        break
+    if attempt == ATTEMPTS or any(m in errors for m in FINAL):
+        print(f"installing the packages failed (exit code {code})", file=sys.stderr, flush=True)
+        sys.exit(code)
+    print(f"installing the packages failed (exit code {code}); trying again", file=sys.stderr, flush=True)
+    if KIND == "python":
+        shutil.rmtree(OUT, ignore_errors=True)
+    time.sleep(10 * attempt)
 if KIND == "node":
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     os.rename(os.path.join(cwd, "node_modules"), OUT)
@@ -192,6 +228,8 @@ pub fn install_spec(
         priority,
         packages: None,
         installs: Some(p.kind),
+        after: vec![],
+        service: None,
     };
     spec.validate()?;
     Ok(spec)

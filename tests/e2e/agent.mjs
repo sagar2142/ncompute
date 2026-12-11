@@ -64,11 +64,18 @@ export function agent(dir) {
   if (B_REMOTE && dir === B_DIR) return remoteDevice(agent(A_DIR), B_NAME);
   const call = async (method, path, body) => {
     const ep = JSON.parse(readFileSync(join(dir, "agent.json"), "utf8"));
-    const r = await fetch(`http://127.0.0.1:${ep.port}${path}`, {
+    const send = () => fetch(`http://127.0.0.1:${ep.port}${path}`, {
       method,
       headers: { authorization: `Bearer ${ep.token}`, "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
+    let r = await send();
+    // A busy test machine can stall the control plane for a few seconds (the agent answers 502):
+    // reading again is harmless, so a GET tries up to three more times.
+    for (let i = 0; method === "GET" && (r.status === 502 || r.status === 503) && i < 3; i++) {
+      await sleep(2000);
+      r = await send();
+    }
     const text = await r.text();
     const json = text ? JSON.parse(text) : null;
     if (!r.ok) throw new Error(`${method} ${path} → ${r.status} ${text}`);

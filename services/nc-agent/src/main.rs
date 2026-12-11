@@ -18,6 +18,7 @@ mod state;
 mod storage;
 mod telemetry_loop;
 mod trust;
+mod tunnel;
 mod updates;
 mod worker_cli;
 mod workspaces;
@@ -240,6 +241,7 @@ async fn main() -> anyhow::Result<()> {
         engine_wake: tokio::sync::Notify::new(),
         images: images::Images::new(image_lock, cli.image_lock.as_deref(), data_dir.join("tmp")),
         shutdown_requested: tokio::sync::Notify::new(),
+        tunnels: Default::default(),
     });
     if cli.enable_fault_injection {
         tracing::warn!("fault injection ENABLED — for controlled tests only");

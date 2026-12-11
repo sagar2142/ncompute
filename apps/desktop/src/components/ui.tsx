@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { Icon } from "./icons";
 import type { Confidence, HealthState } from "../lib/types";
 
@@ -443,8 +443,14 @@ export function CopyField({ value, mono = true, label }: { value: string; mono?:
   };
   return (
     <div className="flex items-stretch overflow-hidden rounded-[6px] bg-surface-3">
-      <div className={cx("min-w-0 flex-1 select-all break-all px-3 py-2 text-[13px] text-ink", mono && "font-mono tracking-wide")} aria-label={label}>
-        {value}
+      <div className={cx("min-w-0 flex-1 select-all px-3 py-2 text-[13px] text-ink [overflow-wrap:anywhere]", mono && "font-mono tracking-wide")} aria-label={label}>
+        {/* A join code or an ID wraps after a dash, not in the middle of a group. */}
+        {value.split("-").map((part, i, all) => (
+          <Fragment key={i}>
+            {part}
+            {i < all.length - 1 && <>-<wbr /></>}
+          </Fragment>
+        ))}
       </div>
       <button type="button" onClick={copy} className="flex shrink-0 items-center gap-1.5 px-3 text-xs font-medium text-ink-2 hover:bg-line-strong/60 hover:text-ink">
         {copied ? <Icon.Check size={14} /> : <Icon.Copy size={14} />}

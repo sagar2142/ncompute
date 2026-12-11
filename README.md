@@ -25,7 +25,7 @@ in [docs/capabilities.md](docs/capabilities.md). Phase status is in [docs/roadma
 
 [Download the Windows x64 installer](https://github.com/sagar2142/ncompute-releases/releases/latest).
 
-In first-run setup, choose **Host a group**, enter a group name and your name, and copy the join code. Use **Join a group** on other computers on the same local network. Paste the code and enter your name to join. If Windows prompts for network access, allow it on private networks. The host can create another code from **Groups** or the Ncompute system tray menu.
+In first-run setup, choose **Host a group**, enter a group name and your name, and copy the join code. Use **Join a group** on other computers on the same local network. Paste the code and enter your name to join. An invitation also gives an invite link (`ncompute://join/<code>`), a ready-to-send message and a QR code of the link: opening the link on a computer with Ncompute installed brings up the join form with the code filled in. Joining still takes a click there. If Windows prompts for network access, allow it on private networks. The host can create another code from **Groups** or the Ncompute system tray menu.
 
 On the host, open **Settings → About & updates → System tray** and turn on **Keep Ncompute running when I close the window**. Closing the window then leaves the group online. The tray menu can reopen the window, generate a join code, pause local sharing, or quit Ncompute. Quitting also stops the local host.
 
@@ -46,6 +46,8 @@ Use the [Linux worker kit](docs/runbooks/linux-worker.md) to add CPU cores and R
 - **Computers**. A job runs on any computer in the group by default. Choose **Computers → Choose computers** to keep it on this PC, on the other computers, or on the ones you tick. A batch or sweep spreads its runs over them. If none of them can take the job, it waits.
 - **Priority and fair sharing**. Waiting jobs go in priority order, and within a priority the member using the fewest of the group's computers goes next, so one person's large sweep does not hold up everyone else. Mark background work **Low** under **Placement → Priority**. Owners and admins can mark a job **High**. A job that has waited about 20 seconds and fits nowhere pauses lower-priority jobs that save checkpoints (PyTorch training, for example). They continue from that checkpoint once there is room again, and the pause does not use up a retry.
 - **Packages**. List the Python packages (as in `requirements.txt`) or Node.js dependencies a job needs in its **Packages** card, or, for a project folder, keep **Install from requirements.txt in the folder** (or `package.json`) ticked. The group installs them once, on a computer whose owner turned on **Sharing → Install packages for the group's jobs**, and the computers that run the job fetch them from the group, not from the internet. Jobs still run without network and see the packages read-only (`/nc/in/env` for Python, `/nc/in/node_modules` for Node.js). Packages come from PyPI and npm only; wheels and pure-Python or pure-JavaScript packages work, packages that must compile code do not. The installing job is in the job list with its log, and a job whose packages cannot be installed fails with the reason.
+- **Pipelines**. Under **Run after**, pick earlier jobs a job waits for (`ncompute run --after JOB`). It starts once they all succeeded, reads their results in `/nc/in/after/<job ID>.json` and can mount the objects they published. If one of them fails, the job fails at once with "Did not run: …". `ncompute pipeline nightly.toml` submits a whole pipeline from a file with one `[[step]]` table per step (`name`, `run`, `after`, `inputs = ["prep/data"]`, and the same settings as `ncompute run`).
+- **Metrics and early stopping**. Call `ncompute.metric(loss=0.31, accuracy=0.88, step=epoch)` while a job runs. The job page charts the values, per trial for a sweep, and `ncompute metrics last` prints them. In a sweep, **Stop trials that fall behind** names a metric and whether lower or higher is better: from a given step (5 by default), a trial whose best value is worse than the median of at least 3 other trials at the same step is stopped as "Stopped early: …". It does not fail the sweep, and its computer goes to the trials still waiting.
 - **Job history**. Open a run to download reviewed inputs, saved outputs, or the log tail. Open an individual batch item or trial to see its own files. **Rerun** opens an editable copy and reuses the saved inputs until you select new ones. When some items or trials of a batch or sweep fail, the job says how many succeeded and **Rerun N items** runs only the failed ones. The results of the others stay with the first run.
 
 Project snapshots and per-run outputs each support up to 512 files and 8 MiB total. Batches and sweeps support up to 256 items or trials. Write downloadable files under `/nc/out`.
@@ -101,6 +103,28 @@ import math
 ```
 
 The cell runs on a computer of your group and its prints appear as they happen. The value of its last line comes back like a local cell's (or into the variable named by `--out`). The cell starts in a fresh Python, so send notebook variables with `--in` (JSON values) and import what it needs inside it. Other options: `--on COMPUTER`, `--gpu`, `--runtime pytorch`, `--priority low`, `--packages "pandas scipy"` or `--requirements FILE`, `--outputs FOLDER` and `--no-wait`. A failing cell raises `RemoteError` with the traceback, pointing at the cell's own line. `%ncompute jobs` and the other commands work as line magics.
+
+### Notebooks, web apps and AI models on your group
+
+A job can keep serving a port until you stop it. You reach it from any computer of the group at a local address, `http://127.0.0.1:<port>/`. The connection is carried over the group's encrypted peer link to the computer that runs it, and the program itself still has no network.
+
+```text
+ncompute notebook --gpu                       # JupyterLab on a computer with a GPU, opened here
+ncompute model                                # a shared AI model with an OpenAI-compatible API
+ncompute model Qwen/Qwen2.5-1.5B-Instruct --gpu
+ncompute run app.py --serve 8080 --share group   # your own web app or API
+ncompute open last                            # forward a local port to it and open the browser
+ncompute stop last -o results/                # stop it and keep its files
+```
+
+- **Notebook** (start gallery, or `ncompute notebook`) starts JupyterLab with a fresh token that only you get. Extra packages (`--packages "pandas scikit-learn"`) are installed once for the group. Notebooks are saved in the job's folder, and **Stop and keep files** gives them back.
+- **Shared AI model** (start gallery, or `ncompute model [NAME]`) downloads a Hugging Face chat model once for the group, on a computer whose owner allows network access. The download is pinned to one commit and each file is checked against its SHA-256. The model is then served from a computer with a GPU, or on processors only. Point any OpenAI client at it: `base_url="http://127.0.0.1:8000/v1"` (`/v1/chat/completions` and `/v1/completions`, with streaming, and `/v1/models`). Starting it again uses the group's copy. The API has no key of its own: only the group's computers can reach it, and each member reaches it from their own computer.
+- **Your own service**: a script that listens on `127.0.0.1:<port>` runs with `--serve PORT`, or with **Serves a port** in the job editor. `--share me` (the default) lets only your own computers connect, and `--share group` lets every member who runs jobs connect (viewers cannot). Access is checked when a connection opens. A connection is cut within about a minute after access ends, for example when a member leaves or a computer is removed.
+- **Open** in the app, `ncompute open JOB` or the VS Code extension forwards the port. A forward lasts until you close it or the service ends. **Stop and keep files** (`ncompute stop JOB -o FOLDER`) ends a service like a finished job: its files and result are kept.
+
+### VS Code
+
+The extension in [apps/vscode](apps/vscode) works with the Ncompute app on the same computer, as the Python SDK does. **Run on My Group** sends the open script, and **Run Folder on My Group** sends a project folder. The **Ncompute** view in the activity bar lists jobs, with each job's log, result and output files. Commands start a notebook or a shared AI model and open, copy or stop services. Settings choose the group, the computers, the CPU and memory, the files to leave out and where outputs go. Build it with `npm run package` in `apps/vscode` and install the `.vsix` (**Extensions → … → Install from VSIX**).
 
 ### Ready-to-run jobs and workflows
 

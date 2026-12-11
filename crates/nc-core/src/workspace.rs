@@ -39,6 +39,9 @@ pub enum JobPlan {
         /// trials that failed. Partition `i` runs combination `trials[i]`. Absent: all.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trials: Option<Vec<u32>>,
+        /// Stop trials that fall behind on a metric, so waiting trials get their computers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_early: Option<crate::experiment::EarlyStop>,
     },
 }
 
@@ -54,7 +57,14 @@ impl JobPlan {
                 }
                 items.len()
             }
-            Self::Sweep { parameters, trials } => {
+            Self::Sweep {
+                parameters,
+                trials,
+                stop_early,
+            } => {
+                if let Some(rule) = stop_early {
+                    rule.validate()?;
+                }
                 if parameters.is_empty() || parameters.len() > 16 {
                     return Err("A sweep needs 1–16 parameters.".into());
                 }
@@ -105,7 +115,9 @@ impl JobPlan {
                 .get(partition as usize)
                 .and_then(|item| serde_json::to_value(item).ok())
                 .unwrap_or(Value::Null),
-            Self::Sweep { parameters, trials } => {
+            Self::Sweep {
+                parameters, trials, ..
+            } => {
                 let mut index = match trials {
                     Some(chosen) => match chosen.get(partition as usize) {
                         Some(&i) => i as usize,
@@ -222,6 +234,7 @@ mod tests {
                 ("batch".into(), vec![json!(4), json!(8)]),
             ]),
             trials: None,
+            stop_early: None,
         };
         assert_eq!(plan.count(), Ok(4));
         assert_eq!(plan.item(0), json!({ "batch": 4, "rate": 0.1 }));
@@ -230,6 +243,7 @@ mod tests {
         let single = JobPlan::Sweep {
             parameters: BTreeMap::from([("n".into(), vec![json!(1)])]),
             trials: None,
+            stop_early: None,
         };
         assert_eq!(single.count(), Ok(1));
         assert_eq!(single.item(0), json!({ "n": 1 }));
@@ -244,6 +258,7 @@ mod tests {
         let plan = JobPlan::Sweep {
             parameters: parameters.clone(),
             trials: Some(vec![1, 3]),
+            stop_early: None,
         };
         assert_eq!(plan.count(), Ok(2));
         assert_eq!(plan.item(0), json!({ "batch": 4, "rate": 0.2 }));
@@ -253,6 +268,7 @@ mod tests {
             let plan = JobPlan::Sweep {
                 parameters: parameters.clone(),
                 trials: Some(bad.clone()),
+                stop_early: None,
             };
             assert!(plan.count().is_err(), "{bad:?}");
         }

@@ -1,0 +1,335 @@
+{
+  "name": "ncompute",
+  "displayName": "Ncompute",
+  "description": "Run the script or project folder you are editing on your group's computers, watch its log, and open notebooks and shared AI models.",
+  "version": "0.5.0",
+  "publisher": "ncompute",
+  "private": true,
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sagar2142/ncompute.git",
+    "directory": "apps/vscode"
+  },
+  "icon": "media/icon.png",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Machine Learning",
+    "Notebooks",
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "scripts": {
+    "build": "node build.mjs",
+    "watch": "node build.mjs --watch",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "package": "npm run typecheck && npm run build -- --production && node -e \"require('fs').copyFileSync('../../LICENSE', 'LICENSE')\" && vsce package --no-dependencies"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "ncompute.runFile",
+        "title": "Run on My Group",
+        "category": "Ncompute",
+        "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "ncompute.runFolder",
+        "title": "Run Folder on My Group",
+        "category": "Ncompute"
+      },
+      {
+        "command": "ncompute.startNotebook",
+        "title": "Start a Notebook on My Group",
+        "category": "Ncompute",
+        "icon": "$(notebook)"
+      },
+      {
+        "command": "ncompute.startModel",
+        "title": "Share an AI Model with My Group",
+        "category": "Ncompute",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "ncompute.refresh",
+        "title": "Refresh",
+        "category": "Ncompute",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "ncompute.showLog",
+        "title": "Show Log",
+        "category": "Ncompute",
+        "icon": "$(output)"
+      },
+      {
+        "command": "ncompute.openService",
+        "title": "Open",
+        "category": "Ncompute",
+        "icon": "$(link-external)"
+      },
+      {
+        "command": "ncompute.copyServiceAddress",
+        "title": "Copy Address",
+        "category": "Ncompute"
+      },
+      {
+        "command": "ncompute.stopService",
+        "title": "Stop and Keep Files",
+        "category": "Ncompute",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "ncompute.cancel",
+        "title": "Cancel",
+        "category": "Ncompute",
+        "icon": "$(close)"
+      },
+      {
+        "command": "ncompute.saveOutputs",
+        "title": "Save Output Files…",
+        "category": "Ncompute",
+        "icon": "$(save-all)"
+      },
+      {
+        "command": "ncompute.showResult",
+        "title": "Show Result",
+        "category": "Ncompute"
+      },
+      {
+        "command": "ncompute.copyJobId",
+        "title": "Copy Job ID",
+        "category": "Ncompute"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "ncompute",
+          "title": "Ncompute",
+          "icon": "media/ncompute.svg"
+        }
+      ]
+    },
+    "views": {
+      "ncompute": [
+        {
+          "id": "ncompute.jobs",
+          "name": "Jobs",
+          "icon": "media/ncompute.svg"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "ncompute.jobs",
+        "contents": "No jobs yet.\n[Run the Current File](command:ncompute.runFile)\n[Start a Notebook](command:ncompute.startNotebook)\n[Share an AI Model](command:ncompute.startModel)\nThe Ncompute app must be running and signed in on this computer."
+      }
+    ],
+    "menus": {
+      "editor/title/run": [
+        {
+          "command": "ncompute.runFile",
+          "when": "resourceExtname =~ /^\\.(py|js|mjs|cjs|sh)$/",
+          "group": "navigation@90"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "ncompute.runFile",
+          "when": "!explorerResourceIsFolder && resourceExtname =~ /^\\.(py|js|mjs|cjs|sh)$/",
+          "group": "ncompute@1"
+        },
+        {
+          "command": "ncompute.runFolder",
+          "when": "explorerResourceIsFolder",
+          "group": "ncompute@1"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "ncompute.runFile",
+          "when": "resourceExtname =~ /^\\.(py|js|mjs|cjs|sh)$/",
+          "group": "ncompute@1"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "ncompute.startNotebook",
+          "when": "view == ncompute.jobs",
+          "group": "navigation@1"
+        },
+        {
+          "command": "ncompute.startModel",
+          "when": "view == ncompute.jobs",
+          "group": "navigation@2"
+        },
+        {
+          "command": "ncompute.refresh",
+          "when": "view == ncompute.jobs",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "ncompute.openService",
+          "when": "view == ncompute.jobs && viewItem =~ /\\bserving\\b/",
+          "group": "inline@1"
+        },
+        {
+          "command": "ncompute.showLog",
+          "when": "view == ncompute.jobs && viewItem =~ /\\bjob\\b/",
+          "group": "inline@2"
+        },
+        {
+          "command": "ncompute.stopService",
+          "when": "view == ncompute.jobs && viewItem =~ /\\bservice\\b/ && viewItem =~ /\\bactive\\b/",
+          "group": "inline@3"
+        },
+        {
+          "command": "ncompute.cancel",
+          "when": "view == ncompute.jobs && viewItem =~ /\\bactive\\b/ && viewItem =~ /\\bbatch\\b/",
+          "group": "inline@3"
+        },
+        {
+          "command": "ncompute.showLog",
+          "when": "view == ncompute.jobs && viewItem =~ /\\bjob\\b/",
+          "group": "1_view@1"
+        },
+        {
+          "command": "ncompute.showResult",
+          "when": "view == ncompute.jobs && viewItem =~ /\\bsucceeded\\b/",
+          "group": "1_view@2"
+        },
+        {
+          "command": "ncompute.openService",
+          "when": "view == ncompute.jobs && viewItem =~ /\\bserving\\b/",
+          "group": "2_service@1"
+        },
+        {
+          "command": "ncompute.copyServiceAddress",
+          "when": "view == ncompute.jobs && viewItem =~ /\\bserving\\b/",
+          "group": "2_service@2"
+        },
+        {
+          "command": "ncompute.stopService",
+          "when": "view == ncompute.jobs && viewItem =~ /\\bservice\\b/ && viewItem =~ /\\bactive\\b/",
+          "group": "2_service@3"
+        },
+        {
+          "command": "ncompute.saveOutputs",
+          "when": "view == ncompute.jobs && viewItem =~ /\\bsucceeded\\b/",
+          "group": "3_files@1"
+        },
+        {
+          "command": "ncompute.cancel",
+          "when": "view == ncompute.jobs && viewItem =~ /\\bactive\\b/",
+          "group": "4_job@1"
+        },
+        {
+          "command": "ncompute.copyJobId",
+          "when": "view == ncompute.jobs && viewItem =~ /\\bjob\\b/",
+          "group": "4_job@2"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "ncompute.showLog",
+          "when": "false"
+        },
+        {
+          "command": "ncompute.openService",
+          "when": "false"
+        },
+        {
+          "command": "ncompute.copyServiceAddress",
+          "when": "false"
+        },
+        {
+          "command": "ncompute.stopService",
+          "when": "false"
+        },
+        {
+          "command": "ncompute.cancel",
+          "when": "false"
+        },
+        {
+          "command": "ncompute.saveOutputs",
+          "when": "false"
+        },
+        {
+          "command": "ncompute.showResult",
+          "when": "false"
+        },
+        {
+          "command": "ncompute.copyJobId",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Ncompute",
+      "properties": {
+        "ncompute.group": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "The group to run in (its name). Leave empty to use your only group, or to be asked."
+        },
+        "ncompute.computers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Run only on these computers of the group (their names). Empty: any computer that has room."
+        },
+        "ncompute.cpu": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0.1,
+          "maximum": 256,
+          "description": "Processor cores a job asks for."
+        },
+        "ncompute.memory": {
+          "type": "string",
+          "default": "2 GiB",
+          "pattern": "^\\s*[\\d.]+\\s*([kKmMgG]i?[bB]?|[bB])?\\s*$",
+          "description": "Memory a job asks for, like \"2 GiB\"."
+        },
+        "ncompute.exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "data/*",
+            "*.ckpt",
+            "*.pt"
+          ],
+          "markdownDescription": "Files and folders of a project folder that are not sent with the job (glob patterns). Version control, virtual environments, `node_modules` and secrets are never sent."
+        },
+        "ncompute.outputFolder": {
+          "type": "string",
+          "default": "ncompute-outputs",
+          "markdownDescription": "Where **Save Output Files** puts a job's files, relative to the workspace folder (a folder per job)."
+        },
+        "ncompute.agentEndpoint": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Only for testing: the `agent.json` of an Ncompute agent other than the app's."
+        }
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "@types/vscode": "1.95.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

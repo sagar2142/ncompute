@@ -37,6 +37,66 @@ versioning: SemVer (pre-1.0, minor bumps may break).
   Git, local paths or index options.
 - Sharing setting **Install packages for the group's jobs** (off by default). The install
   reaches only PyPI and the npm registry, through the computer's egress proxy.
+- Invite links and QR codes. Inviting a computer now gives an invite link
+  (`ncompute://join/<code>`), a ready-to-send message that also says where to download Ncompute,
+  and a QR code of the link for a phone. The link opens Ncompute on the other computer (or brings
+  it forward) on the join form with the code filled in; joining still takes a click there.
+- Pipelines: steps that run after one another. A job can wait for earlier jobs (**Run after** in
+  the job editor, `ncompute run --after JOB`) and reads their results in `/nc/in/after/<id>.json`
+  (`$NC_AFTER_<STEP>`) and the objects they published. `ncompute pipeline FILE` submits a whole
+  pipeline from a TOML or JSON file whose steps name the steps they come after. When a step fails,
+  the steps after it fail at once with "Did not run: …" instead of waiting forever.
+- Experiment tracking: `ncompute.metric(loss=..., accuracy=..., step=...)` records values as a job
+  runs. The job page charts them per trial of a sweep, and `ncompute metrics last` prints them.
+- Early stopping for sweeps: with **Stop trials that fall behind** (`stop_early` in the sweep settings:
+  the metric, lower or higher is better, from which step, against how many trials) the group host
+  stops a trial whose best value so far is worse than the median of the other trials at the same
+  step (the median stopping rule), as "Stopped early: …". A trial stopped early does not fail the
+  sweep and frees its computer for the others.
+- Services: a job can keep serving a port (`ncompute run app.py --serve 8080`, **Serves a port** in
+  the job editor) until it is stopped. On any computer of the group, the app (**Open**), `ncompute
+  open JOB` or the VS Code extension forwards a local port (`http://127.0.0.1:<port>/`) to it,
+  carried over the encrypted peer connection to the computer that runs it; the program itself
+  still has no network. A service is for its submitter (`--share me`, the default) or for every
+  member of the group (`--share group`; not viewers). The computer running it checks access with
+  the group host for every connection and cuts open connections within about a minute when access
+  ends (a member leaves, a computer is removed). **Stop and keep files** (`ncompute stop JOB
+  -o FOLDER`) stops it like a finished job: its files and result are kept.
+- Notebooks on the group: **Notebook** in the app's start gallery or `ncompute notebook` starts
+  JupyterLab on a computer of the group (GPU or PyTorch if you like, extra packages installed once
+  for the group) and opens it in your browser, with a fresh token, for you only. Notebooks are
+  saved in its folder; **Stop and keep files** gives them back.
+- Shared AI model: **Shared AI model** in the app or `ncompute model [NAME]` downloads a model from
+  Hugging Face once for the group (on a computer that allows network access, at a pinned commit,
+  each file checked by SHA-256) and serves it with an OpenAI-compatible API (`/v1/chat/completions`,
+  `/v1/completions` with streaming, `/v1/models`) to everyone in the group, from a computer with a
+  GPU or on processors only. Starting it again uses the group's copy. The server records its
+  speed (tokens per second) as a metric. The download carries on where a broken transfer
+  stopped, and waits for a network that is not back yet (a computer just woken from sleep).
+- VS Code extension (`apps/vscode`): **Run on My Group** for the open script, **Run Folder on My
+  Group** for a project folder, a **Jobs** view with each job's log, result and output files, and
+  commands to start a notebook or share an AI model and open services. It talks to the Ncompute
+  app on the same computer, like the Python SDK.
+
+### Changed
+- Installing a group's packages tries again (up to three times, reusing what was downloaded) when
+  a download is cut short on a slow or unreliable connection, instead of failing the jobs that
+  wait for them. A package or version that does not exist still fails at once. Fetching npm for
+  a Node.js install also tries again.
+
+### Fixed
+- A job that a computer stopped because of its health (overheating, memory nearly full) or
+  because its owner lowered the sharing limits could never run on that computer again. A job
+  only that computer may run, such as a pinned job or the install of the group's packages on the
+  only computer that allows installs, then waited forever. The computer is now held back for a
+  moment and takes the job again once it is healthy and has room.
+- The job list said a finished batch or sweep was "not placed yet" (its runs are placed one by
+  one), and a job that ended before it was placed now reads "did not run". The trial comparison
+  shows results to four significant digits, with the full value on hover.
+- Short job IDs were the same for every job started in the same minute (job IDs begin with the
+  time), so `ncompute stop 01a2609c` could match a notebook and the install of its packages at
+  once. `ncompute`, the notebook magic, the app and the VS Code extension now show the ID's last
+  eight characters; `ncompute` finds a job by its start or its end.
 
 ### Security
 - `serde_with` 3.21 (from 3.17), used by the Docker client, MongoDB driver and Tauri: a map

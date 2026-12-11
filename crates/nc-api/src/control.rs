@@ -498,6 +498,71 @@ pub struct JobView {
     /// The packages it lists, installed once for the group (ADR-0029).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<EnvironmentView>,
+    /// Pipelines: the jobs this one runs after (`spec.after`), and the jobs that run after it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_steps: Vec<StepView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<StepView>,
+    /// A service job asked to stop and keep its files, not yet stopped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopping: bool,
+}
+
+/// A job of a pipeline, as listed on the jobs before and after it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepView {
+    pub id: JobId,
+    pub name: String,
+    pub state: JobState,
+}
+
+/// One step of a pipeline (`POST /v1/rooms/{id}/pipelines`). Steps name each other by `key`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipelineStep {
+    /// 1–40 of `a-z 0-9 _ -`, unique within the pipeline.
+    pub key: String,
+    pub spec: JobSpec,
+    /// Keys of the steps it runs after: it gets their results in `/nc/in/after/<job id>.json`
+    /// (and `NC_AFTER_<KEY>` names that file).
+    #[serde(default)]
+    pub after: Vec<String>,
+    /// Objects other steps publish, mounted at `/nc/in/objects/<name>`. Runs after them too.
+    #[serde(default)]
+    pub objects: Vec<StepObject>,
+    #[serde(default, skip_serializing_if = "crate::workspace::JobFiles::is_empty")]
+    pub files: crate::workspace::JobFiles,
+}
+
+/// An object another step of the pipeline publishes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepObject {
+    pub step: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmitPipelineRequest {
+    pub name: String,
+    pub steps: Vec<PipelineStep>,
+    #[serde(default)]
+    pub submitter_device: Option<DeviceId>,
+    /// Makes the submission idempotent: the same request ID submits the same jobs once.
+    #[serde(default)]
+    pub request_id: Option<uuid::Uuid>,
+}
+
+/// A submitted pipeline: its jobs, in the order they were submitted (each after the steps it
+/// runs after).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipelineView {
+    pub name: String,
+    pub steps: Vec<PipelineStepView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipelineStepView {
+    pub key: String,
+    pub job: JobView,
 }
 
 /// A device publishes a named object its workload left in `/nc/out/objects/<name>`
@@ -600,11 +665,57 @@ pub struct RenewRequest {
     pub progress: Option<JobProgress>,
     #[serde(default)]
     pub log_lines: Vec<String>,
+    /// Experiment tracking: metrics the workload recorded since the last renewal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<MetricPoint>,
+}
+
+/// Named numbers a workload recorded at one step (`ncompute.metric(loss=0.3, step=5)`).
+/// A workload that gives no step gets the next one after its previous point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetricPoint {
+    pub step: u64,
+    pub values: std::collections::BTreeMap<String, f64>,
+    pub at: DateTime<Utc>,
+}
+
+/// A job's recorded metrics, for charts: every series as `[step, value]` pairs in step order
+/// (thinned to at most [`MAX_SERIES_POINTS`] points, always keeping the first and last).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobMetrics {
+    pub runs: Vec<RunMetrics>,
+}
+
+/// Most points per series in a [`JobMetrics`] response.
+pub const MAX_SERIES_POINTS: usize = 500;
+
+/// The metrics of one job, or of one trial of a sweep (with its parameters).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunMetrics {
+    pub job_id: JobId,
+    pub name: String,
+    pub state: JobState,
+    /// 0-based trial or partition, for the stages of a split job.
+    pub partition: Option<u32>,
+    pub series: std::collections::BTreeMap<String, Vec<(u64, f64)>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenewResponse {
     pub lease_ttl_ms: u64,
+    /// A service job was asked to stop and keep its files: signal the workload to end, and
+    /// report its exit as a success (its outputs are collected, its objects published).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop: bool,
+}
+
+/// Whether a device may connect to a service job (asked by the device running it).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceAccess {
+    pub allowed: bool,
+    /// The job's port and who it is shared with, when allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -620,6 +731,9 @@ pub struct CompleteRequest {
     pub outputs: crate::workspace::JobFiles,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_warning: Option<String>,
+    /// Metrics recorded since the last renewal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<MetricPoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

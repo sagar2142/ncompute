@@ -14,6 +14,30 @@ def test_progress_and_result(tmp_path, capsys, monkeypatch):
     assert json.loads((tmp_path / "result.json").read_text()) == {"answer": 42}
 
 
+def test_metrics_are_checked_and_announced(capsys):
+    class Scalar:  # like a numpy or torch scalar
+        def __float__(self):
+            return 0.5
+
+    ncompute.metric(loss=0.25, step=3)
+    ncompute.metric({"val/acc": 1, "lr": Scalar()})
+    lines = [json.loads(l[5:]) for l in capsys.readouterr().out.splitlines() if l.startswith("##NC ")]
+    assert [(e["event"], e["step"], e["values"]) for e in lines] == [
+        ("metric", 3, {"loss": 0.25}), ("metric", None, {"val/acc": 1.0, "lr": 0.5})]
+    for bad in [dict(), {"bad name": 1}, {"x": float("nan")}, {"x": "1"}, {"x": True}]:
+        try:
+            ncompute.metric(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"{bad} accepted")
+    try:
+        ncompute.metric(loss=1, step=-1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("negative step accepted")
+
+
 def test_result_size_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(ncompute, "OUT_DIR", str(tmp_path))
     try:

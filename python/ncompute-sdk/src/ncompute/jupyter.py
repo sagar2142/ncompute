@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .client import Agent
-from .cli import RUNTIMES, UsageError, follow, main as cli_main, save_outputs, unwrap
+from .cli import RUNTIMES, UsageError, follow, main as cli_main, save_outputs, short_id, unwrap
 from .remoting import RemoteError, RemoteJob, _bytes, _raised, find_group, packages_setting, placement
 
 __all__ = ["load_ipython_extension", "run_cell", "build_cell_program"]
@@ -222,7 +222,7 @@ def run_cell(line: str, cell: str, namespace: dict, *, agent: Agent | None = Non
             namespace[a.out] = handle
             return None
         return handle
-    out.write(f"Started job {job['id'][:8]} in {group['name']}\n")
+    out.write(f"Started job {short_id(job['id'])} in {group['name']}\n")
     try:
         done = follow(agent, job["id"], out=out, err=err, status=out, poll=poll)
     except KeyboardInterrupt:

@@ -101,6 +101,7 @@ pub fn router(state: Shared, port: u16) -> Router {
         .route("/v1/rooms/{room_id}/join-code", post(room_join_code))
         .route("/v1/onboard/join", post(onboard_join))
         .route("/v1/onboard/check", post(check_group))
+        .route("/v1/onboard/code-info", post(code_info))
         .route("/v1/discovery", get(get_discovery).put(put_discovery))
         .route("/v1/discovery/nearby", get(nearby_groups))
         .route("/v1/backup-host", get(crate::backup_host::status))
@@ -178,6 +179,12 @@ pub fn router(state: Shared, port: u16) -> Router {
         )
         .route("/v1/rooms/{room_id}/job-history", get(job_history))
         .route(
+            "/v1/rooms/{room_id}/pipelines",
+            post(submit_pipeline).layer(axum::extract::DefaultBodyLimit::max(
+                nc_core::workspace::FILE_REQUEST_LIMIT,
+            )),
+        )
+        .route(
             "/v1/rooms/{room_id}/workspace-jobs",
             post(submit_workspace).layer(axum::extract::DefaultBodyLimit::max(
                 nc_core::workspace::FILE_REQUEST_LIMIT,
@@ -185,6 +192,14 @@ pub fn router(state: Shared, port: u16) -> Router {
         )
         .route("/v1/jobs/{job_id}", get(job))
         .route("/v1/jobs/{job_id}/files", get(workspace_files))
+        .route("/v1/jobs/{job_id}/metrics", get(job_metrics))
+        .route("/v1/jobs/{job_id}/stop", post(stop_service))
+        .route("/v1/jobs/{job_id}/service", get(service_status))
+        .route(
+            "/v1/jobs/{job_id}/service/open",
+            post(open_service).delete(close_service),
+        )
+        .route("/v1/services/forwards", get(service_forwards))
         .route(
             "/v1/jobs/{job_id}/project-download/{index}",
             get(crate::workspaces::project_download),
@@ -516,6 +531,46 @@ async fn check_group(
         "engine_ready": s.executor.available(),
         "found_on_network": code != given,
     })))
+}
+
+/// What a join code points at, without contacting anyone (the app asks before showing an invite
+/// link's join form): whether it is the group host this computer is signed in to now, so the app
+/// can warn that joining another host moves this computer to that group.
+async fn code_info(
+    State(s): State<Shared>,
+    Json(req): Json<CheckGroup>,
+) -> ApiResult<serde_json::Value> {
+    let code = decode_code(&req.join_code)?;
+    let (url, pin) = control::code_target(&code);
+    let (connected, current) = {
+        let c = s.control.read();
+        let connected = c.session_token.is_some() && c.url.is_some();
+        let here = same_host(
+            &url,
+            pin.as_deref(),
+            c.url.as_deref(),
+            c.pin.as_ref().map(hex::encode).as_deref(),
+        );
+        (connected, here)
+    };
+    Ok(Json(serde_json::json!({
+        "connected": connected,
+        "current_host": connected && current,
+    })))
+}
+
+/// Same control plane: the same pinned key when both have one (an address can change, the key
+/// cannot), otherwise the same address.
+fn same_host(
+    url: &str,
+    pin: Option<&str>,
+    current_url: Option<&str>,
+    current_pin: Option<&str>,
+) -> bool {
+    match (pin, current_pin) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => current_url == Some(url),
+    }
 }
 
 /// Does the code's control plane answer, with the code's pinned key?
@@ -1311,6 +1366,18 @@ async fn submit_workspace(
     ))
 }
 
+/// Submit a pipeline (steps that run after each other) from this computer.
+async fn submit_pipeline(
+    State(s): State<Shared>,
+    axum::extract::Path(room_id): axum::extract::Path<uuid::Uuid>,
+    Json(mut req): Json<nc_api::control::SubmitPipelineRequest>,
+) -> ApiResult<serde_json::Value> {
+    req.submitter_device = s.control.read().device_id;
+    Ok(Json(
+        control::user_post(&s, &format!("/v1/rooms/{room_id}/pipelines"), &req).await?,
+    ))
+}
+
 async fn job_history(
     State(s): State<Shared>,
     axum::extract::Path(room_id): axum::extract::Path<uuid::Uuid>,
@@ -1324,6 +1391,75 @@ async fn job_history(
         path.push_str(&format!("&before={id}"));
     }
     Ok(Json(control::user_get(&s, &path).await?))
+}
+
+/// Service jobs: stop one and keep its files.
+async fn stop_service(
+    State(s): State<Shared>,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+) -> ApiResult<serde_json::Value> {
+    Ok(Json(
+        control::user_post(&s, &format!("/v1/jobs/{id}/stop"), &serde_json::Value::Null).await?,
+    ))
+}
+
+impl From<crate::tunnel::TunnelError> for AppError {
+    fn from(e: crate::tunnel::TunnelError) -> Self {
+        match e {
+            crate::tunnel::TunnelError::Invalid(m) => AppError::invalid(m),
+            crate::tunnel::TunnelError::Unavailable(m) => AppError::unavailable(m),
+            crate::tunnel::TunnelError::Control(c) => c.into(),
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct OpenService {
+    /// A port of this computer to listen on; 0 or absent: any free one.
+    #[serde(default)]
+    port: u16,
+}
+
+/// Service jobs: forward a local port to the service (returns its URL).
+async fn open_service(
+    State(s): State<Shared>,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+    body: Option<Json<OpenService>>,
+) -> ApiResult<crate::tunnel::ForwardView> {
+    let port = body.map(|b| b.0.port).unwrap_or(0);
+    Ok(Json(
+        crate::tunnel::open(&s, nc_core::JobId(id), port).await?,
+    ))
+}
+
+async fn close_service(
+    State(s): State<Shared>,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+) -> ApiResult<serde_json::Value> {
+    let closed = crate::tunnel::close(&s, nc_core::JobId(id));
+    Ok(Json(serde_json::json!({ "closed": closed })))
+}
+
+/// Service jobs: state, whether the port accepts connections, and the local forward.
+async fn service_status(
+    State(s): State<Shared>,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+) -> ApiResult<crate::tunnel::ServiceStatus> {
+    Ok(Json(crate::tunnel::status(&s, nc_core::JobId(id)).await?))
+}
+
+async fn service_forwards(State(s): State<Shared>) -> ApiResult<Vec<crate::tunnel::ForwardView>> {
+    Ok(Json(crate::tunnel::forwards(&s)))
+}
+
+/// Experiment tracking: the metrics a job (or each trial of a sweep) recorded.
+async fn job_metrics(
+    State(s): State<Shared>,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+) -> ApiResult<serde_json::Value> {
+    Ok(Json(
+        control::user_get(&s, &format!("/v1/jobs/{id}/metrics")).await?,
+    ))
 }
 
 async fn workspace_files(
@@ -1410,4 +1546,38 @@ async fn room_rebalance(
     Ok(Json(
         control::user_get(&s, &format!("/v1/rooms/{room_id}/rebalance")).await?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_host;
+
+    #[test]
+    fn a_join_code_is_for_the_current_host_by_key_then_by_address() {
+        let url = "https://192.168.1.20:7443";
+        // Same key at a new address: still the same host.
+        assert!(same_host(
+            url,
+            Some("ab12"),
+            Some("https://192.168.1.31:7443"),
+            Some("AB12")
+        ));
+        // Another key at the same address: another host.
+        assert!(!same_host(url, Some("ab12"), Some(url), Some("cd34")));
+        // Without a pin (a public host), the address decides.
+        assert!(same_host(
+            "https://ncompute.example",
+            None,
+            Some("https://ncompute.example"),
+            None
+        ));
+        assert!(!same_host(
+            "https://ncompute.example",
+            None,
+            Some("https://other.example"),
+            None
+        ));
+        // Not connected anywhere.
+        assert!(!same_host(url, Some("ab12"), None, None));
+    }
 }
