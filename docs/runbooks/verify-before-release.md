@@ -9,6 +9,25 @@ Status as of 2026-12-13. The first development laptop (Intel graphics, 16 GB, bu
 programs, often on battery) could not finish the long jobs. Continue on a Windows PC with an
 NVIDIA GPU (the RTX 3050 PC); the laptop can join as the second computer.
 
+## Work for the GPU laptop (RTX 3050), in this order
+
+The first laptop is done with what it could run. Everything below runs on the **GPU laptop**;
+the first laptop is needed again only in step 5, where it joins as the second computer.
+
+1. **Set up** (section 0): toolchain, database, build, baseline tests, Docker sees the GPU.
+2. **Build the job images** with the current SDK (section 0), the CUDA image above all.
+3. **One-PC checks** (section 1), plugged in:
+   - shared AI model, e2e `25` (real readings this time);
+   - notebook, e2e `26`;
+   - the model and the notebook **on the GPU** (`--gpu`);
+   - the VS Code extension in a real VS Code;
+   - the whole suite, `run-all.mjs`.
+4. **Real desktop app** (section 3): build, install on the GPU laptop, click through the new
+   screens.
+5. **Two-PC checks** (section 2): the GPU laptop hosts, the first laptop joins with the
+   installer from step 4.
+6. Update `docs/capabilities.md`, `CHANGELOG.md` and this file; tell the owner what is left.
+
 ## Rules for whoever runs this (people and coding agents)
 
 - Do not release: no `scripts/release.ps1`, no tags, no GitHub releases.
@@ -21,7 +40,7 @@ NVIDIA GPU (the RTX 3050 PC); the laptop can join as the second computer.
 - UI changes: no outline borders (badges, toggles, buttons, inputs), amber (not pink) for
   warnings, cards aligned.
 
-## 0. Set up the PC (once)
+## 0. Set up the GPU laptop (once)
 
 Clone outside OneDrive (for example `C:\dev\ncompute`). Then, in PowerShell:
 
@@ -54,7 +73,7 @@ Job images with the current SDK baked in (the release must ship these):
       first: it also builds the installer)
 - [ ] CPU PyTorch image: `deploy/docker/worker-pytorch`
 
-## 1. One PC
+## 1. One-PC checks (GPU laptop)
 
 Plugged in, other heavy programs closed. Start the test group: `.\scripts\e2e-up.ps1` (it
 compiles first, then starts the control plane on 127.0.0.1:47700 and agents A and B under
@@ -73,24 +92,24 @@ compiles first, then starts the control plane on 127.0.0.1:47700 and agents A an
 Run `python -m ncompute` with `NC_AGENT_ENDPOINT=C:\dev\ncompute-e2e\agent-a\agent.json` and
 `PYTHONPATH=python\ncompute-sdk\src`, as the e2e scenarios do.
 
-## 2. Two PCs
+## 2. Two-PC checks (GPU laptop hosts, first laptop joins)
 
-Follow [`two-device-test.md`](two-device-test.md). This PC hosts (`lan-host.ps1 -Fresh -Gpu`);
-the laptop installs the app built by `build-desktop.ps1` and joins. With `NC_E2E_B_REMOTE=1`,
+Follow [`two-device-test.md`](two-device-test.md). The GPU laptop hosts (`lan-host.ps1 -Fresh -Gpu`);
+the first laptop installs the app built by `build-desktop.ps1` and joins. With `NC_E2E_B_REMOTE=1`,
 `run-all.mjs` skips scenarios that need B's local API. Do the rest by hand.
 
 | ☐ | Check | How |
 |---|---|---|
-| [ ] | Service between two PCs | `ncompute run app.py --serve 8080 --on <laptop>` on this PC, then `ncompute open ID`: the page loads through the peer connection |
+| [ ] | Service between two PCs | `ncompute run app.py --serve 8080 --on <first laptop>` on the GPU laptop, then `ncompute open ID`: the page loads through the peer connection |
 | [ ] | Through the relay | the same with the agents forced onto the relay (`docs/runbooks/relay.md`) |
-| [ ] | Across NAT (hole punching) | the laptop on a phone hotspot, a control plane and relay reachable from both |
-| [ ] | Invite link on a second PC | **Invite a device** on this PC; open the `ncompute://join/...` link on the laptop: the app opens with the code filled in. Join codes need an HTTPS control plane (`--tls-dir`; `lan-host.ps1` uses one) |
-| [ ] | Members follow their host to a new address (ADR-0027) | change the host's address on the LAN; the laptop reconnects |
-| [ ] | Backup host takeover, follow and stand-down | name the laptop as backup host; take over; stand down |
+| [ ] | Across NAT (hole punching) | the first laptop on a phone hotspot, a control plane and relay reachable from both |
+| [ ] | Invite link on a second PC | **Invite a device** on the GPU laptop; open the `ncompute://join/...` link on the first laptop: the app opens with the code filled in. Join codes need an HTTPS control plane (`--tls-dir`; `lan-host.ps1` uses one) |
+| [ ] | Members follow their host to a new address (ADR-0027) | change the GPU laptop's address on the LAN; the first laptop reconnects |
+| [ ] | Backup host takeover, follow and stand-down | name the first laptop as backup host; take over; stand down |
 | [ ] | Submitter chooses the computers | **Choose computers** in the composer; jobs go only there |
-| [ ] | Synchronous PyTorch rounds with CUDA | needs two NVIDIA GPUs; the laptop has none, so record it as not possible here |
+| [ ] | Synchronous PyTorch rounds with CUDA | needs two NVIDIA GPUs; the first laptop has none, so record it as not possible here |
 
-## 3. The real desktop app
+## 3. The real desktop app (GPU laptop)
 
 Build and install with `.\scripts\build-desktop.ps1`, then click through the screens so far
 only seen in a browser:
