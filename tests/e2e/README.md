@@ -1,5 +1,7 @@
 # System tests (multi-agent, real Docker, real control plane)
 
+Scenarios still to be run before the next release, and on which machine: [`docs/runbooks/verify-before-release.md`](../../docs/runbooks/verify-before-release.md).
+
 These scripts drive real processes through the same local agent API the desktop app uses. They produced the
 results in `docs/benchmarks/phase-3-4.md`, `phase-7-8.md`, `phase-10-11.md` and `hardening.md`. They run on one
 machine with 2–3 agents (separate identities, data dirs, accounts and ports) and need Docker plus the images.
