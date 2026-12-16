@@ -109,8 +109,14 @@ const listed = (await A.get("/v1/services/forwards")).find((f) => f.job_id === j
 console.log(`  forward listed: port ${listed?.port}, ${listed?.connections} connections, last error ${listed?.last_error ?? "none"}`);
 check(listed?.port === fwd.port && listed.connections >= 8, "the forward is listed with its connection count");
 
+// A program that holds a connection open must not go on using the service after the close.
+const held = connect(fwd.port, "127.0.0.1");
+await new Promise((resolve) => held.once("connect", resolve));
+const cut = new Promise((resolve) => { held.once("close", () => resolve(true)); held.once("error", () => {}); setTimeout(() => resolve(false), 5000); });
+await sleep(1000);
 await A.del(`/v1/jobs/${job.id}/service/open`);
-// A new connection (fetch would reuse a kept-alive one, which finishes on its own).
+check(await cut, "closing the forward also cuts a connection that was open");
+// A new connection (fetch could reuse a kept-alive one).
 const refused = await new Promise((resolve) => {
   const c = connect(fwd.port, "127.0.0.1");
   c.once("connect", () => { c.destroy(); resolve(false); });

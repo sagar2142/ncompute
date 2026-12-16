@@ -109,6 +109,7 @@ message ImageOffer {
   string manifest_hash = 3;  // hex; empty while the holder is still exporting it
   uint64 size = 4;           // archive bytes
   bool preparing = 5;
+  string problem = 6;        // why this holder cannot give it now (shown to the asker's owner)
 }
 
 // Service jobs. The requester opens a stream on CHANNEL_TUNNEL and sends TunnelOpen; the

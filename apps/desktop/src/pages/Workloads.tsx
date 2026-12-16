@@ -1,11 +1,12 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Icon } from "../components/icons";
 import { RunMetricsPanel, TrialMetrics, useJobMetrics } from "../components/MetricsPanel";
-import { ModelStart, NotebookStart, ServiceCard } from "../components/ServicePanel";
-import { Button, Card, cx, Empty, inputClass, KV, Notice, Page, Tag, Toggle } from "../components/ui";
+import { NotebookStart, ServiceCard } from "../components/ServicePanel";
+import { TileGroup, type Tile } from "../components/Tiles";
+import { Button, Card, cx, Empty, inputClass, KV, Notice, Page, TableWrap, Toggle } from "../components/ui";
 import { WaitingExplainer, waitingHeadline } from "../components/WaitingExplainer";
 import { AgentError, api } from "../lib/api";
-import { explainReason } from "../lib/explain";
+import { copying, explainReason } from "../lib/explain";
 import { ago, bytes, duration, jobShortId } from "../lib/format";
 import { useJobAlertsSetting } from "../lib/jobAlerts";
 import { runtime as runtimeById, runtimeOf, type JobKind, type RuntimeId } from "../lib/jobRuntimes";
@@ -21,7 +22,7 @@ const TERMINAL: JobState[] = ["SUCCEEDED", "FAILED", "CANCELLED"];
 const ACTIVE: JobState[] = ["PENDING", "SCHEDULED", "RUNNING", "CHECKPOINTING", "MIGRATING"];
 
 type Draft = { kind?: JobKind; runtime?: RuntimeId; replay?: JobView | null; subset?: RerunSubset | null; dataset?: Dataset | null };
-type Pane = { kind: "start" } | { kind: "job"; id: string } | { kind: "recipe"; recipe: Recipe } | { kind: "service"; service: "notebook" | "model" };
+type Pane = { kind: "start" } | { kind: "job"; id: string } | { kind: "recipe"; recipe: Recipe } | { kind: "notebook" };
 
 /** Job state chip: always text; color only reinforces (status hues are reserved for outcomes). */
 export function JobChip({ state }: { state: JobState }) {
@@ -65,7 +66,7 @@ function StateIcon({ state, size = 13 }: { state: JobState; size?: number }) {
 function ProgressBar({ fraction, tone = "series" }: { fraction: number; tone?: "series" | "accent" }) {
   return (
     <div className="h-1 w-full overflow-hidden rounded-[2px] bg-surface-3" role="progressbar" aria-valuenow={Math.round(fraction * 100)} aria-valuemin={0} aria-valuemax={100}>
-      <div className={cx("h-full rounded-[2px] transition-[width] duration-500", tone === "accent" ? "bg-accent" : "bg-[var(--series)]")} style={{ width: `${Math.min(100, fraction * 100)}%` }} />
+      <div className={cx("h-full rounded-[2px]", tone === "accent" ? "bg-accent" : "bg-[var(--series)]")} style={{ width: `${Math.min(100, fraction * 100)}%` }} />
     </div>
   );
 }
@@ -99,10 +100,10 @@ export function Workloads({ go }: { go: (p: string) => void }) {
       }));
       return { ...context, entries, older: false };
     }
-  }, 2000, [room?.id, before]);
-  const local = usePoll(() => api.localTasks(), 3000);
+  }, 2500, [room?.id, before], "job history");
+  const local = usePoll(() => api.localTasks(), 3000, [], "tasks");
   const selected = pane.kind === "job" ? pane.id : null;
-  const detail = usePoll(() => selected ? api.job(selected) : Promise.resolve(null), 2000, [selected]);
+  const detail = usePoll(() => selected ? api.job(selected) : Promise.resolve(null), 2000, [selected], "job");
   const sel = detail.data && detail.data.id === selected && detail.data.room_id === room?.id ? detail.data : null;
   const history = jobs.data?.roomId === room?.id && jobs.data?.before === before ? jobs.data : null;
   const canSubmit = !!room && room.my_role !== "viewer";
@@ -127,27 +128,38 @@ export function Workloads({ go }: { go: (p: string) => void }) {
     setCursors([undefined]);
   };
 
+  // What was opened starts at its top, also when the list was scrolled down.
+  const opened = useRef<HTMLDivElement>(null);
+  const what = JSON.stringify(pane);
+  useEffect(() => {
+    const el = opened.current;
+    const view = el?.closest("main");
+    if (el && view && el.getBoundingClientRect().top < view.getBoundingClientRect().top) el.scrollIntoView({ block: "start" });
+  }, [what]);
+
   const empty = noGroupPage("Jobs", signedIn, rooms, go);
   if (empty) return empty;
 
   if (draft && room && canSubmit) {
     return (
-      <Page wide title={draft.subset ? `Rerun failed ${draft.subset.noun}s` : draft.replay ? "Rerun a job" : "New job"} subtitle={`Runs in ${room.name}, inside an isolated container, within each computer owner's limits.`}
+      <Page title={draft.subset ? `Rerun failed ${draft.subset.noun}s` : draft.replay ? "Rerun a job" : "New job"} subtitle={`Runs in ${room.name}, inside an isolated container, within each computer owner's limits.`}
         back={<button className="flex items-center gap-1.5 text-xs text-ink-2 hover:text-ink" onClick={() => setDraft(null)}><Icon.Back size={13} /> Jobs</button>}>
         <JobComposer key={`${room.id}/${draftKey}`} room={room} replay={draft.replay ?? null} subset={draft.subset} dataset={draft.dataset} initialKind={draft.kind} initialRuntime={draft.runtime}
-          onCancel={() => setDraft(null)} onSubmitted={openJob} onTrainingSubmitted={() => go("schedules")} />
+          onCancel={() => setDraft(null)} onSubmitted={openJob} onTrainingSubmitted={() => go("train")} />
       </Page>
     );
   }
 
   return (
-    <Page wide title="Jobs" subtitle={room ? `Code runs on the computers in ${room.name}, each job in an isolated container: no host files, no network unless allowed.` : undefined}
+    <Page title="Jobs" subtitle={room ? `Code runs on the computers in ${room.name}, each job in an isolated container: no host files, no network unless allowed.` : undefined}
       actions={<>
         <AlertsSwitch />
         <GroupPicker rooms={rooms} room={room} onChange={changeRoom} />
         {canSubmit && <Button variant="primary" onClick={() => startDraft({})}><Icon.Plus size={14} /> New job</Button>}
       </>}>
-      <div className="grid items-start gap-5 lg:grid-cols-[340px_minmax(0,1fr)]">
+      <div className="grid items-start gap-5 @min-[820px]:grid-cols-[minmax(280px,340px)_minmax(0,1fr)] @min-[1200px]:grid-cols-[380px_minmax(0,1fr)]">
+        {/* Side by side when there is room; on a narrow window what is open takes the place of the list. */}
+        <div className={cx("min-w-0 @min-[820px]:contents", pane.kind !== "start" && "hidden")}>
         <JobList
           title={room ? `Jobs in ${room.name}` : "Jobs"}
           entries={history?.entries ?? null}
@@ -158,10 +170,15 @@ export function Workloads({ go }: { go: (p: string) => void }) {
           older={history?.older ? () => setCursors(p => [...p, history.entries.at(-1)?.id]) : undefined}
           page={cursors.length}
         />
-        <div className="flex min-w-0 flex-col gap-5">
-          {pane.kind === "service" && room && canSubmit && (pane.service === "notebook"
-            ? <NotebookStart key={room.id} room={room} onStarted={openJob} onCancel={() => show({ kind: "start" })} />
-            : <ModelStart key={room.id} room={room} onStarted={openJob} onCancel={() => show({ kind: "start" })} />)}
+        </div>
+        {/* Its own container: what is open here reacts to the width of this pane. */}
+        <div ref={opened} className="@container flex min-w-0 scroll-mt-5 flex-col gap-5">
+          {pane.kind !== "start" && (
+            <button className="flex items-center gap-1.5 self-start text-xs text-ink-2 hover:text-ink @min-[820px]/page:hidden" onClick={() => { show({ kind: "start" }); setParent(null); }}>
+              <Icon.Back size={13} /> All jobs
+            </button>
+          )}
+          {pane.kind === "notebook" && room && canSubmit && <NotebookStart key={room.id} room={room} onStarted={openJob} onCancel={() => show({ kind: "start" })} />}
           {pane.kind === "recipe" && room && <JobRecipes key={`${room.id}/${pane.recipe}`} room={room} recipe={pane.recipe} onSubmitted={openJob} onCancel={() => show({ kind: "start" })} />}
           {pane.kind === "job" && (
             detail.error ? <Notice tone="error">{detail.error.message}</Notice>
@@ -178,10 +195,11 @@ export function Workloads({ go }: { go: (p: string) => void }) {
                 } : undefined}
                 deviceName={(id) => room?.devices.find((d) => d.id === id)?.name ?? "a computer that left the group"}
                 onStage={id => { setParent(sel.id); show({ kind: "job", id }); }}
+                onChat={canSubmit ? () => go(`chat/${sel.id}`) : undefined}
                 onOpen={id => { setParent(null); show({ kind: "job", id }); }} />
           )}
           {pane.kind === "start" && <StartGallery canSubmit={canSubmit} onDraft={startDraft} onRecipe={(recipe) => show({ kind: "recipe", recipe })} onDatasets={() => go("datasets")} onSchedules={() => go("schedules")}
-            onService={(service) => show({ kind: "service", service })} />}
+            onNotebook={() => show({ kind: "notebook" })} go={go} />}
           {pane.kind !== "job" && <LocalWork tasks={local.data ?? null} />}
         </div>
       </div>
@@ -209,7 +227,7 @@ function JobList({ title, entries, error, selected, onSelect, newer, older, page
   const f = FILTERS.find((x) => x.id === filter)!;
   const shown = (entries ?? []).filter((j) => f.match(j.state) && (!q || j.name.toLowerCase().includes(q) || j.id.startsWith(q) || j.submitter_email.toLowerCase().includes(q) || (j.device_name ?? "").toLowerCase().includes(q)));
   return (
-    <section className="panel flex min-h-0 flex-col lg:sticky lg:top-5 lg:h-[calc(100vh-150px)] lg:min-h-[480px]" aria-label={title}>
+    <section className="panel flex max-h-[460px] min-h-0 flex-col @min-[820px]:sticky @min-[820px]:max-h-none @min-[820px]:top-5 @min-[820px]:h-[calc(100vh-150px)] @min-[820px]:min-h-[480px]" aria-label={title}>
       <div className="flex flex-col gap-2.5 border-b border-line/40 p-3">
         <div className="relative">
           <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-3"><Icon.Search size={14} /></span>
@@ -236,21 +254,23 @@ function JobList({ title, entries, error, selected, onSelect, newer, older, page
             const on = selected === j.id;
             // Where it runs: a batch or sweep runs as its parts (counted on the right), and a job
             // that ended without a computer did not run.
-            const where = waiting ? waitingHeadline(j.waiting_reason!)
+            const getting = waiting ? copying(j.waiting_reason) : null;
+            const where = getting ? `copying ${getting.what} to ${j.device_name ?? "it"}, ${Math.round(getting.fraction * 100)}%`
+              : waiting ? waitingHeadline(j.waiting_reason!)
               : j.device_name ?? (j.partitions != null ? null : TERMINAL.includes(j.state) ? "did not run" : "not placed yet");
             return (
               <li key={j.id}>
                 <button type="button" onClick={() => onSelect(j.id)} aria-current={on ? "true" : undefined}
                   className={cx("w-full rounded-[6px] px-2.5 py-2 text-left transition-colors", on ? "bg-accent-soft" : "hover:bg-surface-2")}>
-                  <div className="flex items-center gap-2">
-                    <StateIcon state={j.state} />
-                    <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{j.name}</span>
-                    <span className="num shrink-0 text-[11px] text-ink-3">{ago(j.created_at)}</span>
+                  <div className="flex items-start gap-2">
+                    <span className="mt-[3px] inline-flex"><StateIcon state={j.state} /></span>
+                    <span className="line-clamp-2 min-w-0 flex-1 text-[13px] font-medium text-ink [overflow-wrap:anywhere]" title={j.name}>{j.name}</span>
                   </div>
                   <div className="mt-0.5 flex items-center gap-1.5 pl-[21px] text-[11px] text-ink-3">
                     <span className={cx(j.state === "FAILED" && "text-critical", j.state === "LOST" && "text-throttle")}>{stateLabel(j.state)}</span>
                     {where && <><span aria-hidden>·</span><span className="min-w-0 truncate">{where}</span></>}
-                    {j.partitions != null && <span className="num ml-auto shrink-0">{j.partitions} {j.plan_kind === "sweep" ? "trials" : j.plan_kind === "batch" ? "items" : "parts"}</span>}
+                    {j.partitions != null && <><span aria-hidden>·</span><span className="num shrink-0">{j.partitions} {j.plan_kind === "sweep" ? "trials" : j.plan_kind === "batch" ? "items" : "parts"}</span></>}
+                    <span className="num ml-auto shrink-0 pl-2">{ago(j.created_at)}</span>
                   </div>
                   {j.progress && !TERMINAL.includes(j.state) && <div className="mt-1.5 pl-[21px]"><ProgressBar fraction={j.progress.fraction} tone="accent" /></div>}
                 </button>
@@ -271,9 +291,9 @@ function JobList({ title, entries, error, selected, onSelect, newer, older, page
 
 // ------------------------------------------------------------------ start
 
-function StartGallery({ canSubmit, onDraft, onRecipe, onDatasets, onSchedules, onService }: {
+function StartGallery({ canSubmit, onDraft, onRecipe, onDatasets, onSchedules, onNotebook, go }: {
   canSubmit: boolean; onDraft: (d: Draft) => void; onRecipe: (r: Recipe) => void; onDatasets: () => void; onSchedules: () => void;
-  onService: (s: "notebook" | "model") => void;
+  onNotebook: () => void; go: (p: string) => void;
 }) {
   if (!canSubmit) {
     return (
@@ -287,20 +307,15 @@ function StartGallery({ canSubmit, onDraft, onRecipe, onDatasets, onSchedules, o
     { icon: RUNTIME_ICON.node(17), title: "JavaScript", text: "An ES module with Node's built-in modules.", tags: ["Node.js 26"], go: () => onDraft({ kind: "script", runtime: "node" }) },
     { icon: RUNTIME_ICON.bash(17), title: "Shell script", text: "Shell commands with coreutils, awk and python3.", tags: ["Bash 5.2"], go: () => onDraft({ kind: "script", runtime: "bash" }) },
   ];
-  const learn: Tile[] = [
-    { icon: RUNTIME_ICON.pytorch(17), title: "PyTorch on the CPU", text: "Train or run a model without a graphics card.", tags: ["PyTorch 2.5"], go: () => onDraft({ kind: "script", runtime: "pytorch" }) },
-    { icon: RUNTIME_ICON.cuda(17), title: "PyTorch on a GPU", text: "CUDA training with checkpoints that survive a move.", tags: ["CUDA 13"], go: () => onDraft({ kind: "script", runtime: "cuda" }) },
-    { icon: <Icon.Network size={17} />, title: "Multi-PC training", text: "One model trained on 2–8 GPU computers at once.", tags: ["CUDA 13"], go: () => onDraft({ kind: "training" }) },
-  ];
   const scale: Tile[] = [
     { icon: <Icon.Folder size={17} />, title: "Project folder", text: "Share a folder and run its entry script.", tags: ["Python", "Node.js"], go: () => onDraft({ kind: "project" }) },
     { icon: <Icon.Layers size={17} />, title: "Batch", text: "One run per file or CSV row, spread across computers.", tags: ["Any runtime"], go: () => onDraft({ kind: "batch" }) },
     { icon: <Icon.Grid size={17} />, title: "Parameter sweep", text: "One trial per combination of values; compare results.", tags: ["Any runtime"], go: () => onDraft({ kind: "sweep" }) },
   ];
   const serve: Tile[] = [
-    { icon: <Icon.Code size={17} />, title: "Notebook", text: "JupyterLab on a group computer, opened here.", tags: ["Python", "Jupyter"], go: () => onService("notebook") },
-    { icon: <Icon.Chip size={17} />, title: "Shared AI model", text: "A chat model the whole group can call.", tags: ["OpenAI API"], go: () => onService("model") },
+    { icon: <Icon.Code size={17} />, title: "Notebook", text: "JupyterLab on a group computer, opened here.", tags: ["Python", "Jupyter"], go: onNotebook },
     { icon: <Icon.Link size={17} />, title: "Web app or API", text: "A script that serves a port, opened here.", tags: ["Any runtime"], go: () => onDraft({ kind: "script", runtime: "python" }) },
+    { icon: <Icon.Sparkle size={17} />, title: "AI model or training", text: "Chat models for the group and PyTorch have their own pages.", tags: ["AI"], go: () => go("models") },
   ];
   const ready: Tile[] = [
     { icon: <Icon.Table size={17} />, title: RECIPES.csv.title, text: RECIPES.csv.description, tags: ["No code"], go: () => onRecipe("csv") },
@@ -315,7 +330,6 @@ function StartGallery({ canSubmit, onDraft, onRecipe, onDatasets, onSchedules, o
       </div>
       <div className="@container flex flex-col gap-5 p-5">
         <TileGroup label="Write code" tiles={code} />
-        <TileGroup label="Machine learning" tiles={learn} />
         <TileGroup label="Scale out" tiles={scale} />
         <TileGroup label="Keep running" tiles={serve} />
         <TileGroup label="Without code" tiles={ready} />
@@ -325,44 +339,20 @@ function StartGallery({ canSubmit, onDraft, onRecipe, onDatasets, onSchedules, o
   );
 }
 
-type Tile = { icon: ReactNode; title: string; text: string; tags: string[]; go: () => void };
-
-function TileGroup({ label, tiles }: { label: string; tiles: Tile[] }) {
-  return (
-    <div className="flex flex-col gap-2">
-      <h3 className="text-[11px] font-medium uppercase tracking-[0.06em] text-ink-3">{label}</h3>
-      {/* Three across once the pane is wide enough; every group has three, so rows stay full. */}
-      <div className="grid gap-2.5 @2xl:grid-cols-3">
-        {tiles.map((t) => (
-          <button key={t.title} type="button" onClick={t.go}
-            className="group flex min-w-0 items-start gap-3 rounded-[8px] bg-surface-2 p-3 text-left transition-colors hover:bg-surface-3">
-            <span className="flex size-9 shrink-0 items-center justify-center rounded-[6px] bg-surface text-ink-2 transition-colors group-hover:bg-accent group-hover:text-accent-fg">{t.icon}</span>
-            <span className="flex min-w-0 flex-1 flex-col self-stretch">
-              <span className="truncate text-[13px] font-semibold text-ink">{t.title}</span>
-              <span className="mt-0.5 block text-xs leading-relaxed text-ink-2">{t.text}</span>
-              <span className="mt-auto flex flex-wrap gap-1 pt-2">{t.tags.map((tag) => <Tag key={tag}>{tag}</Tag>)}</span>
-            </span>
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-}
-
 function LocalWork({ tasks }: { tasks: LocalTask[] | null }) {
   return (
     <Card title="Running on this computer" aside={<span className="num">{tasks?.length ?? 0} active</span>}>
       {!tasks?.length ? (
         <p className="text-xs text-ink-3">Nothing from the group is running here. Your sharing limits decide what may run.</p>
       ) : (
-        <ul className="grid gap-x-8 gap-y-3 xl:grid-cols-2">
+        <ul className="grid gap-x-8 gap-y-3 @min-[640px]:grid-cols-2">
           {tasks.map((t) => (
             <li key={t.job_id} className="flex flex-col gap-1.5">
               <div className="flex justify-between gap-3 text-[13px]">
                 <span className="truncate font-medium text-ink">{t.name}</span>
                 <span className="num shrink-0 text-xs text-ink-3">{t.progress ? `${Math.round(t.progress.fraction * 100)}% · ` : ""}{duration(t.running_for_s)}</span>
               </div>
-              <ProgressBar fraction={t.progress?.fraction ?? 0} tone="accent" />
+              {t.progress && <ProgressBar fraction={t.progress.fraction} tone="accent" />}
               <span className="truncate font-mono text-[11px] text-ink-3">{t.image} · {t.container_id?.slice(0, 12) ?? "starting"}</span>
             </li>
           ))}
@@ -376,10 +366,10 @@ function LocalWork({ tasks }: { tasks: LocalTask[] | null }) {
 
 type Tab = "overview" | "output" | "files" | "metrics" | "results" | "stages" | "placement";
 
-function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, onRerunFailed, onStage, onOpen, deviceName }: {
+function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, onRerunFailed, onStage, onOpen, onChat, deviceName }: {
   job: JobView; parent: string | null; onBackToParent: () => void; onClose: () => void;
   onChanged: () => void; onRerun?: () => void; onRerunFailed?: () => void; onStage: (id: string) => void;
-  onOpen: (id: string) => void; deviceName: (id: string) => string;
+  onOpen: (id: string) => void; onChat?: () => void; deviceName: (id: string) => string;
 }) {
   const [err, setErr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -404,6 +394,7 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
   const ran = job.started_at ? ((job.finished_at ? Date.parse(job.finished_at) : Date.now()) - Date.parse(job.started_at)) / 1000 : null;
   // A finished batch or sweep: how its items or trials ended, and the ones to run again.
   const counts = TERMINAL.includes(job.state) ? pieceCounts(job) : null;
+  const getting = copying(job.waiting_reason);
   const rerunFailed = counts && counts.failed > 0 && onRerunFailed && failedOnly(job) ? onRerunFailed : undefined;
   const only = job.spec.placement.only_devices ?? [];
 
@@ -416,10 +407,10 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
       <section className="panel min-w-0">
         <div className="flex flex-wrap items-start gap-4 px-5 pb-3 pt-4">
           <span className="flex size-10 shrink-0 items-center justify-center rounded-[8px] bg-surface-3 text-ink-2">{RUNTIME_ICON[rid](18)}</span>
-          <div className="min-w-0 flex-1">
+          <div className="min-w-[240px] flex-1">
             {parent && <button className="mb-1 flex items-center gap-1 text-[11px] text-ink-2 hover:text-ink" onClick={onBackToParent}><Icon.Back size={11} /> Back to the whole job</button>}
             <div className="flex flex-wrap items-center gap-2.5">
-              <h2 className="min-w-0 truncate text-[17px] font-semibold tracking-[-0.01em] text-ink">{job.name}</h2>
+              <h2 className="min-w-0 text-[17px] font-semibold tracking-[-0.01em] text-ink [overflow-wrap:anywhere]">{job.name}</h2>
               <JobChip state={job.state} />
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-ink-2">
@@ -429,7 +420,7 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
               <span aria-hidden>·</span><span>{ago(job.created_at)} by {job.submitter_email}</span>
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {rerunFailed && counts && <Button variant="primary" onClick={rerunFailed}><Icon.Refresh size={13} /> Rerun {pieces(counts.failed, counts.noun)}</Button>}
             {onRerun && <Button onClick={onRerun}><Icon.Refresh size={13} /> {rerunFailed ? "Rerun all" : "Rerun"}</Button>}
             {!TERMINAL.includes(job.state) && <Button variant="danger" title={job.spec.service ? "Stop without keeping its files" : undefined}
@@ -457,14 +448,23 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
       {err && <Notice tone="error">{err}</Notice>}
       {counts && counts.failed > 0 && (
         <Notice tone={counts.ok ? "warn" : "error"}>
-          {counts.ok} of {pieces(counts.total, counts.noun)} succeeded; {counts.failed} did not. Their results are kept; open {counts.noun === "trial" ? "Trials" : "Items"} to see why the others failed{rerunFailed ? `, then rerun only those ${counts.failed === 1 ? "one" : counts.failed}` : ""}.
+          {counts.ok} of {pieces(counts.total, counts.noun)} succeeded{counts.stopped ? `, ${counts.stopped} ${counts.stopped === 1 ? "was" : "were"} stopped early` : ""}; {counts.failed} did not. Their results are kept; open {counts.noun === "trial" ? "Trials" : "Items"} to see why the others failed{rerunFailed ? `, then rerun only those ${counts.failed === 1 ? "one" : counts.failed}` : ""}.
         </Notice>
       )}
-      {job.waiting_reason && !TERMINAL.includes(job.state) && <WaitingExplainer reason={job.waiting_reason} />}
+      {job.waiting_reason && !TERMINAL.includes(job.state) && (getting ? (
+        <section className="panel flex flex-col gap-2.5 p-5" aria-label="Copying files">
+          <div className="flex items-baseline justify-between gap-3 text-[13px]">
+            <h2 className="min-w-0 truncate font-semibold text-ink">Copying {getting.what} to {job.lease_holder_name ?? "the computer"}</h2>
+            <span className="num shrink-0 text-xs text-ink-2">{getting.amount}</span>
+          </div>
+          <ProgressBar fraction={getting.fraction} tone="accent" />
+          <p className="text-xs text-ink-3">From another computer of the group. The program starts when everything is there.</p>
+        </section>
+      ) : <WaitingExplainer reason={job.waiting_reason} />)}
 
       {tab === "overview" && (
-        <div className="grid items-stretch gap-5 xl:grid-cols-2">
-          {job.spec.service && <div className="xl:col-span-2"><ServiceCard job={job} onChanged={onChanged} /></div>}
+        <div className="grid items-stretch gap-5 @min-[640px]:grid-cols-2">
+          {job.spec.service && <div className="@min-[640px]:col-span-2"><ServiceCard job={job} onChanged={onChanged} onChat={onChat} /></div>}
           <Card title="Run">
             <KV rows={[
               ["Runtime", known ? `${rt.name} ${rt.version}` : job.spec.image],
@@ -484,15 +484,15 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
               : job.result != null ? <pre className="max-h-64 overflow-auto rounded-[6px] bg-surface-2 p-3 font-mono text-[11px] leading-5 text-ink">{JSON.stringify(job.result, null, 2)}</pre>
               : <p className="text-xs text-ink-3">{TERMINAL.includes(job.state) ? "This job reported no result." : "The result appears here when the job finishes."}</p>}
           </Card>
-          <div className="xl:col-span-2">
+          <div className="@min-[640px]:col-span-2">
             <Card title="Executions" pad={false}>
-              <table className="w-full text-xs">
+              <TableWrap><table className="w-full text-xs">
                 <thead className="text-left text-ink-2"><tr>
                   <th className="px-5 py-2 font-medium">Epoch</th><th className="px-5 py-2 font-medium">Computer</th><th className="px-5 py-2 font-medium">State</th>
                   <th className="px-5 py-2 text-right font-medium">Exit</th><th className="px-5 py-2 text-right font-medium">Time</th><th className="px-5 py-2 font-medium">Note</th>
                 </tr></thead>
                 <tbody>
-                  {job.executions.length === 0 && <tr><td colSpan={6} className="px-5 py-3 text-ink-3">Not started yet.</td></tr>}
+                  {job.executions.length === 0 && <tr><td colSpan={6} className="px-5 py-3 text-ink-3">{job.children?.length ? "Each part has its own runs." : TERMINAL.includes(job.state) ? "Did not run." : "Not started yet."}</td></tr>}
                   {job.executions.map((e) => (
                     <tr key={e.epoch} className="border-t border-line/60">
                       <td className="num px-5 py-2 text-ink">{e.epoch}</td>
@@ -504,13 +504,13 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </table></TableWrap>
             </Card>
           </div>
           {(!!job.after_steps?.length || !!job.next_steps?.length) && (
-            <div className="xl:col-span-2">
+            <div className="@min-[640px]:col-span-2">
               <Card title="Pipeline">
-                <div className="grid gap-4 text-xs sm:grid-cols-2">
+                <div className="grid gap-4 text-xs @min-[520px]:grid-cols-2">
                   <StepList title="Runs after" empty="Nothing: it is the first step." steps={job.after_steps ?? []} onOpen={onOpen} />
                   <StepList title="Then" empty="Nothing runs after it." steps={job.next_steps ?? []} onOpen={onOpen} />
                 </div>
@@ -518,7 +518,7 @@ function JobDetail({ job, parent, onBackToParent, onClose, onChanged, onRerun, o
             </div>
           )}
           {!!job.objects?.length && (
-            <div className="xl:col-span-2">
+            <div className="@min-[640px]:col-span-2">
               <Card title="Objects published">
                 <ul className="flex flex-col gap-1 text-xs">
                   {job.objects.map((o) => (

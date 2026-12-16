@@ -4,7 +4,7 @@ import { LineChart, type Point } from "../components/LineChart";
 import { Bar, Button, Card, Columns, cx, Empty, Grid, imageLabel, KV, Notice, Page, Stack, Stat, StatusBadge, TableWrap, Tag, td, th } from "../components/ui";
 import { api } from "../lib/api";
 import { ago, bytes, cores, pct, shortId, temp, watts } from "../lib/format";
-import { useAgent, usePoll } from "../lib/store";
+import { useAgent, usePoll, useTelemetry } from "../lib/store";
 import type { DeviceView, HealthState, Layers } from "../lib/types";
 
 // ------------------------------------------------------------------ history (this session)
@@ -97,7 +97,7 @@ function linkText(l: NonNullable<ReturnType<typeof linkTo>>): string {
 export function Devices({ go }: { go: (p: string) => void }) {
   const { status } = useAgent();
   const signedIn = !!status?.control_plane.signed_in_as;
-  const devices = usePoll(() => (signedIn ? api.devices() : Promise.resolve([] as DeviceView[])), 3000, [signedIn]);
+  const devices = usePoll(() => (signedIn ? api.devices() : Promise.resolve([] as DeviceView[])), 3000, [signedIn], "devices");
   const [selected, setSelectedState] = useState<string | null>(() => /^#devices\/([0-9a-f-]{36})/.exec(window.location.hash)?.[1] ?? null);
   const setSelected = (id: string | null) => {
     setSelectedState(id);
@@ -134,7 +134,7 @@ export function Devices({ go }: { go: (p: string) => void }) {
             <Stat label="Shared memory" icon={<Icon.Memory size={14} />} value={bytes(sharedMem)} sub="free for jobs now" />
             <Stat label="Graphics cards" icon={<Icon.Gpu size={14} />} value={gpus} sub={gpus === 1 ? "shared for GPU jobs" : "shared for GPU jobs"} />
           </Grid>
-          <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
+          <div className="grid grid-cols-1 gap-5 @min-[960px]:grid-cols-2">
             {sorted.map((d) => (
               <ComputerCard key={d.id} d={d} me={me} open={() => setSelected(d.id)} />
             ))}
@@ -160,7 +160,7 @@ function Head({ d, me }: { d: DeviceView; me: string | null | undefined }) {
           <span className="truncate text-[14px] font-semibold text-ink">{d.name}</span>
           {d.id === me && <Tag tone="accent">This computer</Tag>}
         </div>
-        <div className="mt-0.5 truncate text-xs text-ink-2">{[d.os, arch, owner(d)].filter(Boolean).join(" · ")}</div>
+        <div className="mt-0.5 text-xs text-ink-2 [overflow-wrap:anywhere]">{[d.os, arch, owner(d)].filter(Boolean).join(" · ")}</div>
       </div>
       <div className="shrink-0">{d.revoked ? <Tag tone="warn">Removed</Tag> : d.online ? <StatusBadge state={d.health} /> : <Tag>Offline · {ago(d.last_seen_at)}</Tag>}</div>
     </div>
@@ -169,11 +169,11 @@ function Head({ d, me }: { d: DeviceView; me: string | null | undefined }) {
 
 function Condition({ icon, label, value, bar, max = 100, tone = "series" }: { icon: ReactNode; label: string; value: ReactNode; bar: number | null; max?: number; tone?: "series" | "warn" | "critical" }) {
   return (
-    <div className="grid grid-cols-[18px_88px_minmax(0,1fr)] items-center gap-x-3 gap-y-1.5 sm:grid-cols-[18px_88px_minmax(0,1fr)_minmax(0,190px)]">
+    <div className="grid grid-cols-[18px_88px_minmax(0,1fr)] items-center gap-x-3 gap-y-1.5 @min-[520px]:grid-cols-[18px_88px_minmax(0,1fr)_minmax(0,190px)]">
       <span className="text-ink-3">{icon}</span>
       <span className="text-xs text-ink-2">{label}</span>
-      <Bar value={bar} max={max} tone={tone} />
-      <span className="num col-span-3 truncate text-right text-xs text-ink sm:col-span-1">{value}</span>
+      <Bar value={bar} max={max} tone={tone === "series" ? "accent" : tone} />
+      <span className="num col-span-3 truncate text-right text-xs text-ink @min-[520px]:col-span-1">{value}</span>
     </div>
   );
 }
@@ -192,7 +192,7 @@ function ComputerCard({ d, me, open }: { d: DeviceView; me: string | null | unde
     <section className="panel flex min-w-0 flex-col">
       <div className="border-b border-line px-5 py-4">
         <Head d={d} me={me} />
-        <div className="mt-3 truncate text-xs text-ink-3">
+        <div className="mt-3 text-xs text-ink-3">
           {[inv && plainCpu(inv.cpu.brand), inv && `${inv.cpu.logical_cores} threads`, inv && bytes(inv.memory.total_bytes), gi && plainGpu(gi.name), d.os].filter(Boolean).join(" · ")}
         </div>
       </div>
@@ -269,7 +269,7 @@ function subsystemValue(id: string, metric: number | null): string {
 function ComputerDetail({ d, me, back }: { d: DeviceView; me: string | null | undefined; back: () => void }) {
   const s = d.summary;
   const inv = d.inventory;
-  const { history } = useAgent();
+  const { history } = useTelemetry();
   // This computer: the agent's own last 15 minutes; others: what this app saw while open.
   const h: HistPoint[] =
     d.id === me && history.length > 1
@@ -315,7 +315,7 @@ function ComputerDetail({ d, me, back }: { d: DeviceView; me: string | null | un
       <Columns>
         <Stack>
           <Card title="Live conditions" aside={<span>{d.id === me ? "last 15 minutes" : "since this app opened"} · {h.length} readings</span>}>
-            <div className="grid grid-cols-1 gap-x-6 gap-y-5 md:grid-cols-2">
+            <div className="grid grid-cols-1 gap-x-6 gap-y-5 @min-[640px]:grid-cols-2">
               <Chart title="Processor load" points={series(h, "cpu")} unit="%" max={100} />
               <Chart title="Processor temperature" points={series(h, "cpuTemp")} unit="°C" thresholds={[{ value: 95, label: "hot", tone: "throttle" }]} />
               <Chart title="Memory in use" points={series(h, "mem")} unit="%" max={100} />
@@ -347,6 +347,7 @@ function ComputerDetail({ d, me, back }: { d: DeviceView; me: string | null | un
                       <td className={cx(td, "text-ink")}>{subsystemName(x.subsystem)}</td>
                       <td className={td}>
                         <StatusBadge state={x.state as HealthState} />
+                        {x.state !== "HEALTHY" && x.reason && <div className="mt-1 text-xs text-ink-2">{x.reason}</div>}
                       </td>
                       <td className={cx(td, "num text-right text-ink")}>{subsystemValue(x.subsystem, x.metric)}</td>
                       <td className={cx(td, "num text-right text-ink-2")}>{x.critical_c != null ? temp(x.critical_c) : "—"}</td>
@@ -490,7 +491,7 @@ function Share({ label, l, fmt, off }: { label: string; l: Layers; fmt: (v: numb
 function useDeviceNames(): Record<string, string> {
   const { status } = useAgent();
   const signedIn = !!status?.control_plane.signed_in_as;
-  const devices = usePoll(() => (signedIn ? api.devices() : Promise.resolve([] as DeviceView[])), 15000, [signedIn]);
+  const devices = usePoll(() => (signedIn ? api.devices() : Promise.resolve([] as DeviceView[])), 15000, [signedIn], "devices");
   const m: Record<string, string> = {};
   for (const d of devices.data ?? []) m[d.id] = d.name;
   return m;

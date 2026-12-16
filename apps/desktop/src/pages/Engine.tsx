@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Icon } from "../components/icons";
-import { Button, Card, KV, Modal, Notice, Page } from "../components/ui";
+import { Button, Card, Columns, KV, Meter, Modal, Notice, Page, Stack } from "../components/ui";
 import { AgentError, api, isDesktop, PYTORCH_CUDA_IMAGE } from "../lib/api";
 import { bytes } from "../lib/format";
 import { usePoll } from "../lib/store";
@@ -8,7 +8,7 @@ import { EngineChecklist, ImageList } from "./Onboarding";
 
 /** The Ncompute engine (ADR-0017): what it is, its state, its job environments. */
 export function Engine() {
-  const engine = usePoll(() => api.engine(), 2000);
+  const engine = usePoll(() => api.engine(), 2000, [], "engine");
   const e = engine.data;
   const [confirm, setConfirm] = useState(false);
   const [msg, setMsg] = useState<{ tone: "info" | "error"; text: string } | null>(null);
@@ -46,8 +46,8 @@ export function Engine() {
     >
       {msg && <Notice tone={msg.tone === "error" ? "error" : "info"}>{msg.text}</Notice>}
       {engine.error && <Notice tone="error">{engine.error.message}</Notice>}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.3fr_1fr]">
-        <div className="flex flex-col gap-4">
+      <Columns>
+        <Stack>
           <EngineChecklist engine={e} />
           <Card title="Job environments" aside={isDesktop && cuda && cuda.state !== "ready" ? <Button disabled={importing || !e?.available || cuda.state === "loading"} onClick={async () => {
             setImporting(true); setMsg(null);
@@ -68,8 +68,9 @@ export function Engine() {
               </p>
             )}
           </Card>
-        </div>
-        <div className="flex flex-col gap-4">
+          <StorageCard />
+        </Stack>
+        <Stack>
           <Card title="Details">
             <KV
               rows={[
@@ -97,8 +98,8 @@ export function Engine() {
               </Point>
             </ul>
           </Card>
-        </div>
-      </div>
+        </Stack>
+      </Columns>
       {confirm && (
         <Modal
           title="Remove the engine?"
@@ -125,6 +126,31 @@ export function Engine() {
         </Modal>
       )}
     </Page>
+  );
+}
+
+/** What the group's work keeps on this computer's disk, against the limit the owner set. */
+function StorageCard() {
+  const storage = usePoll(() => api.storage(), 30000, [], "storage");
+  const s = storage.data;
+  const packages = s?.environments_bytes ?? 0;
+  const used = (s?.usage_bytes ?? 0) + packages;
+  return (
+    <Card title="Disk used for the group" aside={s && !s.quota_bytes ? <span className="num">{bytes(used)}</span> : undefined}>
+      {storage.error ? <Notice tone="error">{storage.error.message}</Notice> : !s ? <p className="text-xs text-ink-3">Reading…</p> : (
+        <div className="flex flex-col gap-4">
+          {/* The limit covers both (the agent removes unpacked packages first). */}
+          {!!s.quota_bytes && <Meter value={used} max={s.quota_bytes} label="Of your limit" detail={`${bytes(used)} of ${bytes(s.quota_bytes)}`} tone={used > s.quota_bytes ? "warn" : "accent"} />}
+          <KV
+            rows={[
+              ["Files and checkpoints", bytes(s.usage_bytes)],
+              ...(s.environments_bytes !== undefined ? [["Packages for jobs", packages ? bytes(packages) : "none installed"] as [string, string]] : []),
+            ]}
+          />
+          <p className="text-[11px] text-ink-3">Packages no job used for a week are removed; at the limit, packages and then old files go first. Set the limit under Sharing.</p>
+        </div>
+      )}
+    </Card>
   );
 }
 

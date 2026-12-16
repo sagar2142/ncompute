@@ -211,6 +211,9 @@ pub struct SubsystemDigest {
     /// Effective critical threshold in °C, when thermal limits apply.
     pub critical_c: Option<f32>,
     pub seconds_to_critical: Option<f32>,
+    /// Why it is in this state, so the group can see it too.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 impl SubsystemDigest {
@@ -229,6 +232,7 @@ impl From<&SubsystemHealth> for SubsystemDigest {
             metric: h.metric,
             critical_c: h.limits.map(|l| l.critical_c),
             seconds_to_critical: h.seconds_to_critical,
+            reason: h.reasons.first().cloned(),
         }
     }
 }

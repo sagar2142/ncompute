@@ -121,6 +121,7 @@ async fn heartbeat(
                 metric: Some(metric),
                 critical_c: Some(105.0),
                 seconds_to_critical: None,
+                reason: None,
             }],
             cpu_perf_factor: perf,
             ..Default::default()
@@ -493,6 +494,7 @@ async fn heartbeat_mem(c: &Ctx, d: &Device, sharing: bool, mem: HealthState, sin
                 }),
                 critical_c: None,
                 seconds_to_critical: None,
+                reason: None,
             }],
             ..Default::default()
         },

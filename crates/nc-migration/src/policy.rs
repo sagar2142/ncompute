@@ -385,6 +385,7 @@ mod tests {
             metric: Some(80.0),
             critical_c: Some(95.0),
             seconds_to_critical: None,
+            reason: None,
         }
     }
 

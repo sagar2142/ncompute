@@ -93,8 +93,47 @@ async fn setup_config(
     let http = reqwest::Client::new();
 
     let s = register_account(&http, &base, "owner@example.com", "o").await;
+    let (device, device_token, dir) = enroll(&http, &base, &s.token, "worker", "x86_64").await;
+    let room: RoomView = http
+        .post(format!("{base}/v1/rooms"))
+        .bearer_auth(&s.token)
+        .json(&json!({ "name": "r" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    attach(&http, &base, &s.token, room.id, device).await;
+
+    let ctx = Ctx {
+        state: state.clone(),
+        http,
+        base,
+        user: s.token,
+        device,
+        device_token,
+        room: room.id,
+        job_workspaces: false,
+        dataset_streaming: false,
+        package_installs: false,
+        policy_version: 1,
+        _dir: dir,
+    };
+    heartbeat(&ctx).await;
+    ctx
+}
+
+/// Register a computer of `token`'s account and sign it in.
+async fn enroll(
+    http: &reqwest::Client,
+    base: &str,
+    token: &str,
+    name: &str,
+    arch: &str,
+) -> (nc_core::DeviceId, String, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let ident = nc_identity::DeviceIdentity::load_or_create(dir.path(), "worker").unwrap();
+    let ident = nc_identity::DeviceIdentity::load_or_create(dir.path(), name).unwrap();
     let inventory = {
         use nc_core::hardware::*;
         HardwareInventory {
@@ -104,7 +143,7 @@ async fn setup_config(
                 name: "t".into(),
                 version: None,
                 kernel: None,
-                arch: "x86_64".into(),
+                arch: arch.into(),
                 hostname: None,
             },
             cpu: CpuInfo {
@@ -126,9 +165,9 @@ async fn setup_config(
     };
     let reg: RegisterDeviceResponse = http
         .post(format!("{base}/v1/devices"))
-        .bearer_auth(&s.token)
+        .bearer_auth(token)
         .json(&RegisterDeviceRequest {
-            name: "worker".into(),
+            name: name.into(),
             cert_der_b64: B64.encode(ident.cert_der()),
             agent_version: "t".into(),
             inventory,
@@ -169,45 +208,48 @@ async fn setup_config(
         .json()
         .await
         .unwrap();
-    let room: RoomView = http
-        .post(format!("{base}/v1/rooms"))
-        .bearer_auth(&s.token)
-        .json(&json!({ "name": "r" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let _: RoomView = http
-        .post(format!("{base}/v1/rooms/{}/devices", room.id))
-        .bearer_auth(&s.token)
-        .json(&AttachDeviceRequest {
-            device_id: reg.device_id,
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    (reg.device_id, tok.token, dir)
+}
 
-    let ctx = Ctx {
-        state: state.clone(),
-        http,
-        base,
-        user: s.token,
-        device: reg.device_id,
-        device_token: tok.token,
-        room: room.id,
+async fn attach(
+    http: &reqwest::Client,
+    base: &str,
+    token: &str,
+    room: nc_core::RoomId,
+    device: nc_core::DeviceId,
+) {
+    let _: RoomView = http
+        .post(format!("{base}/v1/rooms/{}/devices", room))
+        .bearer_auth(token)
+        .json(&AttachDeviceRequest { device_id: device })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+}
+
+/// Another computer of the same person in the same group, seen through its own [`Ctx`].
+async fn second_computer(c: &Ctx, name: &str, arch: &str) -> Ctx {
+    let (device, device_token, dir) = enroll(&c.http, &c.base, &c.user, name, arch).await;
+    attach(&c.http, &c.base, &c.user, c.room, device).await;
+    let other = Ctx {
+        state: c.state.clone(),
+        http: c.http.clone(),
+        base: c.base.clone(),
+        user: c.user.clone(),
+        device,
+        device_token,
+        room: c.room,
         job_workspaces: false,
         dataset_streaming: false,
         package_installs: false,
         policy_version: 1,
         _dir: dir,
     };
-    heartbeat(&ctx).await;
-    ctx
+    heartbeat(&other).await;
+    other
 }
 
 async fn heartbeat(c: &Ctx) {
@@ -893,6 +935,100 @@ async fn retention_releases_old_and_finished_checkpoints() {
         r = heartbeat_with(&c, vec![]).await;
     }
     assert_eq!(retained(&r), Vec::<String>::new());
+    db.drop().await;
+}
+
+/// A shared model's copy is the object of its finished download job. Retention kept it only
+/// for the linger after the download (an hour by default), so it went under the model server
+/// still using it, and a start that had chosen it waited forever. It now stays while a job
+/// that takes it as an input is unfinished (then for the linger, 0 here).
+#[tokio::test]
+async fn retention_keeps_objects_that_unfinished_jobs_take_as_inputs() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let submit = |body: serde_json::Value| {
+        let c = &c;
+        async move {
+            let r = c
+                .http
+                .post(format!("{}/v1/rooms/{}/jobs", c.base, c.room))
+                .bearer_auth(&c.user)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200);
+            r.json::<JobView>().await.unwrap().id
+        }
+    };
+    let used = submit(job_spec("download")).await;
+    let unused = submit(job_spec("other-download")).await;
+    let mut body = job_spec("model-server");
+    body["spec"]["objects"] = json!([{ "scope": used, "name": "model" }]);
+    let server = submit(body).await;
+
+    // Both downloads finish and publish `model`; nothing takes the second one.
+    let object = |n: u8| uuid::Uuid::from_bytes([n; 16]);
+    let mut tx = db.pool.begin().await.unwrap();
+    for (n, producer) in [(1u8, used), (2, unused)] {
+        sqlx::query("UPDATE jobs SET state='SUCCEEDED', finished_at=now() WHERE id=$1")
+            .bind(producer.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO objects(id,scope_job,name,manifest_hash,size_bytes,producer_job,producer_epoch)
+                     VALUES($1,$2,'model',$3,1,$2,1)")
+            .bind(object(n))
+            .bind(producer.0)
+            .bind(vec![n; 32])
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let exists = |n: u8| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM objects WHERE id=$1")
+                .bind(object(n))
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                == 1
+        }
+    };
+    let gone = |n: u8| async move {
+        for _ in 0..100 {
+            if !exists(n).await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    };
+    assert!(
+        gone(2).await,
+        "an object nothing takes goes after the linger"
+    );
+    assert!(
+        exists(1).await,
+        "the model server has not finished: its input stays"
+    );
+
+    let r = c
+        .http
+        .post(format!("{}/v1/jobs/{server}/cancel", c.base))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "cancel: {}", r.status());
+    assert!(
+        gone(1).await,
+        "once the server finished, its input goes after the linger"
+    );
     db.drop().await;
 }
 
@@ -2307,6 +2443,33 @@ async fn packages_are_installed_once_per_group_and_mounted() {
     let other_index = with_packages("bad", "--index-url https://example.com/simple\npandas\n");
     assert_eq!(submit_as(&c, &user, &other_index).await.status(), 400);
 
+    // Before anything is submitted, the dry run says that nobody could install them.
+    let ask = |name: &'static str| {
+        let (c, user) = (&c, &user);
+        async move {
+            let v: serde_json::Value = c
+                .http
+                .post(format!("{}/v1/rooms/{}/jobs/estimate", c.base, c.room))
+                .bearer_auth(user)
+                .json(&with_packages(name, "tabulate==0.9.0\nidna\n"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(v["decision"]["chosen"].is_string(), "{v}");
+            v["packages_wait"].as_str().map(String::from)
+        }
+    };
+    let wait = ask("asked").await.unwrap_or_default();
+    assert!(
+        wait.starts_with("Waiting for its Python packages (tabulate, idna) to be installed: ")
+            && wait.contains("owner does not allow package installs"),
+        "{wait}"
+    );
+    assert!(install_jobs(&pool).await.is_empty());
+
     let first = submitted(
         &c,
         &user,
@@ -2401,6 +2564,20 @@ async fn packages_are_installed_once_per_group_and_mounted() {
         200
     );
 
+    // Installed: the dry run has nothing to say about them any more.
+    let v: serde_json::Value = c
+        .http
+        .post(format!("{}/v1/rooms/{}/jobs/estimate", c.base, c.room))
+        .bearer_auth(&user)
+        .json(&with_packages("asked", "tabulate==0.9.0\nidna\n"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(v["packages_wait"].is_null(), "{v}");
+
     // The same packages in another order and with comments: no second install.
     let second = submitted(
         &c,
@@ -2468,6 +2645,103 @@ async fn packages_are_installed_once_per_group_and_mounted() {
     // ...and the next submission tries again.
     submitted(&c, &user, &with_packages("fourth", "no-such-package-xyz\n")).await;
     assert_eq!(install_jobs(&pool).await.len(), 3);
+    db.drop().await;
+}
+
+async fn inputs_on(c: &Ctx, id: nc_core::JobId) -> Vec<ObjectView> {
+    c.http
+        .get(format!("{}/v1/jobs/{id}/inputs", c.base))
+        .bearer_auth(&c.device_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+/// Run the job installing packages that `c`'s computer was granted, publishing `env` as `tag`.
+async fn install_on(c: &Ctx, id: nc_core::JobId, tag: u8) {
+    assert_eq!(exec(c, id, 1, "start", json!({})).await, 200);
+    assert_eq!(publish(c, id, 1, "env", tag).await, 200);
+    assert_eq!(
+        exec(
+            c,
+            id,
+            1,
+            "complete",
+            done(json!({ "packages": ["idna"] }), 0)
+        )
+        .await,
+        200
+    );
+}
+
+/// Packages installed on an Intel or AMD computer do not run on an ARM one: each processor
+/// type in the group gets and uses its own copy (SIMULATED computers: only what they report).
+#[tokio::test]
+async fn computers_with_different_processors_never_share_packages() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let pool = db.pool.clone();
+    let mut pc = setup_with_scheduler(db.pool.clone(), false).await;
+    let mut pi = second_computer(&pc, "pi", "aarch64").await;
+    for c in [&mut pc, &mut pi] {
+        c.package_installs = true;
+        c.policy_version = 2;
+        heartbeat(c).await;
+    }
+    let only = |name: &str, on: &Ctx| {
+        let mut b = with_packages(name, "idna\n");
+        b["spec"]["placement"]["pin_device"] = json!(on.device);
+        b
+    };
+
+    // Needed on the ARM computer first: installed there, for it.
+    let first = submitted(&pc, &pc.user, &only("on-pi", &pi)).await;
+    let installs = install_jobs(&pool).await;
+    assert_eq!(installs.len(), 1);
+    let install = job(&pc, installs[0]).await;
+    assert_eq!(install.name, "Install Python packages (ARM): idna");
+    assert_eq!(install.spec.placement.arch.as_deref(), Some("aarch64"));
+    assert_eq!(install.lease_holder, Some(pi.device));
+    install_on(&pi, install.id, 0xa1).await;
+    place_until(&pi, &pool, &["on-pi"]).await;
+    let on_pi = inputs_on(&pi, first.id).await;
+    assert_eq!(on_pi.len(), 1);
+
+    // The same packages on the PC: not that copy. It gets its own.
+    let second = submitted(&pc, &pc.user, &only("on-pc", &pc)).await;
+    assert_ne!(job(&pc, second.id).await.lease_holder, Some(pc.device));
+    let installs = install_jobs(&pool).await;
+    assert_eq!(installs.len(), 2);
+    let install = job(&pc, installs[1]).await;
+    assert_eq!(install.name, "Install Python packages: idna");
+    assert_eq!(install.lease_holder, Some(pc.device));
+    install_on(&pc, install.id, 0xb2).await;
+    place_until(&pc, &pool, &["on-pc"]).await;
+    let on_pc = inputs_on(&pc, second.id).await;
+    assert_eq!(on_pc.len(), 1);
+    assert_ne!(on_pi[0].manifest_hash, on_pc[0].manifest_hash);
+    assert_eq!(on_pc[0].holders, [pc.device]);
+    // Each job shows the copy it used.
+    let env = |v: JobView| v.environment.expect("environment").id;
+    assert_ne!(
+        env(job(&pc, first.id).await),
+        env(job(&pc, second.id).await)
+    );
+
+    // Both have it: any computer takes the next job, and nothing is installed again.
+    submitted(&pc, &pc.user, &with_packages("anywhere", "idna\n")).await;
+    placement_pass(&pc.state).await;
+    let placed = [
+        granted_names(&pool, pc.device).await,
+        granted_names(&pool, pi.device).await,
+    ]
+    .concat();
+    assert!(placed.contains(&"anywhere".to_string()), "{placed:?}");
+    assert_eq!(install_jobs(&pool).await.len(), 2);
     db.drop().await;
 }
 
@@ -2750,6 +3024,49 @@ async fn sweeps_record_metrics_and_stop_trials_that_fall_behind() {
     db.drop().await;
 }
 
+#[tokio::test]
+async fn a_computer_says_what_it_does_before_the_program_starts() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let job: JobView = submit_as(&c, &c.user, &job_spec("model"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    wait_holder(&c, job.id).await;
+    let said = |preparing: serde_json::Value| {
+        let c = &c;
+        async move {
+            let r = c
+                .http
+                .post(format!("{}/v1/executions/{}/1/renew", c.base, job.id))
+                .bearer_auth(&c.device_token)
+                .json(&json!({ "progress": null, "preparing": preparing }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200);
+            let v: JobView = c
+                .http
+                .get(format!("{}/v1/jobs/{}", c.base, job.id))
+                .bearer_auth(&c.user)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            v.waiting_reason
+        }
+    };
+    let copying = "Copying model: 1.2 GB of 3.1 GB (38%)";
+    assert_eq!(said(json!(copying)).await.as_deref(), Some(copying));
+    assert_eq!(said(json!(null)).await, None, "gone once the program runs");
+    db.drop().await;
+}
+
 /// A device row for `account`, in the test room unless `in_room` is false.
 async fn fake_device(
     c: &Ctx,
@@ -2982,5 +3299,203 @@ async fn services_admit_only_allowed_devices_and_stop_keeping_their_files() {
         .unwrap();
     let v = wait_group(&c, model.id, |v| v.state.is_terminal()).await;
     assert_eq!(v.state, nc_core::job::JobState::Cancelled);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn the_groups_models_are_listed_kept_for_days_and_removed() {
+    use nc_api::control::GroupModels;
+    use nc_core::job::JobState;
+    let Some(db) = TestDb::new("models").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let member = add_member(&c, &db.pool, "member@example.com").await;
+    let models = |token: String| {
+        let c = &c;
+        async move {
+            c.http
+                .get(format!("{}/v1/rooms/{}/models", c.base, c.room))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .json::<GroupModels>()
+                .await
+                .unwrap()
+        }
+    };
+    let remove = |token: String, id: nc_core::JobId| {
+        let c = &c;
+        async move {
+            c.http
+                .delete(format!("{}/v1/rooms/{}/models/{id}", c.base, c.room))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    // As the app submits it: the download, then the server that takes its object.
+    let download = submitted(&c, &c.user, &job_spec("Model download: acme/chat")).await;
+    let mut body = job_spec("Model: acme/chat");
+    body["spec"]["service"] = json!({ "port": 8000, "share": "group" });
+    body["spec"]["objects"] = json!([{ "scope": download.id, "name": "model" }]);
+    let server = submitted(&c, &c.user, &body).await;
+    let mut body = job_spec("Model: acme/private");
+    body["spec"]["service"] = json!({ "port": 8000 });
+    body["spec"]["resources"]["cpu_millicores"] = json!(64_000);
+    let private = submitted(&c, &c.user, &body).await;
+    // Not models: an ordinary job with such a name, and another service.
+    submitted(&c, &c.user, &job_spec("Model: not a service")).await;
+
+    // The Train page's list: PyTorch jobs, without services and package installs.
+    let mut train = job_spec("train");
+    train["spec"]["image"] = json!("ncompute/worker-pytorch:2.5-cpu");
+    submitted(&c, &c.user, &train).await;
+    let mut install = train.clone();
+    install["spec"]["estimate"]["class"] = json!("install");
+    submitted(&c, &c.user, &install).await;
+    train["spec"]["service"] = json!({ "port": 8000 });
+    submitted(&c, &c.user, &train).await;
+    let history = |query: &'static str| {
+        let c = &c;
+        async move {
+            c.http
+                .get(format!("{}/v1/rooms/{}/job-history{query}", c.base, c.room))
+                .bearer_auth(&c.user)
+                .send()
+                .await
+                .unwrap()
+                .json::<Vec<nc_api::control::JobHistoryItem>>()
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(history("").await.len(), 7);
+    let found = history("?pytorch=true").await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].image.as_deref(),
+        Some("ncompute/worker-pytorch:2.5-cpu")
+    );
+
+    let m = models(c.user.clone()).await;
+    assert_eq!(
+        m.servers
+            .iter()
+            .map(|s| s.model.as_str())
+            .collect::<Vec<_>>(),
+        ["acme/private", "acme/chat"]
+    );
+    let s = &m.servers[1];
+    assert!(s.mine && s.can_use && s.can_stop);
+    assert_eq!(s.id, server.id);
+    assert_eq!(s.download.as_ref().map(|d| d.id), Some(download.id));
+    assert!(m.copies.is_empty(), "nothing downloaded yet");
+    // A member sees what is shared, and can use it but not stop it.
+    let m = models(member.clone()).await;
+    assert_eq!(m.servers.len(), 1);
+    assert!(!m.servers[0].mine && m.servers[0].can_use && !m.servers[0].can_stop);
+
+    // Downloaded: the group holds a copy, in use by the waiting server.
+    sqlx::query(
+        "UPDATE jobs SET state='SUCCEEDED', finished_at=now(), result='{\"revision\":\"abc\",\"bytes\":7}' WHERE id=$1",
+    )
+    .bind(download.id.0)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let object = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO objects(id,scope_job,name,manifest_hash,size_bytes,producer_job,producer_epoch)
+         VALUES($1,$2,'model',$3,7,$2,1)",
+    )
+    .bind(object)
+    .bind(download.id.0)
+    .bind(vec![7u8; 32])
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO object_replicas(object_id,device_id,manifest_hash) VALUES($1,$2,$3)")
+        .bind(object)
+        .bind(c.device.0)
+        .bind(vec![7u8; 32])
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let m = models(c.user.clone()).await;
+    assert_eq!(m.copies.len(), 1);
+    let copy = &m.copies[0];
+    assert_eq!(
+        (
+            copy.model.as_str(),
+            copy.revision.as_deref(),
+            copy.size_bytes
+        ),
+        ("acme/chat", Some("abc"), 7)
+    );
+    assert_eq!(copy.computers.len(), 1);
+    assert!(copy.in_use && copy.kept_until.is_none() && copy.can_remove);
+    assert_eq!(remove(c.user.clone(), download.id).await, 409, "in use");
+
+    // The server failed: shown with its reason, until it is started again.
+    for (id, state) in [(server.id, "FAILED"), (private.id, "CANCELLED")] {
+        sqlx::query(
+            "UPDATE jobs SET state=$2, error='out of memory', finished_at=now(), lease_holder=NULL, lease_expires_at=NULL WHERE id=$1",
+        )
+        .bind(id.0)
+        .bind(state)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let m = models(c.user.clone()).await;
+    assert_eq!(m.servers.len(), 1);
+    assert_eq!(m.servers[0].state, JobState::Failed);
+    assert_eq!(m.servers[0].error.as_deref(), Some("out of memory"));
+    assert!(m.copies[0].kept_until.is_some() && !m.copies[0].in_use);
+
+    // Kept although nothing uses it (these tests keep other objects for no time at all).
+    let exists = || async {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM objects WHERE id=$1)")
+            .bind(object)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(exists().await);
+    assert_eq!(remove(member, download.id).await, 403);
+    assert_eq!(remove(c.user.clone(), server.id).await, 404);
+    assert_eq!(remove(c.user.clone(), download.id).await, 200);
+    assert!(!exists().await);
+    assert!(models(c.user.clone()).await.copies.is_empty());
+
+    // Unused for longer than that, a copy goes by itself.
+    sqlx::query(
+        "INSERT INTO objects(id,scope_job,name,manifest_hash,size_bytes,producer_job,producer_epoch)
+         VALUES($1,$2,'model',$3,7,$2,1)",
+    )
+    .bind(object)
+    .bind(download.id.0)
+    .bind(vec![7u8; 32])
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE jobs SET finished_at = now() - interval '8 days' WHERE id = ANY($1)")
+        .bind(vec![download.id.0, server.id.0])
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if !exists().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!exists().await, "released after a week without use");
     db.drop().await;
 }

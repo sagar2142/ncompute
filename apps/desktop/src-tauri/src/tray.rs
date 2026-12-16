@@ -3,6 +3,7 @@
 use crate::{Http, UiError, agent_data_dir, agent_request};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     AppHandle, Emitter, Manager, Window, WindowEvent,
     menu::{Menu, MenuItem},
@@ -49,13 +50,31 @@ pub fn tray_preference(app: AppHandle, enabled: Option<bool>) -> Result<bool, Ui
     Ok(*keep)
 }
 
+/// Tell the page whether it can be seen, when that changes. WebView2 calls a minimized window,
+/// or one hidden in the tray, "visible", and the app would keep drawing and asking at full speed.
+fn report_visible(window: &Window, shown: bool) {
+    static SHOWN: AtomicBool = AtomicBool::new(true);
+    if SHOWN.swap(shown, Ordering::Relaxed) != shown {
+        let _ = window.emit("window-visible", shown);
+    }
+}
+
 pub fn window_event(window: &Window, event: &WindowEvent) {
+    if window.label() == "main"
+        && matches!(event, WindowEvent::Resized(_) | WindowEvent::Focused(_))
+    {
+        report_visible(
+            window,
+            window.is_visible().unwrap_or(true) && !window.is_minimized().unwrap_or(false),
+        );
+    }
     if let WindowEvent::CloseRequested { api, .. } = event
         && window.label() == "main"
         && window.app_handle().tray_by_id(ID).is_some()
         && *window.state::<Preferences>().0.lock()
         && window.hide().is_ok()
     {
+        report_visible(window, false);
         api.prevent_close();
     }
 }

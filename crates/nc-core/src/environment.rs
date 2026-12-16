@@ -18,8 +18,13 @@ pub const MAX_PACKAGES: usize = 200;
 /// Where an environment is mounted under `/nc/in`, by kind.
 pub const PYTHON_MOUNT: &str = "env";
 pub const NODE_MOUNT: &str = "node_modules";
-/// The object an installing job publishes.
+/// The object an installing job publishes: one archive, [`ENV_ARCHIVE`].
 pub const ENV_OBJECT: &str = "env";
+/// The installed packages as one file (ADR-0033): thousands of small files are slow to copy
+/// between computers and through the engine's folder share.
+pub const ENV_ARCHIVE: &str = "env.tar";
+/// Part of an environment's key: environments in another format are installed again.
+pub const ENV_FORMAT: &str = "tar-1";
 /// The only hosts an installing job may reach when its computer allows package installs
 /// but not general network access.
 pub const PYTHON_REGISTRY_HOSTS: [&str; 2] = ["pypi.org", "files.pythonhosted.org"];

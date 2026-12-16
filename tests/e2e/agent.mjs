@@ -60,7 +60,12 @@ function remoteDevice(via, name) {
       if (p === "/v1/sharing") return {};
       if (p === "/v1/telemetry/latest") {
         const d = (await via.get("/v1/devices")).find((x) => x.name === name);
-        return { health: { overall: d?.online ? d.health ?? "UNAVAILABLE" : "UNAVAILABLE" } };
+        return {
+          health: {
+            overall: d?.online ? d.health ?? "UNAVAILABLE" : "UNAVAILABLE",
+            admission: d?.summary?.admission ?? null,
+          },
+        };
       }
       return local(p);
     },
@@ -72,9 +77,24 @@ function remoteDevice(via, name) {
   };
 }
 
+/**
+ * B may be listed twice on a group that lives longer than one test: a laptop that was set up
+ * again is a new device, and its old entry stays, offline. Scenarios find B by name, so they
+ * see only the entry that is online.
+ */
+function withoutOldB(json) {
+  const current = (list) => {
+    const online = list.some((d) => d?.name === B_NAME && d.online);
+    return online ? list.filter((d) => d?.name !== B_NAME || d.online) : list;
+  };
+  const room = (r) => (Array.isArray(r?.devices) ? { ...r, devices: current(r.devices) } : r);
+  if (!Array.isArray(json)) return room(json);
+  return current(json).map(room);
+}
+
 export function agent(dir) {
   if (B_REMOTE && dir === B_DIR) return remoteDevice(agent(A_DIR), B_NAME);
-  const call = async (method, path, body) => {
+  const call = async (method, path, body, retries = 3) => {
     const ep = JSON.parse(readFileSync(join(dir, "agent.json"), "utf8"));
     const send = () => fetch(`http://127.0.0.1:${ep.port}${path}`, {
       method,
@@ -84,17 +104,19 @@ export function agent(dir) {
     let r = await send();
     // A busy test machine can stall the control plane for a few seconds (the agent answers 502):
     // reading again is harmless, so a GET tries up to three more times.
-    for (let i = 0; method === "GET" && (r.status === 502 || r.status === 503) && i < 3; i++) {
+    for (let i = 0; method === "GET" && (r.status === 502 || r.status === 503) && i < retries; i++) {
       await sleep(2000);
       r = await send();
     }
     const text = await r.text();
     const json = text ? JSON.parse(text) : null;
     if (!r.ok) throw new Error(`${method} ${path} → ${r.status} ${text}`);
-    return json;
+    return B_REMOTE && method === "GET" ? withoutOldB(json) : json;
   };
   return {
     get: (p) => call("GET", p),
+    // One try, no retry on 502: for asking whether the control plane is down right now.
+    probe: (p) => call("GET", p, undefined, 0),
     post: (p, b) => call("POST", p, p === OVERRIDE && STEADY ? { ...STEADY, ...b } : b ?? {}),
     put: (p, b) => call("PUT", p, b),
     del: (p) => (p === OVERRIDE && STEADY ? call("POST", p, STEADY) : call("DELETE", p)),
@@ -115,8 +137,9 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export async function waitSchedulable(api, name = "device", timeoutMs = 120000) {
   const t0 = Date.now();
   for (;;) {
-    const h = (await api.get("/v1/telemetry/latest")).health.overall;
-    if (h === "HEALTHY" || h === "WARM") return;
+    const { overall: h, admission } = (await api.get("/v1/telemetry/latest")).health;
+    // A graphics card that takes no work (`blocked_gpus`) does not keep CPU work away.
+    if (h === "HEALTHY" || h === "WARM" || admission?.allow_new_work) return;
     if (Date.now() - t0 > timeoutMs) throw new Error(`${name} stayed ${h}`);
     await sleep(1000);
   }
@@ -142,7 +165,8 @@ export async function shareForTest(api, cores = 4, gib = 4) {
     enabled: true,
     cpu: { max_cores: await sharedCores(api, cores), max_utilization_pct: 100 },
     memory: { max_bytes: gib * 2 ** 30 },
-    storage: { max_bytes: 2 * 2 ** 30 },
+    // Never less than it has: a group in use keeps models and job environments there.
+    storage: { max_bytes: Math.max(p.storage?.max_bytes ?? 0, 2 * 2 ** 30) },
     power: { allow_on_battery: true, min_battery_pct: 40 },
   });
 }
@@ -190,12 +214,12 @@ export async function follow(api, jobId, { timeoutMs = 180000, onTick } = {}) {
 /**
  * Start a test agent as scripts/e2e-up.* do: the debug build (NC_E2E_AGENT_BIN), fault
  * injection on, its log in logs/<name>.log. Resolves with its pid once its local API answers
- * (with the steady reading applied, see STEADY).
+ * (with the steady reading applied, see STEADY). `more`: further arguments.
  */
-export async function startAgent({ dir, name, apiPort, quicPort, timeoutMs = 60000 }) {
+export async function startAgent({ dir, name, apiPort, quicPort, timeoutMs = 60000, more = [] }) {
   const bin = process.env.NC_E2E_AGENT_BIN ?? join(REPO, "target", "debug", WINDOWS ? "nc-agent.exe" : "nc-agent");
   const fd = openSync(join(E2E_ROOT, "logs", `${name}.log`), "a");
-  const args = ["--data-dir", dir, "--api-port", String(apiPort), "--quic-bind", `127.0.0.1:${quicPort}`, "--device-name", name, "--enable-fault-injection"];
+  const args = ["--data-dir", dir, "--api-port", String(apiPort), "--quic-bind", `127.0.0.1:${quicPort}`, "--device-name", name, "--enable-fault-injection", ...more];
   const child = spawn(bin, args, {
     detached: true,
     stdio: ["ignore", fd, fd],
@@ -301,12 +325,16 @@ export const controlPlane = {
       // not running
     }
   },
-  /** Wait until `api` (a local agent) can no longer reach the control plane: it really stopped. */
+  /**
+   * Wait until `api` (a local agent) can no longer reach the control plane: it really stopped.
+   * One try per read (`probe`): get() reads a 502 three more times, 2 s apart, and on Windows
+   * each refused connect takes another ~2 s, so a "5 s" outage lasted ~20 s and leases expired.
+   */
   async waitDown(api, timeoutMs = 10000) {
     const t0 = Date.now();
     for (;;) {
       try {
-        await api.get("/v1/rooms");
+        await (api.probe ?? api.get)("/v1/rooms");
       } catch {
         return;
       }
@@ -327,7 +355,7 @@ export const controlPlane = {
   async waitUp(api) {
     for (;;) {
       try {
-        await api.get("/v1/rooms");
+        await (api.probe ?? api.get)("/v1/rooms");
         return;
       } catch {
         await sleep(300);

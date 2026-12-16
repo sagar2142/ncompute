@@ -26,6 +26,12 @@ owner asked to remove the sign-in.
 - The group host accepts accounts in the device-account domain again. Email/password accounts
   still exist on the host (the host's own account, scripts, tests); the app no longer offers
   them. Account copies to MongoDB (ADR-0021) carry the name and the device-account address.
+- *Added 2026-12-15:* when the password is not on the computer or no longer right, the agent signs
+  in with the computer's key: a device token (challenge signed by the key) gets a session at
+  `POST /v1/devices/auth/session`, for accounts in the device-account domain only. A computer
+  that joined before this decision had kept no password; after its session expired, the join code
+  made a second account, and the host refused to register the same key to it. Found on the first
+  two-PC test of 0.6.0-preview.1.
 - The account server switch (ADR-0022) can enable an optional Ncompute sign-in from Settings.
   Local groups continue to use join codes and per-device accounts.
 

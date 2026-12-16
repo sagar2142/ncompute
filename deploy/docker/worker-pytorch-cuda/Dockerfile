@@ -23,6 +23,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # ~2.5 GB of CUDA wheels: be patient with slow or flaky links.
 RUN pip install --timeout 120 --retries 10 "torch==${TORCH_VERSION}+${TORCH_WHEEL}" "numpy==2.1.3" \
       --index-url "https://download.pytorch.org/whl/${TORCH_WHEEL}" --extra-index-url https://pypi.org/simple
+# PyTorch 2.14 sends some eager CUDA ops (the bmm outer product in rotary embeddings, used by
+# most chat models) to Triton kernels it compiles on first use. The sandbox cannot: the root is
+# read-only (Triton's cache is in $HOME, /nonexistent), /tmp is noexec and there is no C
+# compiler, so generation failed with "Read-only file system: '/nonexistent'". Use PyTorch's
+# built-in kernels instead. (Set after the install, so changing it keeps that layer cached.)
+ENV TORCH_DISABLE_NATIVE_JIT=1
 # The SDK is pure Python with no dependencies: copied in directly, so rebuilding after an SDK
 # change needs no network (no build backend to download).
 COPY python/ncompute-sdk/src/ncompute /usr/local/lib/python3.12/site-packages/ncompute

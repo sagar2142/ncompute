@@ -1,37 +1,84 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from "react";
 import { BrandMark } from "./components/BrandMark";
 import { Icon } from "./components/icons";
-import { Avatar, Button, cx, Dot, Menu, MenuItem, Modal, Notice, StatusBadge, Toggle } from "./components/ui";
+import { Avatar, Button, cx, Dot, Menu, MenuItem, Modal, Notice, pageWidth, StatusBadge, Toggle } from "./components/ui";
 import { api } from "./lib/api";
 import { useJobAlerts } from "./lib/jobAlerts";
-import { AgentProvider, useAgent, usePoll } from "./lib/store";
+import { AgentProvider, useAgent, usePoll, useTelemetry } from "./lib/store";
 import { SidebarUpdate, UpdateDot, UpdateMemo, WhatsNew } from "./components/UpdateNotice";
 import { useTrayFeedback } from "./components/Tray";
 import { UpdateProvider, useUpdates, type UpdateInfo } from "./lib/updates";
-import { About, UpdateDialog } from "./pages/About";
-import { Account } from "./pages/Account";
 import { HostGroupScreen, JoinInviteDialog, ReconnectScreen, useAccountName } from "./pages/Auth";
-import { Dashboard } from "./pages/Dashboard";
-import { Devices } from "./pages/Devices";
-import { Engine } from "./pages/Engine";
-import { Hardware } from "./pages/Hardware";
 import { Home } from "./pages/Home";
-import { Migration } from "./pages/Migration";
-import { Onboarding, type Step } from "./pages/Onboarding";
+import type { Step } from "./pages/Onboarding";
 import { useInviteLink } from "./lib/inviteLinks";
-import { Performance } from "./pages/Performance";
-import { Rooms } from "./pages/Rooms";
-import { Security } from "./pages/Security";
-import { Sharing } from "./pages/Sharing";
-import { Workloads } from "./pages/Workloads";
-import { Datasets, SchedulesPage } from "./pages/JobsTabs";
 
-type PageId = "home" | "hardware" | "sharing" | "engine" | "rooms" | "devices" | "capacity" | "workloads" | "datasets" | "schedules" | "migration" | "performance" | "account" | "security" | "about";
+/*
+ * Pages load when they are needed, so the window opens with only Home's code; the rest follows
+ * in idle time, and opening a page never waits for it.
+ */
+const later = {
+  about: () => import("./pages/About"),
+  aiChat: () => import("./pages/AiChat"),
+  aiModels: () => import("./pages/AiModels"),
+  aiTrain: () => import("./pages/AiTrain"),
+  account: () => import("./pages/Account"),
+  dashboard: () => import("./pages/Dashboard"),
+  devices: () => import("./pages/Devices"),
+  engine: () => import("./pages/Engine"),
+  hardware: () => import("./pages/Hardware"),
+  jobs: () => import("./pages/Workloads"),
+  jobsTabs: () => import("./pages/JobsTabs"),
+  migration: () => import("./pages/Migration"),
+  onboarding: () => import("./pages/Onboarding"),
+  performance: () => import("./pages/Performance"),
+  rooms: () => import("./pages/Rooms"),
+  security: () => import("./pages/Security"),
+  sharing: () => import("./pages/Sharing"),
+};
+const About = lazy(() => later.about().then((m) => ({ default: m.About })));
+const UpdateDialog = lazy(() => later.about().then((m) => ({ default: m.UpdateDialog })));
+const AiChat = lazy(() => later.aiChat().then((m) => ({ default: m.AiChat })));
+const AiModels = lazy(() => later.aiModels().then((m) => ({ default: m.AiModels })));
+const AiTrain = lazy(() => later.aiTrain().then((m) => ({ default: m.AiTrain })));
+const Account = lazy(() => later.account().then((m) => ({ default: m.Account })));
+const Dashboard = lazy(() => later.dashboard().then((m) => ({ default: m.Dashboard })));
+const Devices = lazy(() => later.devices().then((m) => ({ default: m.Devices })));
+const Engine = lazy(() => later.engine().then((m) => ({ default: m.Engine })));
+const Hardware = lazy(() => later.hardware().then((m) => ({ default: m.Hardware })));
+const Workloads = lazy(() => later.jobs().then((m) => ({ default: m.Workloads })));
+const Datasets = lazy(() => later.jobsTabs().then((m) => ({ default: m.Datasets })));
+const SchedulesPage = lazy(() => later.jobsTabs().then((m) => ({ default: m.SchedulesPage })));
+const Migration = lazy(() => later.migration().then((m) => ({ default: m.Migration })));
+const Onboarding = lazy(() => later.onboarding().then((m) => ({ default: m.Onboarding })));
+const Performance = lazy(() => later.performance().then((m) => ({ default: m.Performance })));
+const Rooms = lazy(() => later.rooms().then((m) => ({ default: m.Rooms })));
+const Security = lazy(() => later.security().then((m) => ({ default: m.Security })));
+const Sharing = lazy(() => later.sharing().then((m) => ({ default: m.Sharing })));
 
-type SectionId = "home" | "run" | "group" | "pc" | "settings";
+/** Load the pages one after another while nothing else needs the processor. */
+function useIdlePages() {
+  useEffect(() => {
+    const rest = Object.values(later);
+    let task = 0;
+    const next = () => {
+      const load = rest.shift();
+      if (load) void load().catch(() => undefined).then(() => (task = requestIdleCallback(next, { timeout: 4000 })));
+    };
+    task = requestIdleCallback(next, { timeout: 4000 });
+    return () => {
+      rest.length = 0;
+      cancelIdleCallback(task);
+    };
+  }, []);
+}
+
+type PageId = "home" | "hardware" | "sharing" | "engine" | "rooms" | "devices" | "capacity" | "workloads" | "datasets" | "schedules" | "migration" | "chat" | "models" | "train" | "performance" | "account" | "security" | "about";
+
+type SectionId = "home" | "run" | "ai" | "group" | "pc" | "settings";
 
 /**
- * Task-first navigation (ADR-0010, update 2026-12-02): five sections in the sidebar, each with its pages as tabs.
+ * Task-first navigation (ADR-0010, updates 2026-12-02 and 2026-12-15): six sections in the sidebar, each with its pages as tabs.
  * Page ids stay the routing unit, so `go("devices/<id>")` and stored hashes keep working.
  */
 const SECTIONS: { id: SectionId; label: string; hint: string; icon: (size: number) => ReactNode; pages: { id: PageId; label: string }[] }[] = [
@@ -39,6 +86,10 @@ const SECTIONS: { id: SectionId; label: string; hint: string; icon: (size: numbe
   {
     id: "run", label: "Run jobs", hint: "Start, follow and revisit work", icon: (s) => <Icon.Play size={s} />,
     pages: [{ id: "workloads", label: "Jobs" }, { id: "datasets", label: "Datasets" }, { id: "schedules", label: "Schedules" }, { id: "migration", label: "Move a job" }],
+  },
+  {
+    id: "ai", label: "AI", hint: "Chat with models your group runs, and train your own", icon: (s) => <Icon.Sparkle size={s} />,
+    pages: [{ id: "chat", label: "Chat" }, { id: "models", label: "Models" }, { id: "train", label: "Train" }],
   },
   {
     id: "group", label: "My group", hint: "Computers and people you share with", icon: (s) => <Icon.Group size={s} />,
@@ -132,13 +183,17 @@ function Shell() {
   // Bumped on every navigation so a page opened again (e.g. another computer) remounts.
   const [visit, setVisit] = useState(0);
   const [theme, setTheme] = useTheme();
-  const { status, latest, offline } = useAgent();
+  const { status, offline } = useAgent();
+  useIdlePages();
   // First run (never connected to a group): the guided setup, kept until its last step.
   const [firstRun, setFirstRun] = useState<boolean | null>(null);
   const [hosting, setHosting] = useState(false);
   const narrow = useMedia("(max-width: 1120px)");
   const [pinnedOpen, setPinnedOpen] = useState(false);
   const collapsed = narrow && !pinnedOpen;
+  // On a small window the opened sidebar lies over the page instead of squeezing it.
+  const small = useMedia("(max-width: 860px)");
+  const over = small && pinnedOpen;
   const updates = useUpdates();
   const [updating, setUpdating] = useState<UpdateInfo | null>(null);
   // An invite link (`ncompute://join/<code>`) that opened the app or was clicked while it runs.
@@ -182,7 +237,7 @@ function Shell() {
   const cp = status.control_plane;
   if (preview || firstRun)
     return (
-      <><Onboarding
+      <><Suspense fallback={null}><Onboarding
         initial={preview ?? "welcome"}
         joinCode={invite}
         onDone={() => {
@@ -190,7 +245,7 @@ function Shell() {
           setFirstRun(false);
           go("home");
         }}
-      />{trayFeedback}</>
+      /></Suspense>{trayFeedback}</>
     );
   if (hosting) return (
     <><HostGroupScreen
@@ -206,8 +261,9 @@ function Shell() {
 
   const section = sectionOf(page);
   return (
-    <div className="grid h-full grid-cols-[auto_minmax(0,1fr)] overflow-hidden">
-      <aside className={cx("flex h-full min-h-0 flex-col bg-side text-side-ink transition-[width] duration-200", collapsed ? "w-[64px]" : "w-[236px]")}>
+    <div className={cx("relative grid h-full overflow-hidden", over ? "grid-cols-[minmax(0,1fr)] pl-[64px]" : "grid-cols-[auto_minmax(0,1fr)]")}>
+      {over && <div className="absolute inset-0 z-30 bg-black/45" onMouseDown={() => setPinnedOpen(false)} aria-hidden />}
+      <aside className={cx("flex h-full min-h-0 flex-col bg-side text-side-ink", collapsed ? "w-[64px]" : "w-[236px]", over && "absolute inset-y-0 left-0 z-40 shadow-2xl")}>
         <div className={cx("flex h-14 shrink-0 items-center", collapsed ? "justify-center" : "justify-between px-4")}>
           <Logo compact={collapsed} />
           {narrow && !collapsed && (
@@ -307,9 +363,10 @@ function Shell() {
       </aside>
 
       <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
-        <TopBar health={latest?.health.overall ?? null} go={go} section={section.label} tab={section.pages.length > 1 ? section.pages.find((p) => p.id === page)!.label : null} />
+        <TopBar go={go} section={section.label} tab={section.pages.length > 1 ? section.pages.find((p) => p.id === page)!.label : null} />
         {section.pages.length > 1 && <SectionTabs pages={section.pages} page={page} go={go} />}
         <main className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden [scrollbar-gutter:stable]">
+          <Suspense fallback={null}>
           {page === "home" && <Home go={go} />}
           {page === "capacity" && <Dashboard go={go} />}
           {page === "hardware" && <Hardware />}
@@ -325,12 +382,16 @@ function Shell() {
           {page === "datasets" && <Datasets go={go} />}
           {page === "schedules" && <SchedulesPage go={go} />}
           {page === "migration" && <Migration go={go} />}
+          {page === "chat" && <AiChat key={visit} go={go} />}
+          {page === "models" && <AiModels go={go} />}
+          {page === "train" && <AiTrain key={visit} go={go} />}
+          </Suspense>
         </main>
       </div>
       <UpdateMemo onOpen={openUpdate} />
       <WhatsNew />
       {trayFeedback}
-      {updating && <UpdateDialog info={updating} onClose={() => setUpdating(null)} />}
+      {updating && <Suspense fallback={null}><UpdateDialog info={updating} onClose={() => setUpdating(null)} /></Suspense>}
       {invite && (
         <JoinInviteDialog
           code={invite}
@@ -354,8 +415,9 @@ function SectionTabs({ pages, page, go }: { pages: { id: PageId; label: string }
     requestAnimationFrame(() => document.getElementById(`tab-${next.id}`)?.focus());
   };
   return (
-    <div className="shrink-0 border-b border-line bg-bg px-6">
-      <div role="tablist" aria-label="Pages in this section" className="mx-auto flex max-w-[1200px] gap-1 overflow-x-auto px-2"
+    // The page below keeps room for its scrollbar; the same room here keeps the two in line.
+    <div className="shrink-0 overflow-hidden border-b border-line bg-bg [scrollbar-gutter:stable]">
+      <div role="tablist" aria-label="Pages in this section" className={cx(pageWidth, "flex")}
         onKeyDown={(e) => {
           if (e.key === "ArrowRight") { e.preventDefault(); move(1); }
           if (e.key === "ArrowLeft") { e.preventDefault(); move(-1); }
@@ -371,12 +433,12 @@ function SectionTabs({ pages, page, go }: { pages: { id: PageId; label: string }
               tabIndex={active ? 0 : -1}
               onClick={() => go(p.id)}
               className={cx(
-                "relative h-10 whitespace-nowrap px-3 text-[13px] transition-colors",
+                "relative mr-5 h-10 min-w-0 truncate text-[13px] transition-colors last:mr-0",
                 active ? "font-medium text-ink" : "text-ink-2 hover:text-ink",
               )}
             >
               {p.label}
-              {active && <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-[1px] bg-accent" aria-hidden />}
+              {active && <span className="absolute inset-x-0 bottom-0 h-[2px] rounded-[1px] bg-accent" aria-hidden />}
             </button>
           );
         })}
@@ -385,11 +447,17 @@ function SectionTabs({ pages, page, go }: { pages: { id: PageId; label: string }
   );
 }
 
+/** On its own, so a new reading every two seconds does not redraw the whole window. */
+function Health() {
+  const { latest } = useTelemetry();
+  return latest ? <StatusBadge state={latest.health.overall} size="md" /> : null;
+}
+
 /** Always visible: where you are, health, the sharing switch, the emergency stop, the account. */
-function TopBar({ health, go, section, tab }: { health: Parameters<typeof StatusBadge>[0]["state"]; go: (p: string) => void; section: string; tab: string | null }) {
+function TopBar({ go, section, tab }: { go: (p: string) => void; section: string; tab: string | null }) {
   const { status, refreshStatus } = useAgent();
   const { name, email } = useAccountName();
-  const policy = usePoll(() => api.sharing(), 4000);
+  const policy = usePoll(() => api.sharing(), 4000, [], "sharing");
   const [stopping, setStopping] = useState(false);
   const [stopPending, setStopPending] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
@@ -407,15 +475,15 @@ function TopBar({ health, go, section, tab }: { health: Parameters<typeof Status
     await policy.refresh();
   };
   return (
-    <header className="z-20 flex h-14 shrink-0 items-center justify-between gap-4 border-b border-line bg-bg px-6">
+    <header className="z-20 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-line bg-bg px-4 sm:gap-4 sm:px-8">
       <div className="flex min-w-0 items-center gap-2 text-[13px]">
-        <span className={cx("truncate", tab ? "hidden text-ink-3 sm:inline" : "font-medium text-ink")}>{section}</span>
-        {tab && <Icon.ChevronRight size={12} />}
+        <span className={cx("truncate", tab ? "hidden text-ink-3 md:inline" : "font-medium text-ink")}>{section}</span>
+        {tab && <span className="hidden shrink-0 text-ink-3 md:inline"><Icon.ChevronRight size={12} /></span>}
         {tab && <span className="truncate font-medium text-ink">{tab}</span>}
       </div>
       <div className="flex shrink-0 items-center gap-3">
         <span className="hidden text-xs text-ink-2 lg:inline">{status?.device_name}</span>
-        {health && <StatusBadge state={health} size="md" />}
+        <Health />
         <div className="flex h-8 items-center gap-2.5 rounded-[6px] bg-surface px-2.5"
           title={on && status?.owner_busy ? "Shared work is held back while you use this computer (This PC → Sharing)" : undefined}>
           <span className={cx("text-xs font-medium", on ? "text-ink" : "text-ink-2")}>

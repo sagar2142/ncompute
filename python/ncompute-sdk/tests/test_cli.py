@@ -348,3 +348,10 @@ def test_metrics_show_the_last_value_and_range_per_run(agent, tmp_path, capsys):
     assert "loss (last, best)" in out and "val/acc (last, best)" in out
     assert "0.3333 @2, 0.3333..1" in out
     assert "0.9 @3, 0.9..0.9" in out, "a metric without a step is the step after the previous one"
+
+
+def test_the_state_line_says_that_files_are_being_copied():
+    job = {"state": "RUNNING", "lease_holder_name": "DESK", "waiting_reason": "Copying model: 1.2 GB of 3.1 GB (38%)"}
+    assert cli.describe(job) == "Copying model to DESK: 1.2 GB of 3.1 GB (38%)"
+    assert cli.describe(job, progress=False) == "Copying model to DESK"
+    assert cli.describe({**job, "waiting_reason": None}) == "Running on DESK"

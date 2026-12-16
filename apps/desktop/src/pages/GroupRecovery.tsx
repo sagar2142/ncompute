@@ -1,5 +1,6 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { Button, Card, Field, inputClass, Modal, Notice } from "../components/ui";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { Icon } from "../components/icons";
+import { Button, Card, cx, Field, inputClass, Modal, Notice } from "../components/ui";
 import { api } from "../lib/api";
 import { backupCandidates } from "../lib/backupHost";
 import { ago } from "../lib/format";
@@ -7,22 +8,31 @@ import { base64, saveJobFile } from "../lib/jobWorkspace";
 import { useAgent, usePoll } from "../lib/store";
 import type { RoomView } from "../lib/types";
 
+/** Status is never colour alone: an icon and the text. */
+function HealthLine({ state, children }: { state: "ok" | "warn" | "wait"; children: ReactNode }) {
+  return <li className="flex min-h-5 items-center gap-2.5">
+    <span className={cx("inline-flex shrink-0", state === "ok" ? "text-ok" : state === "warn" ? "text-warm" : "text-ink-3")} aria-hidden>
+      {state === "ok" ? <Icon.Check size={14} /> : state === "warn" ? <Icon.Alert size={14} /> : <Icon.Info size={14} />}
+    </span>
+    <span className="flex min-w-0 flex-wrap items-center gap-x-2">{children}</span>
+  </li>;
+}
+
 export function GroupHealth({ rooms, onEngine }: { rooms: RoomView[]; onEngine: () => void }) {
   const { status } = useAgent();
-  const engine = usePoll(api.engine, 4000);
+  const engine = usePoll(api.engine, 4000, [], "engine");
   const onlineDevices = new Map(rooms.flatMap(room => room.devices.filter(device => device.online && !device.revoked).map(device => [device.id, device] as const)));
   const online = status?.control_plane.connected;
   return <Card title="Group health">
-    <ul className="space-y-2 text-[13px]">
-      <li className={online ? "text-ok" : "text-warn"}>{online ? "Group host reachable" : "Reconnecting to the group host"}</li>
-      <li className={engine.data?.available ? "text-ok" : "text-ink-2"}>{engine.data?.available
-        ? "Local job engine ready"
-        : engine.loading ? "Checking the local job engine…" : "Local job engine needs attention"}
+    <ul className="space-y-2.5 text-[13px] text-ink">
+      <HealthLine state={online ? "ok" : "warn"}>{online ? "Group host reachable" : "Reconnecting to the group host"}</HealthLine>
+      <HealthLine state={engine.data?.available ? "ok" : engine.loading ? "wait" : "warn"}>
+        {engine.data?.available ? "Local job engine ready" : engine.loading ? "Checking the local job engine…" : "Local job engine needs attention"}
         {!engine.loading && !engine.data?.available && <Button variant="ghost" onClick={onEngine}>Open Engine</Button>}
-      </li>
-      <li className="text-ink-2">{onlineDevices.size} {onlineDevices.size === 1 ? "computer online" : "computers online"} across your groups</li>
+      </HealthLine>
+      <HealthLine state={onlineDevices.size > 0 ? "ok" : "warn"}>{onlineDevices.size} {onlineDevices.size === 1 ? "computer online" : "computers online"} across your groups</HealthLine>
     </ul>
-    {onlineDevices.size > 0 && <div className="mt-3 max-h-32 space-y-2 overflow-auto border-t border-line pt-3">
+    {onlineDevices.size > 0 && <div className="mt-3.5 max-h-40 space-y-2 overflow-auto border-t border-line pt-3.5">
       {[...onlineDevices.values()].map(device => <p key={device.id} className="flex flex-wrap justify-between gap-2 text-xs">
         <span>{device.name}</span>
         <span className="text-ink-2">{!device.summary?.sandbox_available ? "Engine unavailable" :
@@ -52,7 +62,7 @@ export function GroupBackup() {
   return <Card title="Group backup">
     <form onSubmit={backup} className="space-y-3">
       <p className="text-[13px] text-ink-2">Back up this host’s groups, members, and device registrations. Job files and checkpoints are stored separately.</p>
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid gap-3 @min-[520px]:grid-cols-2">
         <Field label="Backup passphrase" hint="Use at least 12 characters.">
           <input className={inputClass} type="password" autoComplete="new-password" required minLength={12} maxLength={256} value={password}
             disabled={busy} onChange={e => setPassword(e.target.value)} />

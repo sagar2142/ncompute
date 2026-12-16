@@ -1,8 +1,8 @@
 import { useMemo } from "react";
 import { LineChart, type Point, type Threshold } from "../components/LineChart";
-import { Card, ConfidenceNote, Empty, Grid, KV, Page, SimulatedTag, StatusBadge, subsystemLabel } from "../components/ui";
+import { Card, ConfidenceNote, cx, Empty, Grid, KV, Page, SimulatedTag, StatusBadge, subsystemLabel } from "../components/ui";
 import { bytes, GiB, mhz, pct, temp, watts } from "../lib/format";
-import { useAgent } from "../lib/store";
+import { useAgent, useTelemetry } from "../lib/store";
 import type { SubsystemHealth, TelemetrySample } from "../lib/types";
 
 const WINDOW = 10 * 60 * 1000;
@@ -24,7 +24,8 @@ function thresholdsOf(sh: SubsystemHealth | undefined): Threshold[] {
 }
 
 export function Hardware() {
-  const { latest, history, inventory } = useAgent();
+  const { inventory } = useAgent();
+  const { latest, history } = useTelemetry();
   const sub = (kind: string, index?: number) =>
     latest?.health.subsystems.find((s) => s.subsystem.kind === kind && (index == null || ("index" in s.subsystem && s.subsystem.index === index)));
   const s = latest?.sample;
@@ -126,10 +127,10 @@ export function Hardware() {
             <div className="mb-2 text-xs font-medium text-ink">Sensor availability</div>
             <ul className="flex flex-col gap-1">
               {Object.entries(inventory.sensors).map(([k, v]) => (
-                <li key={k} className="flex gap-3 text-xs">
+                <li key={k} className="flex flex-wrap gap-x-3 text-xs @min-[520px]:flex-nowrap">
                   <span className="w-28 shrink-0 text-ink-2">{k.replace(/_/g, " ")}</span>
-                  <span className={v.available ? "text-ink" : "text-ink-3"}>{v.available ? "available" : "unavailable"}</span>
-                  <span className="min-w-0 truncate text-ink-3" title={v.note ?? v.source ?? ""}>
+                  <span className={cx("w-[68px] shrink-0", v.available ? "text-ink" : "text-ink-3")}>{v.available ? "available" : "unavailable"}</span>
+                  <span className="min-w-0 flex-1 text-ink-3 [overflow-wrap:anywhere]">
                     {v.note ?? v.source}
                   </span>
                 </li>
@@ -143,7 +144,8 @@ export function Hardware() {
 }
 
 function GpuRow({ index, history, health }: { index: number; history: TelemetrySample[]; health: SubsystemHealth | undefined }) {
-  const { inventory, latest } = useAgent();
+  const { inventory } = useAgent();
+  const { latest } = useTelemetry();
   const info = inventory!.gpus.find((g) => g.index === index)!;
   const g = latest!.sample.gpus.find((x) => x.index === index);
   const pick = (f: (x: NonNullable<typeof g>) => number | null) => (s: TelemetrySample) => {
@@ -156,7 +158,7 @@ function GpuRow({ index, history, health }: { index: number; history: TelemetryS
   const pw = useMemo(() => series(history, pick((x) => x.power_w)), [history]);
   return (
     <>
-      <div className="flex items-baseline justify-between pt-1">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 pt-1">
         <h2 className="text-[14px] font-semibold text-ink">
           GPU {index} · {info.name}
         </h2>

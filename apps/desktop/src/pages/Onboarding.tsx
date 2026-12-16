@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Icon } from "../components/icons";
 import { Button, cx, imageLabel, Notice, Progress } from "../components/ui";
 import { bytes } from "../lib/format";
@@ -26,8 +26,8 @@ export function Onboarding({ onDone, initial = "welcome", joinCode }: { onDone: 
   const [group, setGroup] = useState<HostedGroup | null>(null);
   const idx = STEPS.findIndex((s) => s.id === step);
   return (
-    <div className="grid h-full grid-cols-[300px_minmax(0,1fr)] overflow-hidden">
-      <aside className="flex min-h-0 flex-col overflow-y-auto bg-side px-7 py-8 text-side-ink">
+    <div className="grid h-full grid-cols-1 overflow-hidden md:grid-cols-[minmax(240px,300px)_minmax(0,1fr)]">
+      <aside className="hidden min-h-0 flex-col overflow-y-auto bg-side px-7 py-8 text-side-ink md:flex">
         <div className="flex items-center gap-2.5">
           <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden>
             <rect width="32" height="32" rx="7" fill="var(--accent)" />
@@ -61,7 +61,7 @@ export function Onboarding({ onDone, initial = "welcome", joinCode }: { onDone: 
         </div>
       </aside>
       <main className="min-h-0 overflow-y-auto overflow-x-hidden bg-bg">
-        <div className="mx-auto max-w-[600px] px-10 py-14">
+        <div className="@container mx-auto max-w-[600px] px-5 py-10 sm:px-10 sm:py-14">
           {joinCode && (step === "welcome" || step === "prepare") && (
             <div className="mb-6">
               <Notice tone="info">You opened an invite link. Prepare this computer first; the join code is filled in for you at the group step.</Notice>
@@ -214,7 +214,7 @@ export function EngineChecklist({ engine }: { engine: EngineView | null }) {
 }
 
 function Prepare({ back, next }: { back: () => void; next: () => void }) {
-  const engine = usePoll(() => api.engine(), 1500);
+  const engine = usePoll(() => api.engine(), 1500, [], "engine");
   const ready = !!engine.data?.available;
   return (
     <>
@@ -336,13 +336,16 @@ export function ImageList({ images, flush }: { images: ImageView[]; flush?: bool
 }
 
 function Ready({ done }: { done: () => void }) {
-  const engine = usePoll(() => api.engine(), 1500);
+  const engine = usePoll(() => api.engine(), 1500, [], "engine");
   const images = engine.data?.images ?? [];
   const needed = images.filter((i) => i.state !== "not_needed");
   const ready = needed.filter((i) => i.state === "ready").length;
+  const left = useRef(false);
   useEffect(() => {
     // nothing to fetch in a build without pinned images
-    if (engine.data && !engine.data.image_lock) done();
+    if (!engine.data || engine.data.image_lock || left.current) return;
+    left.current = true;
+    done();
   }, [engine.data, done]);
   return (
     <>

@@ -178,6 +178,11 @@ pub fn router(state: Shared, port: u16) -> Router {
             post(room_tools).layer(axum::extract::DefaultBodyLimit::max(3 * 1024 * 1024)),
         )
         .route("/v1/rooms/{room_id}/job-history", get(job_history))
+        .route("/v1/rooms/{room_id}/models", get(room_tools))
+        .route(
+            "/v1/rooms/{room_id}/models/{id}",
+            axum::routing::delete(room_tools),
+        )
         .route(
             "/v1/rooms/{room_id}/pipelines",
             post(submit_pipeline).layer(axum::extract::DefaultBodyLimit::max(
@@ -198,6 +203,12 @@ pub fn router(state: Shared, port: u16) -> Router {
         .route(
             "/v1/jobs/{job_id}/service/open",
             post(open_service).delete(close_service),
+        )
+        .route(
+            "/v1/jobs/{job_id}/service/chat",
+            post(crate::chat::chat).layer(axum::extract::DefaultBodyLimit::max(
+                crate::chat::REQUEST_LIMIT,
+            )),
         )
         .route("/v1/services/forwards", get(service_forwards))
         .route(
@@ -1007,6 +1018,7 @@ async fn storage(State(s): State<Shared>) -> ApiResult<serde_json::Value> {
     let st = s.store.lock();
     Ok(Json(serde_json::json!({
         "usage_bytes": usage,
+        "environments_bytes": s.environments.bytes(),
         "quota_bytes": quota,
         "retained": st.retain.as_ref().map(|(_, set)| set.len()),
         "pending_drops": st.dropped.len(),
@@ -1389,6 +1401,9 @@ async fn job_history(
     );
     if let Some(id) = q.before {
         path.push_str(&format!("&before={id}"));
+    }
+    if q.pytorch == Some(true) {
+        path.push_str("&pytorch=true");
     }
     Ok(Json(control::user_get(&s, &path).await?))
 }

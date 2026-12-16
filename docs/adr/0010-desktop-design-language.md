@@ -71,3 +71,33 @@ health, the sharing switch and **Stop everything**. Navigation is grouped by *Th
   ring. Thin dividers between sections and table rows stay.
 - Cards side by side end on the same line: `Columns` stretches its cells, and the last card of a `Stack` fills the
   rest. Card headers have one fixed height, so the header dividers line up across a row.
+
+## Update 2026-12-15: pages react to the room they have
+- **The window can be small**: 560 × 440 at least, so it fits half of a laptop screen. Before, it could not be
+  narrower than 1024.
+- **Breakpoints follow the page, not the window.** `Page` is a CSS container (`@container/page`); its parts switch
+  at the width the page really has, which differs by 170 px between the folded and the open sidebar. Two columns
+  need 820 px, three 1200 px. A pane that is narrower than its page (the opened job next to the job list) is a
+  container of its own.
+- **One width for every page**: 1480 px at most (before: 1200 or 1520 depending on the page), with the tabs on the
+  same line as the content.
+- **Jobs on a narrow page** show either the list or what was opened, with a way back. What was opened starts at its
+  top.
+- Below 860 px the opened sidebar lies over the page.
+- **Nothing is cut off silently**: names, paths and reasons wrap. Only a one-line list row may end in "…", with the
+  full text on hover. Records with long texts (rebalancing decisions, peer keys, the audit log) are lists, not
+  tables.
+- **Nothing moves without need.** Live meters jump to the new value, and a job that reports no progress shows how
+  long it has run instead of an endless bar. Each moving element makes the window draw 100 frames a second: one
+  such bar on Home cost half a processor core for as long as the job ran. Short waits keep a moving bar, in steps.
+- **Readings are shared and paused** (`lib/poll.ts`): one request per question however many parts of the screen
+  show it, the last answer at once when a page is opened again, no drawing when nothing changed, and no requests
+  while the window is minimized or in the tray (job alerts excepted). WebView2 does not report those states, so
+  the desktop shell does (`window-visible`).
+
+## Update 2026-12-15: a sixth section, AI
+- **AI** (Chat, Models, Train) stands between Run jobs and My group ([ADR-0034](0034-ai-menu-and-chat-without-a-port.md)).
+  Run jobs keeps everything that is not a model or a training; its gallery has one tile that leads to AI.
+- **Chat** fills the height of the page: the conversations at the side (above the messages when the page is
+  narrow), the text box always in view. The box around the text field shows the focus, not the field.
+- What a model writes is shown as text. Its links cannot be clicked and its pictures are not loaded.

@@ -9,10 +9,11 @@
 // normal job finishes, the low job is placed again, continues from its checkpoint (not from
 // zero, without using up a retry), and ends bitwise identical to an uninterrupted run.
 //
+// With B on another computer (NC_E2E_B_REMOTE=1) the low job is sized by what its owner shares.
 // Control plane: --preempt-after-s 5 --preempt-min-run-s 10 (run-all passes them).
 // Usage: node 20-fair-share.mjs [<digest,loss> of an uninterrupted reference run]
 import { readFileSync } from "node:fs";
-import { A_DIR, agent, B_DIR, B_NAME, follow, shareForTest, sleep, spec } from "./agent.mjs";
+import { A_DIR, agent, B_DIR, B_NAME, B_REMOTE, follow, shareForTest, sleep, spec } from "./agent.mjs";
 
 const A = agent(A_DIR);
 const B = agent(B_DIR);
@@ -54,6 +55,11 @@ if (process.argv[2]) {
 
 await share(B, 2);
 await sleep(7000);
+// Another computer keeps what its owner shares: the low job leaves half a core of it free.
+const shared = B_REMOTE
+  ? (await A.get("/v1/rooms"))[0].devices.find((d) => d.id === bId).capacity.cpu_millicores.contributed
+  : 2000;
+const lowCores = shared - 500;
 
 const verdicts = [];
 const check = (ok, yes, no) => {
@@ -62,11 +68,11 @@ const check = (ok, yes, no) => {
 };
 
 try {
-  console.log("— low-priority training job takes 1.5 of B's 2 shared cores");
+  console.log(`— low-priority training job takes ${lowCores / 1000} of B's ${shared / 1000} shared cores`);
   const low = await A.post(`/v1/rooms/${room.id}/jobs`, trainSpec("train-low-priority", bId, {
     priority: "low",
     env: { TRAIN_STEP_SLEEP_S: "0.2" },
-    resources: { cpu_millicores: 1500, memory_bytes: 1024 * 2 ** 20, storage_bytes: 0, gpu: null },
+    resources: { cpu_millicores: lowCores, memory_bytes: 1024 * 2 ** 20, storage_bytes: 0, gpu: null },
     estimate: { class: "train", reference_runtime_s: 90, work_units: null, long_running: false },
   }));
 

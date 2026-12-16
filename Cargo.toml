@@ -37,6 +37,8 @@ futures = "0.3"
 
 # web / api
 axum = "0.8"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 tower-http = { version = "0.6", features = ["trace", "cors"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 
@@ -78,6 +80,7 @@ base64 = "0.22"
 blake3 = "1"
 zstd = "0.13"
 fastcdc = "3"
+tar = { version = "0.4", default-features = false }
 cap-std = "4.0.3"
 cap-fs-ext = "4.0.3"
 prost = "0.13"

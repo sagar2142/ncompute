@@ -18,18 +18,6 @@ export function Account() {
     <Page title="Account" subtitle="Who you are in your group, and how this computer is connected to it.">
       <Columns>
         <Stack>
-          <Card title="Profile">
-            <div className="flex items-center gap-4">
-              <Avatar name={name} size={48} />
-              <div className="min-w-0">
-                <div className="truncate text-[15px] font-semibold text-ink">{name}</div>
-                <div className="truncate text-[13px] text-ink-2">{cp?.local_host ? "Group host" : deviceAccount ? "Joined with a join code" : email}</div>
-              </div>
-            </div>
-          </Card>
-          {cp?.account_server && <NcomputeAccount key={cp.account_server} />}
-        </Stack>
-        <Stack>
           <Card title="Connection">
             <KV
               rows={[
@@ -44,6 +32,18 @@ export function Account() {
                 <Notice tone="warn">{cp.last_error}</Notice>
               </div>
             )}
+          </Card>
+          {cp?.account_server && <NcomputeAccount key={cp.account_server} />}
+        </Stack>
+        <Stack>
+          <Card title="Profile">
+            <div className="flex items-center gap-4">
+              <Avatar name={name} size={48} />
+              <div className="min-w-0">
+                <div className="truncate text-[15px] font-semibold text-ink">{name}</div>
+                <div className="truncate text-[13px] text-ink-2">{cp?.local_host ? "Group host" : deviceAccount ? "Joined with a join code" : email}</div>
+              </div>
+            </div>
           </Card>
           <Card title="Disconnect">
             <p className="text-[13px] leading-relaxed text-ink-2">

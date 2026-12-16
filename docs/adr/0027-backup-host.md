@@ -34,7 +34,8 @@ installation and only with a fresh join code for every member. LAN discovery (AD
   --host-generation`), starts hosting with the same key and signs in with its own account,
   which becomes the new host's owner account.
 - **Follow.** A member that has had no heartbeat for 20 s while pinned to a private IPv4 host
-  browses for announcements with its pin (at most every 45 s), asks up to four of them for their
+  browses for announcements with its pin (every 10 s for the first five minutes, then at most
+  every 45 s), asks up to four of them for their
   generation over the pinned connection, and moves to the newest one that is not older than the
   generation it last knew. Sessions are not copied, so after a generation change the member
   signs in again with its own device account; device tokens are re-issued by the usual

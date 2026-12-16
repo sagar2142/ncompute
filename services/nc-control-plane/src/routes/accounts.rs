@@ -3,7 +3,7 @@
 
 use crate::AppState;
 use crate::audit::{self, Event};
-use crate::auth::{UserAuth, hash_password, issue_token, verify_password};
+use crate::auth::{DeviceAuth, UserAuth, hash_password, issue_token, verify_password};
 use crate::error::{ApiResult, AppError};
 use crate::limits::ClientIp;
 use crate::mirror::AccountEvent;
@@ -239,6 +239,61 @@ pub async fn login(
         account_id: id,
         email: row.get(1),
         display_name: row.get(2),
+        token,
+        expires_at,
+    }))
+}
+
+/// A session for a computer's own account (made by a join code, ADR-0023), by the computer's
+/// key: its password may be lost there. Accounts with an email and a password of their own
+/// belong to a person and are never opened this way.
+pub async fn device_session(
+    State(s): State<Arc<AppState>>,
+    dev: DeviceAuth,
+) -> ApiResult<SessionResponse> {
+    let mut tx = s.pool.begin().await?;
+    let (email, name): (String, String) =
+        sqlx::query_as("SELECT email, display_name FROM accounts WHERE id = $1 FOR UPDATE")
+            .bind(dev.owner_id.0)
+            .fetch_one(&mut *tx)
+            .await?;
+    if !email.to_lowercase().ends_with(DEVICE_ACCOUNT_DOMAIN) {
+        return Err(AppError::forbidden(
+            "This computer belongs to an account with a password: sign in with it.",
+        ));
+    }
+    let (token, expires_at) = issue_token(
+        &mut *tx,
+        "session",
+        dev.owner_id,
+        None,
+        s.config.session_ttl,
+    )
+    .await?;
+    audit::append_tx(
+        &mut tx,
+        Event {
+            actor_account: Some(dev.owner_id),
+            actor_device: Some(dev.device_id),
+            action: "account.login",
+            target: Some(format!("account:{}", dev.owner_id)),
+            detail: serde_json::json!({ "by": "device key" }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    if let Some(m) = s.mirror.get() {
+        m.record(AccountEvent::new(
+            "login",
+            dev.owner_id.0,
+            &email,
+            Some(&name),
+        ));
+    }
+    Ok(Json(SessionResponse {
+        account_id: dev.owner_id,
+        email,
+        display_name: name,
         token,
         expires_at,
     }))

@@ -99,13 +99,18 @@ function Api($method, $path, $body) {
     if ($null -ne $body) { $call.Body = ($body | ConvertTo-Json -Depth 10) }
     Invoke-RestMethod @call
 }
-if (-not (Api GET "/v1/status").control_plane.registered) {
+function SignIn {
     $req = @{ control_plane_url = $url; control_plane_pin = $pin; email = "owner-a@lan.test"; password = "lan-test-correct-horse-battery"; create_account = $true; display_name = "owner-a" }
     try { Api POST "/v1/account/sign-in" $req | Out-Null } catch { $req.create_account = $false; Api POST "/v1/account/sign-in" $req | Out-Null }
 }
-# A restarted agent needs a moment to reach the control plane again.
+if (-not (Api GET "/v1/status").control_plane.registered) { SignIn }
+# A restarted agent needs a moment to reach the control plane again; after some weeks its
+# session there has expired too.
 for ($i = 0; $i -lt 60; $i++) {
-    try { $rooms = Api GET "/v1/rooms"; break } catch { Start-Sleep -Milliseconds 500 }
+    try { $rooms = Api GET "/v1/rooms"; break } catch {
+        Start-Sleep -Milliseconds 500
+        if (-not (Api GET "/v1/status").control_plane.signed_in_as) { try { SignIn } catch { Write-Host "  signing in again: $_" } }
+    }
 }
 if ($i -ge 60) { Fail "agent A cannot reach the control plane; see $Root\logs" }
 $room = $rooms | Where-Object { $_.name -eq "lan" } | Select-Object -First 1

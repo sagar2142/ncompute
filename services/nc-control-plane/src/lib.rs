@@ -14,6 +14,7 @@ pub(crate) mod groups;
 mod host;
 pub mod limits;
 pub mod mirror;
+pub(crate) mod models;
 pub(crate) mod objects;
 pub(crate) mod pipelines;
 mod placement;
@@ -226,6 +227,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/devices", get(devices::list).post(devices::register))
         .route("/v1/devices/auth/challenge", post(devices::challenge))
         .route("/v1/devices/auth/token", post(devices::token))
+        .route("/v1/devices/auth/session", post(accounts::device_session))
         .route("/v1/devices/{id}/heartbeat", post(devices::heartbeat))
         .route("/v1/devices/{id}/revoke", post(devices::revoke))
         .route("/v1/devices/{id}/assignments", get(jobs::assignments))
@@ -291,6 +293,11 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(datasets::upload).layer(axum::extract::DefaultBodyLimit::max(3 * 1024 * 1024)),
         )
         .route("/v1/rooms/{id}/job-history", get(jobs::history))
+        .route("/v1/rooms/{id}/models", get(crate::models::list))
+        .route(
+            "/v1/rooms/{id}/models/{download}",
+            axum::routing::delete(crate::models::remove),
+        )
         .route(
             "/v1/rooms/{id}/workspace-jobs",
             post(jobs::submit).layer(axum::extract::DefaultBodyLimit::max(

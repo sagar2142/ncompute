@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { cx } from "./ui";
 
 export interface Point {
   t: number; // epoch ms
@@ -127,11 +128,6 @@ export function LineChart({
 
   return (
     <div ref={wrap} className="relative">
-      <div className="mb-1 flex justify-end">
-        <button className="text-[11px] text-ink-3 underline-offset-2 hover:text-ink hover:underline" onClick={() => setTable((t) => !t)}>
-          {table ? "Chart" : "Table"}
-        </button>
-      </div>
       {table ? (
         <div className="max-h-[160px] overflow-auto rounded-md bg-surface-2">
           <table className="num w-full text-xs">
@@ -225,9 +221,15 @@ export function LineChart({
           />
         </svg>
       )}
+      {/* On the time axis, between its two labels: no row of its own. */}
+      <div className={cx("flex justify-center", table ? "mt-1.5" : "absolute inset-x-0 bottom-0 pl-6")}>
+        <button className="text-[11px] leading-[14px] text-ink-3 underline-offset-2 hover:text-ink hover:underline" onClick={() => setTable((t) => !t)}>
+          {table ? "Chart" : "Table"}
+        </button>
+      </div>
       {hp && !table && (
         <div
-          className="pointer-events-none absolute top-6 z-10 rounded-md bg-raised px-2 py-1.5 text-xs shadow-lg"
+          className="pointer-events-none absolute top-0 z-10 rounded-md bg-raised px-2 py-1.5 text-xs shadow-lg"
           style={{ left: Math.min(Math.max(0, x(hp.t) + 8), width - 140) }}
         >
           <div className="num text-[13px] font-semibold text-ink">{hp.v == null ? "no reading" : `${format(hp.v)} ${unit}`}</div>

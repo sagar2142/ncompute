@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { fmt } from "../components/StepChart";
-import { Button, Card, Notice } from "../components/ui";
+import { Button, Card, Notice, cx } from "../components/ui";
 import { AgentError, api, isDesktop } from "../lib/api";
 import { bytes } from "../lib/format";
 import { planLabel, saveJobFile, saveJobText } from "../lib/jobWorkspace";
+import { stoppedEarly } from "../lib/metrics";
 import { usePoll } from "../lib/store";
 import type { JobFileInfo, JobFileKind, JobView } from "../lib/types";
 
@@ -136,10 +137,12 @@ export function PlanResults({ job, onStage }: { job: JobView; onStage: (id: stri
                 const index = stage.partition ?? 0;
                 const entry = results.get(index);
                 const values = entry?.result as Record<string, unknown> | undefined;
+                const why = entry?.error ?? stage.error;
+                const early = stage.state === "CANCELLED" && stoppedEarly(why);
                 return (
                   <tr key={stage.id} className="border-t border-line align-top">
                     <td className="p-2"><button type="button" className="text-left hover:underline" onClick={() => onStage(stage.id)}>{planLabel(plan, index)}</button></td>
-                    <td className="p-2">{stage.state.toLowerCase()}{(entry?.error ?? stage.error) && <p className="mt-1 text-critical">{entry?.error ?? stage.error}</p>}</td>
+                    <td className="p-2">{early ? "stopped early" : stage.state.toLowerCase()}{why && <p className={cx("mt-1", early ? "text-ink-3" : "text-critical")}>{early ? why.replace(/^Stopped early: b/, "B") : why}</p>}</td>
                     {metrics.length ? metrics.map(name => <td className="p-2 font-mono" key={name} title={typeof values?.[name] === "number" ? String(values[name]) : undefined}>{typeof values?.[name] === "number" ? fmt(values[name] as number) : "—"}</td>)
                       : <td className="max-w-48 truncate p-2">{entry?.result != null ? JSON.stringify(entry.result) : "—"}</td>}
                   </tr>

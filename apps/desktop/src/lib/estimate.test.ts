@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { summarizeEstimate, type EstimateResponse } from "./estimate";
+import { summarizeEstimate, summarizeFit, type EstimateResponse } from "./estimate";
 import type { ScoreTerms } from "./types";
 
 const terms = (compute_s: number, startup_s = 5): ScoreTerms => ({
@@ -20,6 +20,23 @@ const response = (runtime_known: boolean): EstimateResponse => ({
       { device_id: "c", name: "off", eligible: false, rejections: ["offline"], terms: null },
     ],
   },
+});
+
+describe("packages nobody can install yet", () => {
+  const packages_wait = "Waiting for its Python packages (transformers) to be installed: no eligible device among 2: fast (owner does not allow package installs); off (offline)";
+
+  it("are said before the job is submitted, with the reason per computer", () => {
+    const why = "fast does not install packages for the group. off is offline.";
+    expect(summarizeFit({ ...response(true), packages_wait })).toEqual({ ok: false, headline: "No computer can install its packages right now.", detail: why });
+    expect(summarizeEstimate({ ...response(true), packages_wait }, 0)).toMatchObject({ ok: false, headline: "No computer can install its packages right now." });
+  });
+
+  it("matter only when a computer could run the job at all", () => {
+    const none = response(true);
+    none.decision = { ...none.decision, chosen: null, summary: "no eligible device among 1: off (offline)" };
+    expect(summarizeFit({ ...none, packages_wait }).headline).toBe("No computer can take it right now.");
+    expect(summarizeFit(response(true)).ok).toBe(true);
+  });
 });
 
 describe("summarizeEstimate", () => {

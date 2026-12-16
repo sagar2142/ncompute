@@ -297,6 +297,45 @@ async fn interrupted_transfer_resumes_with_only_the_missing_chunks() {
     assert_eq!(restored(&n[1], &hash), data, "byte-identical after resume");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tracked_fetch_says_how_far_it_is() {
+    let n = mesh(&["a", "b"]).await;
+    let (_src, hash, data) = tree(16, &[&n[0]]);
+    let progress = Arc::new(FetchProgress::default());
+    assert_eq!(progress.bytes(), None);
+    let seen = {
+        let (progress, total) = (progress.clone(), data.len() as u64);
+        tokio::spawn(async move {
+            let mut last = 0;
+            loop {
+                if let Some((done, all)) = progress.bytes() {
+                    assert!(done >= last && all >= total, "{last} → {done} of {all}");
+                    last = done;
+                    if done == all {
+                        return;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+    };
+    let holders = [n[0].info.device_id];
+    fetch_tracked(&n[1].fabric, &n[1].cas, &holders, &hash, progress.clone())
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), seen)
+        .await
+        .expect("reached the end")
+        .unwrap();
+    // Already here: complete at once.
+    let again = Arc::new(FetchProgress::default());
+    fetch_tracked(&n[1].fabric, &n[1].cas, &holders, &hash, again.clone())
+        .await
+        .unwrap();
+    let (done, all) = again.bytes().unwrap();
+    assert_eq!(done, all);
+}
+
 /// `cargo test -p nc-transfer --release -- --ignored --nocapture fetch_throughput`
 /// Loopback, so it measures the receive pipeline (QUIC + BLAKE3 verify + fsync'd writes),
 /// not a WAN link.

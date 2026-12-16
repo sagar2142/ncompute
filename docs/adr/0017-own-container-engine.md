@@ -42,6 +42,13 @@ before, and nothing on the computer the owner did not agree to.
   chunks). Before loading, the archive's index must name exactly the pinned id and no other
   image name; after loading, the image id is checked again. No registry, account or Internet
   access is needed.
+  *Update 2026-12-15:* a holder streams the export into its store instead of writing a temporary
+  file first, and only when the archive plus 2 GB fit on its disk. If not, its answer carries the
+  reason (`ImageOffer.problem`), which the asker shows. The asker fetches only with five times the
+  archive's size free (the archive, the checked copy, the engine's packed and unpacked layers:
+  about 16 GB for the CUDA image). Tested between two engines on one computer: Python, Node.js
+  and the proxy image ready 54 s after the new computer started; the CUDA image was refused with
+  "5.3 GB needed, 3.0 GB free" (e2e `29-images-from-a-peer`, the refusal by hand).
 - Development and CI keep `--engine docker` (the local Docker engine).
 
 ## Consequences

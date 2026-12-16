@@ -10,11 +10,13 @@
 // A scenario fails if it exits non-zero or prints a failure marker (MISMATCH, FAILED, ...).
 // 02–04 are observational (they print timings); they fail only by throwing.
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { agent, A_DIR, B_DIR, B_REMOTE, controlPlane, holdSteady, restartB } from "./agent.mjs";
 
 const REBALANCER = "--rebalance-interval-s 3 --throttle-sustain-s 15 --migration-budget-min-per-hour 10";
 const BASE_CP_ARGS = process.env.NC_E2E_CP_ARGS ?? "--lease-ttl-s 15 --lease-grace-s 5";
+const ENGINE = fileURLToPath(new URL("../../apps/desktop/src-tauri/resources/engine/engine-rootfs.tar.gz", import.meta.url));
 const SCENARIOS = [
   { file: "01-remote-run.mjs" },
   // Before 02 and 07 restart agent B: a holder answers a peer's link probe once per 15 min, so
@@ -42,9 +44,13 @@ const SCENARIOS = [
   { file: "22-pipelines.mjs" },
   { file: "23-metrics-early-stop.mjs" },
   { file: "24-services.mjs" },
-  { file: "25-shared-model.mjs" },
-  { file: "26-notebook.mjs" },
+  // On a fresh group these download and install large package environments first (transformers,
+  // JupyterLab): one to two minutes on a good connection, longer on a slow one.
+  { file: "25-shared-model.mjs", timeoutS: 2400 },
+  { file: "26-notebook.mjs", timeoutS: 2400 },
   { file: "27-health-stop-comes-back.mjs" },
+  { file: "28-training-rounds.mjs", needs: () => process.env.NC_E2E_GPU === "1" || "set NC_E2E_GPU=1 (needs an NVIDIA GPU and the CUDA image)" },
+  { file: "29-images-from-a-peer.mjs", needs: () => (process.platform === "win32" && existsSync(ENGINE)) || "needs Windows and the app's engine (scripts/build-engine.ps1)" },
 ];
 const FAILURE = /MISMATCH|unexpected outcome|did not resume|dead device was re-granted|NOT VERIFIED|NOT EXERCISED|NOT automatic|^FAILED/m;
 
@@ -81,7 +87,7 @@ async function restartControlPlane(args) {
 /** A scenario that waits on something that never happens is stopped, so the rest still run. */
 const SCENARIO_TIMEOUT_S = Number(process.env.NC_E2E_SCENARIO_TIMEOUT_S ?? 1200);
 
-function run(file, args, env) {
+function run(file, args, env, limitS) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [fileURLToPath(new URL(file, import.meta.url)), ...args], {
       env: { ...process.env, ...env },
@@ -97,9 +103,9 @@ function run(file, args, env) {
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      tee(`FAILED: no result after ${SCENARIO_TIMEOUT_S} s (NC_E2E_SCENARIO_TIMEOUT_S); stopped\n`);
+      tee(`FAILED: no result after ${limitS} s (NC_E2E_SCENARIO_TIMEOUT_S); stopped\n`);
       child.kill("SIGKILL");
-    }, SCENARIO_TIMEOUT_S * 1000);
+    }, limitS * 1000);
     child.on("close", (code) => {
       clearTimeout(timer);
       resolve({ code: timedOut ? "timeout" : code, out });
@@ -127,7 +133,8 @@ for (const s of selected) {
   await holdSteady(agent(A_DIR));
   if (!B_REMOTE) await holdSteady(agent(B_DIR));
   if (s.cpArgs) await restartControlPlane(s.cpArgs);
-  const { code, out } = await run(s.file, s.ref ? [ref] : [], s.cpArgs ? { NC_E2E_CP_ARGS: s.cpArgs } : {});
+  const limitS = Math.max(SCENARIO_TIMEOUT_S, s.timeoutS ?? 0);
+  const { code, out } = await run(s.file, s.ref ? [ref] : [], s.cpArgs ? { NC_E2E_CP_ARGS: s.cpArgs } : {}, limitS);
   if (s.cpArgs) await restartControlPlane(BASE_CP_ARGS);
   if (s.file.startsWith("05")) {
     const m = out.match(/reference result: (\{.*\})/);
@@ -137,7 +144,7 @@ for (const s of selected) {
     }
   }
   const failed = code !== 0 || FAILURE.test(out);
-  results.push({ file: s.file, verdict: failed ? "FAILED" : "passed", why: code === "timeout" ? `timed out after ${SCENARIO_TIMEOUT_S} s` : code !== 0 ? `exit ${code}` : "", s: (Date.now() - t0) / 1000 });
+  results.push({ file: s.file, verdict: failed ? "FAILED" : "passed", why: code === "timeout" ? `timed out after ${limitS} s` : code !== 0 ? `exit ${code}` : "", s: (Date.now() - t0) / 1000 });
 }
 
 console.log("\n═══ summary");

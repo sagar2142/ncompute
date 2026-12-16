@@ -189,6 +189,14 @@ pub struct GpuSummary {
     pub vram_used_bytes: Option<u64>,
     pub vram_total_bytes: Option<u64>,
     pub power_w: Option<f32>,
+    /// Core clock, performance state and the driver's clock-event reasons: they tell a card
+    /// that is held back from one that is only idle.
+    #[serde(default)]
+    pub clock_mhz: Option<u32>,
+    #[serde(default)]
+    pub pstate: Option<u32>,
+    #[serde(default)]
+    pub clock_events: Vec<nc_core::hardware::GpuThrottleReason>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -412,6 +420,8 @@ pub struct SubmitJobRequest {
 pub struct JobListQuery {
     pub limit: Option<i64>,
     pub before: Option<JobId>,
+    /// Only jobs in the PyTorch environments that are not services (the app's Train page).
+    pub pytorch: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -427,6 +437,71 @@ pub struct JobHistoryItem {
     pub waiting_reason: Option<String>,
     pub partitions: Option<u32>,
     pub plan_kind: Option<String>,
+    /// The job environment it runs in (absent from a group host older than the app).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+}
+
+/// `GET /v1/rooms/{id}/models`: the AI models of a group.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GroupModels {
+    /// Running, waiting to start, or failed to start within the last hour; newest first.
+    pub servers: Vec<ModelServer>,
+    /// Downloaded models the group keeps.
+    pub copies: Vec<ModelCopy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelServer {
+    /// The job that serves it.
+    pub id: JobId,
+    pub model: String,
+    pub state: JobState,
+    pub stopping: bool,
+    pub share: nc_core::job::ServiceShare,
+    /// Display name of the member who started it.
+    pub started_by: String,
+    pub mine: bool,
+    pub can_use: bool,
+    pub can_stop: bool,
+    pub device_name: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub waiting_reason: Option<String>,
+    pub error: Option<String>,
+    /// The job that downloads it (or did).
+    pub download: Option<ModelDownload>,
+    pub cpu_millicores: u64,
+    pub memory_bytes: u64,
+    pub vram_bytes: Option<u64>,
+    /// Speed of the last answer.
+    pub tokens_per_second: Option<f64>,
+    /// Answers given so far.
+    pub answers: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelDownload {
+    pub id: JobId,
+    pub state: JobState,
+    pub progress: Option<JobProgress>,
+    pub waiting_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelCopy {
+    pub model: String,
+    /// The job that downloaded it; its object `model` holds the files.
+    pub download: JobId,
+    pub revision: Option<String>,
+    pub size_bytes: u64,
+    /// Names of the computers that hold it.
+    pub computers: Vec<String>,
+    pub in_use: bool,
+    pub last_used_at: Option<DateTime<Utc>>,
+    /// Released after this, unless it is used again; absent while in use.
+    pub kept_until: Option<DateTime<Utc>>,
+    pub can_remove: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -668,6 +743,10 @@ pub struct RenewRequest {
     /// Experiment tracking: metrics the workload recorded since the last renewal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metrics: Vec<MetricPoint>,
+    /// What the computer does before the program starts ("Copying model: 1.2 GB of 3.1 GB
+    /// (38%)"); absent once it runs. Shown as the job's `waiting_reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparing: Option<String>,
 }
 
 /// Named numbers a workload recorded at one step (`ncompute.metric(loss=0.3, step=5)`).

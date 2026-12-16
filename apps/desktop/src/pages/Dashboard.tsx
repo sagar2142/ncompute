@@ -1,15 +1,16 @@
 import { api } from "../lib/api";
 import { bytes, cores, pct, temp } from "../lib/format";
-import { useAgent, usePoll } from "../lib/store";
+import { useAgent, usePoll, useTelemetry } from "../lib/store";
 import type { DeviceView, HealthState } from "../lib/types";
 import { PeerTable } from "../components/PeerTable";
 import { Card, ConfidenceNote, Dot, Empty, Grid, Page, Stat, StatusBadge, subsystemLabel } from "../components/ui";
 
 export function Dashboard({ go }: { go: (p: string) => void }) {
-  const { latest, status } = useAgent();
+  const { status } = useAgent();
+  const { latest } = useTelemetry();
   const signedIn = !!status?.control_plane.signed_in_as;
-  const devices = usePoll(() => (signedIn ? api.devices() : Promise.resolve([] as DeviceView[])), 5000, [signedIn]);
-  const peers = usePoll(() => api.peers(), 3000);
+  const devices = usePoll(() => (signedIn ? api.devices() : Promise.resolve([] as DeviceView[])), 5000, [signedIn], "devices");
+  const peers = usePoll(() => api.peers(), 3000, [], "peers");
 
   const local = latest;
   const remote = (devices.data ?? []).filter((d) => d.id !== status?.device_id);
@@ -51,7 +52,7 @@ export function Dashboard({ go }: { go: (p: string) => void }) {
             <Empty title="Waiting for the first telemetry sample" />
           ) : (
             <div className="flex flex-col gap-3">
-              <div className="grid grid-cols-2 gap-x-6 gap-y-2 text-[13px] sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-x-6 gap-y-2 text-[13px] @min-[520px]:grid-cols-4">
                 <Mini label="CPU" value={pct(local.sample.cpu.utilization_pct)} />
                 <Mini label="Memory" value={pct((1 - local.sample.memory.available_bytes / local.sample.memory.total_bytes) * 100)} />
                 <Mini label="GPU" value={local.sample.gpus[0] ? pct(local.sample.gpus[0].utilization_pct) : "—"} />

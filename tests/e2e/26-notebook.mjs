@@ -98,7 +98,7 @@ const term = await fetch(`${base}api/terminals`, { method: "POST", headers: auth
 check(term.status === 200, "a terminal opens");
 
 const dir = mkdtempSync(join(tmpdir(), "nc-notebook-"));
-const stopped = cli(["stop", id.slice(0, 8), "--group", room.name, "-o", dir], 300000);
+const stopped = cli(["stop", id.slice(-8), "--group", room.name, "-o", dir], 300000);
 const file = join(dir, "e2e.ipynb");
 check(stopped.code === 0 && existsSync(file) && [JSON.parse(readFileSync(file, "utf8")).cells?.[0]?.source].flat().join("") === "print(6 * 7)",
   "ncompute stop -o stopped it and saved the notebook here");

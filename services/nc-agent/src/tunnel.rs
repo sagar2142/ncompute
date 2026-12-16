@@ -25,7 +25,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
@@ -112,7 +112,7 @@ fn finished(state: JobState) -> bool {
     )
 }
 
-async fn job_view(s: &Shared, job: JobId) -> Result<JobView, TunnelError> {
+pub async fn job_view(s: &Shared, job: JobId) -> Result<JobView, TunnelError> {
     let v = control::user_get(s, &format!("/v1/jobs/{job}")).await?;
     serde_json::from_value(v).map_err(|e| TunnelError::Unavailable(format!("job view: {e}")))
 }
@@ -179,7 +179,8 @@ pub async fn open(s: &Shared, job: JobId, port: u16) -> Result<ForwardView, Tunn
     Ok(view_of(job, &fwd))
 }
 
-/// Stop forwarding to `job`. Connections already open finish on their own.
+/// Stop forwarding to `job`, also for the connections that are open: a program that keeps one
+/// (HTTP keep-alive) could otherwise use the service for as long as it likes.
 pub fn close(s: &Shared, job: JobId) -> bool {
     match s.tunnels.forwards.lock().remove(&job) {
         Some(f) => {
@@ -228,6 +229,48 @@ pub async fn status(s: &Shared, job: JobId) -> Result<ServiceStatus, TunnelError
     })
 }
 
+/// Send one HTTP request to the service, without opening a port of this computer for it. The
+/// answer's body arrives as the service sends it; dropping it closes the connection.
+pub async fn request(
+    s: &Shared,
+    view: &JobView,
+    req: hyper::Request<axum::body::Body>,
+) -> Result<hyper::Response<hyper::body::Incoming>, TunnelError> {
+    if finished(view.state) {
+        return Err(TunnelError::Invalid(format!(
+            "That service has ended ({}).",
+            view.state.as_str()
+        )));
+    }
+    let holder = view
+        .lease_holder
+        .ok_or_else(|| TunnelError::Unavailable("That service is not running yet.".into()))?;
+    let target = connect(s, view.id, holder, false)
+        .await
+        .map_err(TunnelError::Unavailable)?;
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let (r, w) = tokio::io::split(far);
+        match target {
+            Target::Local(conn) => {
+                let _ = bridge(r, w, conn).await;
+            }
+            Target::Peer(send, recv) => pipe(r, w, send, recv).await,
+        }
+    });
+    let lost = |e: hyper::Error| {
+        TunnelError::Unavailable(format!("the connection to the service broke: {e}"))
+    };
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(near))
+            .await
+            .map_err(lost)?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    sender.send_request(req).await.map_err(lost)
+}
+
 async fn accept_loop(s: Shared, job: JobId, fwd: Arc<Forward>, listener: TcpListener) {
     let mut check = tokio::time::interval(CHECK_EVERY);
     check.tick().await;
@@ -251,7 +294,11 @@ async fn accept_loop(s: Shared, job: JobId, fwd: Arc<Forward>, listener: TcpList
                 fwd.connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (s, fwd) = (s.clone(), fwd.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = carry(&s, job, &fwd, tcp).await {
+                    let r = tokio::select! {
+                        _ = fwd.cancel.cancelled() => Ok(()),
+                        r = carry(&s, job, &fwd, tcp) => r,
+                    };
+                    if let Err(e) = r {
                         tracing::debug!(%job, error = %e, "service connection failed");
                         *fwd.last_error.lock() = Some(e);
                     }
@@ -386,8 +433,8 @@ fn relay_message(e: RelayError) -> String {
 
 /// Copy a local connection to and from a fabric stream. The service's side ending ends it.
 async fn pipe(
-    mut r: tokio::net::tcp::OwnedReadHalf,
-    mut w: tokio::net::tcp::OwnedWriteHalf,
+    mut r: impl AsyncRead + Unpin,
+    mut w: impl AsyncWrite + Unpin,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
 ) {

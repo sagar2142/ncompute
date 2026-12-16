@@ -3,6 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { access, mkdtemp, open, readFile } from "node:fs/promises";
 import { createServer } from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import { basename, join, resolve, toNamespacedPath } from "node:path";
 import { agent, follow, REPO, sleep, spec } from "./agent.mjs";
 import { advancedJobs } from "./desktop-advanced.mjs";
@@ -105,11 +106,25 @@ try {
   if (process.env.NC_DESKTOP_TEST_ADVANCED === "1") {
     assert.equal((await api.post("/v1/onboard/check", { join_code: invite.join_code })).host_reachable, true);
     await advancedJobs(api, room);
-    const guest = await launchExtra("studio-guest-", "Studio Guest");
+    let guest = await launchExtra("studio-guest-", "Studio Guest");
     try {
       await guest.api.post("/v1/onboard/join", { join_code: invite.join_code, display_name: "Studio guest", share_gpu: false });
       assert.equal((await guest.api.get("/v1/rooms"))[0].id, room.id);
       assert.equal((await api.get("/v1/rooms"))[0].members.length, 2);
+      // A member that joined with an early version kept no password. When its session is over it
+      // gets back into its own account with its key; a join code must not make a second one.
+      const account = (await guest.api.get("/v1/status")).control_plane.last_email;
+      await guest.stop();
+      const db = new DatabaseSync(join(guest.dir, "agent.db"));
+      const forgotten = db.prepare("DELETE FROM settings WHERE key LIKE 'control.credentials.%' OR key IN ('control.session_token', 'control.email', 'control.display_name', 'control.last_email')").run();
+      db.close();
+      assert.ok(forgotten.changes >= 4, `forgot ${forgotten.changes} settings`);
+      guest = await launchExtra("studio-guest-", "Studio Guest", guest.dir);
+      assert.equal((await until(() => guest.api.get("/v1/rooms")))[0].id, room.id);
+      await guest.api.post("/v1/onboard/join", { join_code: invite.join_code, display_name: "Studio guest", share_gpu: false });
+      assert.equal((await guest.api.get("/v1/status")).control_plane.last_email, account);
+      assert.equal((await api.get("/v1/rooms"))[0].members.length, 2);
+      console.log("A member without its saved sign-in came back to its own account with the computer's key.");
       const passphrase = "isolated fixture backup phrase";
       const { archive } = await api.post("/v1/onboard/backup", { passphrase });
       assert.equal(Buffer.from(archive, "base64").subarray(0, 8).toString(), "NCGROUP1");
@@ -144,8 +159,8 @@ try {
   if (ok) assert.equal(clean.status, 0);
 }
 
-async function launchExtra(prefix, name) {
-  const dir = await mkdtemp(join(target, prefix));
+async function launchExtra(prefix, name, dir) {
+  dir ??= await mkdtemp(join(target, prefix));
   const output = await open(join(dir, "agent.log"), "a");
   const proc = spawn(agentExe, [
     "--data-dir", dir, "--api-port", "0", "--quic-bind", "127.0.0.1:0", "--device-name", name,

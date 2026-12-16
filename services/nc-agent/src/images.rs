@@ -8,12 +8,14 @@
 //! - The desktop app ships `images.lock.json`: every standard image's reference and image
 //!   id (a content digest) from the release build. Only exactly those images are accepted.
 //! - A device holding an image offers it: on the first query it exports it (`docker save`)
-//!   into its content-addressed store, then answers with the archive's manifest hash.
+//!   straight into its content-addressed store, then answers with the archive's manifest hash.
+//!   Without enough free disk space it does not start, and its answer says so.
 //! - A device missing an image asks its connected peers, fetches the archive from every
 //!   holder at once (BLAKE3-verified, resumable chunks), checks the archive's index against
 //!   the lock **before** loading it (id, and no names other than the locked reference),
 //!   loads it, and checks the loaded image id again.
 
+use crate::environments::{DISK_RESERVE, free_space};
 use crate::state::{AppState, Shared};
 use nc_core::job::PYTORCH_CUDA_IMAGE;
 use nc_core::{DeviceId, Hash32};
@@ -119,7 +121,29 @@ enum Export {
         size: u64,
         used: Instant,
     },
-    Failed,
+    Failed {
+        at: Instant,
+        problem: String,
+    },
+}
+
+/// Getting an image takes up to this many times its archive's size on the disk: the archive as
+/// it arrives, the checked file, and the engine's copy, packed and unpacked (the CUDA image of
+/// 3.1 GB unpacks to about twice that).
+const FETCH_SPACE: u64 = 5;
+
+fn gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1e9)
+}
+
+/// What to tell the owner when `need` bytes do not fit into `free` (`None`: not measured yet).
+fn too_little_space(need: u64, free: Option<u64>) -> Option<String> {
+    let free = free.filter(|f| *f < need)?;
+    Some(format!(
+        "not enough free disk space ({} needed, {} free)",
+        gb(need),
+        gb(free)
+    ))
 }
 
 pub struct Images {
@@ -238,16 +262,23 @@ impl nc_transfer::ImageProvider for Provider {
                         id: w.id,
                         manifest_hash: manifest.to_hex(),
                         size,
-                        preparing: false,
+                        ..Default::default()
                     }
                 }
                 Some(Export::Preparing) => v1::ImageOffer {
                     reference: w.reference,
                     id: w.id,
-                    manifest_hash: String::new(),
-                    size: 0,
                     preparing: true,
+                    ..Default::default()
                 },
+                Some(Export::Failed { at, problem }) if at.elapsed() < RETRY_AFTER => {
+                    v1::ImageOffer {
+                        reference: w.reference,
+                        id: w.id,
+                        problem,
+                        ..Default::default()
+                    }
+                }
                 _ => {
                     s.images
                         .exports
@@ -258,9 +289,8 @@ impl nc_transfer::ImageProvider for Provider {
                     v1::ImageOffer {
                         reference: w.reference,
                         id: w.id,
-                        manifest_hash: String::new(),
-                        size: 0,
                         preparing: true,
+                        ..Default::default()
                     }
                 }
             };
@@ -287,7 +317,13 @@ async fn export(s: Shared, reference: String, id: String) {
         }
         Err(e) => {
             tracing::warn!(image = %reference, error = %e, "could not export job image");
-            ex.insert(id, Export::Failed);
+            ex.insert(
+                id,
+                Export::Failed {
+                    at: Instant::now(),
+                    problem: e.to_string(),
+                },
+            );
         }
     }
 }
@@ -297,23 +333,30 @@ async fn export_inner(s: &Shared, reference: &str, id: &str) -> anyhow::Result<(
         .executor
         .sandbox()
         .ok_or_else(|| anyhow::anyhow!("engine not running"))?;
-    let dir = scratch(&s.images.tmp)?;
-    let tar = dir.join("image.tar");
-    let size = sb.export_image(reference, &tar).await?;
-    // The name could have moved to another build while we exported: check what we got.
-    let got = archive_index(&tar)?;
-    anyhow::ensure!(got.id == id, "image changed while exporting");
+    if let Some(size) = sb.image_size(reference).await
+        && let Some(problem) = too_little_space(size + DISK_RESERVE, free_space(s))
+    {
+        anyhow::bail!(problem);
+    }
+    let archive = sb.export_image(reference);
     let cas = s.cas.clone();
     let meta = serde_json::json!({ "kind": "image", "image": reference, "id": id });
-    let d = dir.clone();
-    let manifest = tokio::task::spawn_blocking(move || -> anyhow::Result<Hash32> {
-        let (m, _) = cas.ingest_dir(&d, meta)?;
-        Ok(cas.put_manifest(&m)?)
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<(Hash32, u64)> {
+        let (m, stats) = cas.ingest_reader(ARCHIVE, archive, meta)?;
+        // The name could have moved to another build while we exported: check what we got.
+        let mut stored = cas.read_file(&m.files[0]);
+        let got = index_of(&mut stored, |f, n| {
+            std::io::copy(&mut f.by_ref().take(n), &mut std::io::sink()).map(drop)
+        })?;
+        anyhow::ensure!(got.id == id, "image changed while exporting");
+        Ok((cas.put_manifest(&m)?, stats.logical_bytes))
     })
-    .await??;
-    let _ = std::fs::remove_dir_all(&dir);
-    Ok((manifest, size))
+    .await?
 }
+
+/// The only file of an exported image's tree.
+const ARCHIVE: &str = "image.tar";
 
 fn scratch(tmp: &Path) -> std::io::Result<PathBuf> {
     let d = tmp.join(format!("image-{}", uuid::Uuid::new_v4()));
@@ -501,22 +544,27 @@ async fn sync_once(s: &Shared) -> anyhow::Result<()> {
             }
         }
         let Some((manifest, holders)) = by_manifest.into_iter().max_by_key(|(_, h)| h.len()) else {
-            match list.iter().find(|(_, _, o)| o.preparing) {
-                Some((_, n, _)) => s
-                    .images
-                    .set(&img.reference, ImageState::Preparing { from: n.clone() }),
-                None => s.images.set(
-                    &img.reference,
-                    waiting(img, "no device in your group has this environment yet"),
-                ),
-            }
+            let preparing = list.iter().find(|(_, _, o)| o.preparing);
+            let problem = list.iter().find(|(_, _, o)| !o.problem.is_empty());
+            let state = match (preparing, problem) {
+                (Some((_, n, _)), _) => ImageState::Preparing { from: n.clone() },
+                (None, Some((_, n, o))) => {
+                    waiting(img, &format!("{n} cannot send it: {}", o.problem))
+                }
+                (None, None) => waiting(img, "no device in your group has this environment yet"),
+            };
+            s.images.set(&img.reference, state);
             continue;
         };
         let size = list
             .iter()
             .find(|(_, _, o)| o.manifest_hash == manifest)
             .map_or(img.size, |(_, _, o)| o.size);
-        match fetch_and_load(s, &sb, img, &manifest, &holders, size).await {
+        let got = match too_little_space(size * FETCH_SPACE, free_space(s)) {
+            Some(problem) => Err(anyhow::anyhow!(problem)),
+            None => fetch_and_load(s, &sb, img, &manifest, &holders, size).await,
+        };
+        match got {
             Ok(()) => image_loaded(s, img),
             Err(e) => {
                 tracing::warn!(image = %img.reference, error = %e, "could not get job image");
@@ -737,11 +785,11 @@ async fn fetch_and_load(
         let tar = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
             let m = cas.get_manifest(&hash)?;
             anyhow::ensure!(
-                m.files.len() == 1 && m.files[0].path == "image.tar",
+                m.files.len() == 1 && m.files[0].path == ARCHIVE,
                 "unexpected archive layout"
             );
             cas.materialize(&m, &d)?;
-            Ok(d.join("image.tar"))
+            Ok(d.join(ARCHIVE))
         })
         .await??;
         load_verified_image(sb, &tar, img).await
@@ -805,8 +853,19 @@ pub fn verify_archive(tar: &Path, img: &LockedImage) -> anyhow::Result<()> {
 }
 
 pub fn archive_index(tar: &Path) -> anyhow::Result<ArchiveIndex> {
-    let index = read_tar_member(tar, "index.json")?
-        .ok_or_else(|| anyhow::anyhow!("not an OCI image archive (no index.json)"))?;
+    index_of(&mut std::fs::File::open(tar)?, |f, n| {
+        f.seek(SeekFrom::Current(n as i64)).map(drop)
+    })
+}
+
+/// What the archive read from `tar` declares; `skip` passes over bytes nobody needs.
+fn index_of<R: Read>(
+    tar: &mut R,
+    skip: impl Fn(&mut R, u64) -> std::io::Result<()>,
+) -> anyhow::Result<ArchiveIndex> {
+    // The legacy manifest.json may carry tags as well.
+    let [index, legacy] = read_tar_members(tar, skip, ["index.json", "manifest.json"])?;
+    let index = index.ok_or_else(|| anyhow::anyhow!("not an OCI image archive (no index.json)"))?;
     let v: serde_json::Value = serde_json::from_slice(&index)?;
     let manifests = v["manifests"]
         .as_array()
@@ -820,8 +879,7 @@ pub fn archive_index(tar: &Path) -> anyhow::Result<ArchiveIndex> {
     if let Some(n) = manifests[0]["annotations"]["io.containerd.image.name"].as_str() {
         names.push(n.to_string());
     }
-    // The legacy manifest.json may carry tags as well.
-    if let Some(m) = read_tar_member(tar, "manifest.json")? {
+    if let Some(m) = legacy {
         let v: serde_json::Value = serde_json::from_slice(&m)?;
         for e in v.as_array().into_iter().flatten() {
             for t in e["RepoTags"].as_array().into_iter().flatten() {
@@ -834,17 +892,18 @@ pub fn archive_index(tar: &Path) -> anyhow::Result<ArchiveIndex> {
     Ok(ArchiveIndex { id, names })
 }
 
-/// Read one small top-level member of a tar file (ustar/PAX), skipping over the rest.
-fn read_tar_member(path: &Path, want: &str) -> anyhow::Result<Option<Vec<u8>>> {
-    let mut f = std::fs::File::open(path)?;
+/// Read small top-level members of a tar file (ustar/PAX), skipping over the rest.
+fn read_tar_members<R: Read, const N: usize>(
+    f: &mut R,
+    skip: impl Fn(&mut R, u64) -> std::io::Result<()>,
+    want: [&str; N],
+) -> anyhow::Result<[Option<Vec<u8>>; N]> {
+    let mut found = [const { None }; N];
     let mut header = [0u8; 512];
     let mut pax_name: Option<String> = None;
-    loop {
-        if f.read_exact(&mut header).is_err() {
-            return Ok(None);
-        }
-        if header.iter().all(|b| *b == 0) {
-            return Ok(None);
+    while found.iter().any(Option::is_none) {
+        if f.read_exact(&mut header).is_err() || header.iter().all(|b| *b == 0) {
+            break;
         }
         let field = |a: usize, b: usize| {
             let raw = &header[a..b];
@@ -873,7 +932,7 @@ fn read_tar_member(path: &Path, want: &str) -> anyhow::Result<Option<Vec<u8>>> {
             anyhow::ensure!(size < 1 << 20, "oversized PAX header");
             let mut buf = vec![0u8; size as usize];
             f.read_exact(&mut buf)?;
-            f.seek(SeekFrom::Current((padded - size) as i64))?;
+            skip(f, padded - size)?;
             for rec in String::from_utf8_lossy(&buf).lines() {
                 if let Some((_, kv)) = rec.split_once(' ')
                     && let Some(v) = kv.strip_prefix("path=")
@@ -884,14 +943,18 @@ fn read_tar_member(path: &Path, want: &str) -> anyhow::Result<Option<Vec<u8>>> {
             continue;
         }
         let name = name.trim_start_matches("./");
-        if name == want && (typ == b'0' || typ == 0) {
-            anyhow::ensure!(size <= 4 << 20, "{want} is too large");
+        let member = want.iter().position(|w| *w == name);
+        if let Some(i) = member.filter(|i| found[*i].is_none() && (typ == b'0' || typ == 0)) {
+            anyhow::ensure!(size <= 4 << 20, "{name} is too large");
             let mut buf = vec![0u8; size as usize];
             f.read_exact(&mut buf)?;
-            return Ok(Some(buf));
+            found[i] = Some(buf);
+            skip(f, padded - size)?;
+        } else {
+            skip(f, padded)?;
         }
-        f.seek(SeekFrom::Current(padded as i64))?;
     }
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -967,6 +1030,23 @@ mod tests {
             ),
         ]);
         verify_archive(t.path(), &img).unwrap();
+
+        // The same archive as a stream, which cannot jump over the layers.
+        let mut read = std::fs::File::open(t.path()).unwrap();
+        let streamed = index_of(&mut read, |f, n| {
+            std::io::copy(&mut f.by_ref().take(n), &mut std::io::sink()).map(drop)
+        });
+        assert_eq!(streamed.unwrap(), archive_index(t.path()).unwrap());
+    }
+
+    #[test]
+    fn a_full_disk_is_named_before_any_copy_starts() {
+        assert_eq!(too_little_space(5_100_000_000, Some(5_100_000_000)), None);
+        assert_eq!(too_little_space(5_100_000_000, None), None);
+        assert_eq!(
+            too_little_space(5_100_000_000, Some(3_240_000_000)).as_deref(),
+            Some("not enough free disk space (5.1 GB needed, 3.2 GB free)")
+        );
     }
 
     #[test]

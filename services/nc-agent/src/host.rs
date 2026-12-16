@@ -344,6 +344,9 @@ impl Host {
                 .status(),
         )
         .await??;
+        // The command still holds its input and log, which are in the staging folder: Windows
+        // refuses to rename a folder with open files ("Access is denied"), below.
+        drop(restore);
         ensure!(status.success(), "Could not restore this group's records.");
         let stop = command(&bin.join(executable("pg_ctl")))
             .arg("stop")

@@ -123,6 +123,9 @@ describe("job settings", () => {
     expect(placement(group, ["desk"])).toEqual({ prefer_device: null, only_devices: ["d1"], pin_device: "d1", avoid_devices: ["d2"] });
     expect(placement(group, ["Desk", "d2"]).pin_device).toBeNull();
     expect(() => placement(group, ["old"])).toThrow(/No computer named "old" in Lab. Its computers: Desk, Laptop/);
+    const twins = { id: "g", name: "Lab", devices: [{ id: "d1", name: "Desk" }, { id: "d2", name: "DESK", online: true }] };
+    expect(() => placement(twins, ["desk"])).toThrow(/More than one computer named "desk" in Lab. Use the id of the one you mean: d1 \(offline\), d2 \(online\)/);
+    expect(placement(twins, ["d2"]).only_devices).toEqual(["d2"]);
   });
 
   it.skipIf(!hasPython)("builds the same job settings as `ncompute run`", () => {
@@ -138,6 +141,15 @@ print(json.dumps(build_spec(name="proj", entry="${entry}", runtime="${runtime}",
       // Only the estimate's class says where the job came from.
       expect({ ...ts, estimate: { ...(ts.estimate as object), class: "" } }).toEqual({ ...fromPy, estimate: { ...(fromPy.estimate as object), class: "" } });
     }
+  });
+});
+
+describe("the state line", () => {
+  it("says that files are being copied before the program starts", () => {
+    const job = { id: "1", name: "m", state: "RUNNING", lease_holder_name: "Desk", waiting_reason: "Copying model: 1.2 GB of 3.1 GB (38%)" } as JobView;
+    expect(describeJob(job)).toBe("Copying model to Desk: 1.2 GB of 3.1 GB (38%)");
+    expect(describeJob(job, false)).toBe("Copying model to Desk");
+    expect(describeJob({ ...job, waiting_reason: null })).toBe("Running on Desk");
   });
 });
 

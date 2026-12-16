@@ -187,14 +187,156 @@ fn sw_power_cap_is_not_throttling_but_thermal_slowdown_is() {
         s.gpus[0].throttle_reasons = vec![GpuThrottleReason::SwPowerCap];
         assert_eq!(gpu_state(&e.observe(&s, &p)), Healthy);
     }
-    for i in 5..8 {
+    let mut state = Healthy;
+    for i in 5..9 {
         let mut s = sample(i, 60.0);
+        s.gpus[0].utilization_pct = Some(95);
         s.gpus[0].throttle_reasons = vec![GpuThrottleReason::HwThermalSlowdown];
-        e.observe(&s, &p);
+        state = gpu_state(&e.observe(&s, &p));
     }
-    let mut s = sample(8, 60.0);
-    s.gpus[0].throttle_reasons = vec![GpuThrottleReason::HwThermalSlowdown];
-    assert_eq!(gpu_state(&e.observe(&s, &p)), Throttling);
+    assert_eq!(state, Throttling);
+}
+
+/// The GPU state after enough equal samples to pass the escalation window.
+fn settled(gpu: GpuSample) -> HealthReport {
+    let mut inv = inventory();
+    inv.gpus[0].max_graphics_clock_mhz = Some(3105);
+    let mut e = HealthEngine::new(HealthConfig::default(), &inv);
+    let p = policy();
+    let mut last = None;
+    for i in 0..6 {
+        let mut s = sample(i, 0.0);
+        s.gpus[0] = GpuSample {
+            index: 0,
+            uuid: "GPU-test".into(),
+            ..gpu.clone()
+        };
+        last = Some(e.observe(&s, &p));
+    }
+    last.unwrap()
+}
+
+#[test]
+fn a_protective_flag_on_a_cool_idle_gpu_is_not_throttling() {
+    // Seen on an RTX 4060 Laptop GPU: no utilization reading, 34 °C, 10 W of 80 W.
+    let parked = GpuSample {
+        temperature_c: Some(34.0),
+        power_w: Some(10.1),
+        power_limit_w: Some(80.0),
+        throttle_reasons: vec![
+            GpuThrottleReason::HwSlowdown,
+            GpuThrottleReason::HwPowerBrakeSlowdown,
+        ],
+        ..Default::default()
+    };
+    let r = settled(parked.clone());
+    assert_eq!(gpu_state(&r), Healthy);
+    assert!(r.admission.blocked_gpus.is_empty());
+    let gpu = &r.subsystems[1];
+    assert!(
+        gpu.reasons[0].contains("not held back"),
+        "{:?}",
+        gpu.reasons
+    );
+    // The same card an hour later: neither utilization nor a believable power reading, P3, and
+    // a clock that moves between 1335 and 1890 MHz.
+    for clock in [1335, 1890] {
+        let g = GpuSample {
+            temperature_c: Some(31.0),
+            power_w: None,
+            pstate: Some(3),
+            graphics_clock_mhz: Some(clock),
+            throttle_reasons: vec![
+                GpuThrottleReason::SwPowerCap,
+                GpuThrottleReason::SwThermalSlowdown,
+            ],
+            ..parked.clone()
+        };
+        assert_eq!(gpu_state(&settled(g)), Healthy, "{clock} MHz");
+    }
+
+    // Right after a job: still warm, doing nothing. Blocking it would refuse the next job.
+    for t in [62.0, 68.0] {
+        let warm = GpuSample {
+            temperature_c: Some(t),
+            power_w: None,
+            ..parked.clone()
+        };
+        assert_eq!(gpu_state(&settled(warm)), Healthy, "{t} °C");
+    }
+    // Working and warm: the flag counts at any clock.
+    let working = GpuSample {
+        temperature_c: Some(68.0),
+        utilization_pct: Some(95),
+        graphics_clock_mhz: Some(2400),
+        ..parked.clone()
+    };
+    assert_eq!(gpu_state(&settled(working)), Throttling);
+}
+
+#[test]
+fn a_card_that_fell_asleep_hot_takes_work_again() {
+    let p = policy();
+    let run = |reports_use: bool, asleep: fn(&mut GpuSample)| {
+        let mut e = HealthEngine::new(HealthConfig::default(), &inventory());
+        let hot = |i: u64| {
+            let mut s = sample(i, 90.0);
+            s.gpus[0].utilization_pct = reports_use.then_some(100);
+            s
+        };
+        for i in 0..10 {
+            e.observe(&hot(i), &p);
+        }
+        let mut seen = Vec::new();
+        for i in 10..130 {
+            let mut s = hot(i);
+            s.gpus[0].utilization_pct = None;
+            asleep(&mut s.gpus[0]);
+            let r = e.observe(&s, &p);
+            seen.push((gpu_state(&r), r.admission.blocked_gpus.len()));
+        }
+        seen
+    };
+    // Free again step by step within four minutes of the last real reading, not at once.
+    let seen = run(true, |_| {});
+    assert_eq!(seen[5], (Throttling, 1));
+    assert_eq!(seen[119], (Healthy, 0));
+    // A card that works without a utilization reading (it draws power) stays judged by its heat.
+    let seen = run(true, |g| {
+        (g.power_w, g.power_limit_w) = (Some(60.0), Some(80.0));
+    });
+    assert_eq!(seen[119].1, 1);
+    // A card that never reported utilization gives no hint that it sleeps.
+    assert_eq!(run(false, |_| {})[119].1, 1);
+}
+
+#[test]
+fn a_busy_cool_gpu_is_throttling_only_when_it_is_held_back() {
+    let busy = |clock: u32, why: GpuThrottleReason| GpuSample {
+        temperature_c: Some(52.0),
+        utilization_pct: Some(97),
+        pstate: Some(0),
+        power_w: Some(60.0),
+        power_limit_w: Some(80.0),
+        graphics_clock_mhz: Some(clock),
+        throttle_reasons: vec![why],
+        ..Default::default()
+    };
+    for why in [
+        GpuThrottleReason::HwPowerBrakeSlowdown,
+        GpuThrottleReason::SwThermalSlowdown,
+    ] {
+        // High clocks: the flag is there, the card works normally.
+        assert_eq!(gpu_state(&settled(busy(2200, why))), Healthy, "{why:?}");
+        // A real slowdown cuts the clock by two or more.
+        assert_eq!(gpu_state(&settled(busy(700, why))), Throttling, "{why:?}");
+        // No utilization reading: the power says that the card works.
+        let blind = GpuSample {
+            utilization_pct: None,
+            ..busy(700, why)
+        };
+        assert_eq!(gpu_state(&settled(blind)), Throttling, "{why:?}");
+    }
 }
 
 #[test]

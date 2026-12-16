@@ -3,7 +3,7 @@ import { Button, Card, Field, Grid, inputClass, Notice, Page, Tag, Toggle } from
 import { api, AgentError } from "../lib/api";
 import { bytes, GiB } from "../lib/format";
 import { NODE_IMAGE, PYTHON_IMAGE, PYTORCH_CPU_IMAGE } from "../lib/jobRuntimes";
-import { useAgent } from "../lib/store";
+import { useAgent, useTelemetry } from "../lib/store";
 import type { SharingPolicy, StoreStatus } from "../lib/types";
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -14,7 +14,8 @@ const toMin = (s: string) => {
 };
 
 export function Sharing() {
-  const { inventory, latest } = useAgent();
+  const { inventory } = useAgent();
+  const { latest } = useTelemetry();
   const [policy, setPolicy] = useState<SharingPolicy | null>(null);
   const [saved, setSaved] = useState<SharingPolicy | null>(null);
   const [msg, setMsg] = useState<{ tone: "info" | "error"; text: string } | null>(null);
@@ -186,6 +187,13 @@ export function Sharing() {
             <div className="flex items-center justify-between">
               <span className="text-[13px] text-ink">Allow work while on battery</span>
               <Toggle label="Allow on battery" checked={policy.power.allow_on_battery} onChange={(v) => set((p) => (p.power.allow_on_battery = v))} />
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-[13px] text-ink">Stay awake while sharing</div>
+                <p className="mt-0.5 text-xs text-ink-2">Plugged in, this PC does not go to sleep by itself, so the group can use it when you are away. The screen still turns off. While a job runs it stays awake either way.</p>
+              </div>
+              <Toggle label="Stay awake while sharing" checked={policy.power.keep_awake ?? false} onChange={(v) => set((p) => (p.power.keep_awake = v))} />
             </div>
             <Field label={`Stop below battery level: ${policy.power.min_battery_pct}%`}>
               <input type="range" min={10} max={95} step={5} value={policy.power.min_battery_pct} onChange={(e) => set((p) => (p.power.min_battery_pct = +e.target.value))} className="accent-[var(--accent)]" />

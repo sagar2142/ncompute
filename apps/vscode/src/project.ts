@@ -32,7 +32,7 @@ const ENV_FILE = /^\.env(?:\.|$)/i;
 
 // ------------------------------------------------------------------ the agent's answers
 
-export interface Device { id: string; name: string; revoked?: boolean }
+export interface Device { id: string; name: string; revoked?: boolean; online?: boolean }
 export interface Group { id: string; name: string; devices?: Device[] }
 export interface Progress { fraction: number; message?: string | null }
 export interface Execution { device_name: string }
@@ -51,7 +51,7 @@ export interface JobView {
   created_at?: string;
   stopping?: boolean;
   spec: { env?: Record<string, string>; service?: { port: number; share: string } | null; [k: string]: unknown };
-  objects?: { name: string; holders?: unknown[] }[];
+  objects?: { name: string; holders?: unknown[]; size_bytes?: number }[];
 }
 export type JobSpec = Record<string, unknown>;
 
@@ -197,13 +197,18 @@ export function placement(group: Group, computers: string[]): Placement {
   const members = (group.devices ?? []).filter((d) => !d.revoked);
   const chosen: string[] = [];
   for (const want of computers) {
-    const match = members.filter((d) => want === d.id || want.toLowerCase() === (d.name ?? "").toLowerCase()).map((d) => d.id);
-    if (match.length !== 1) {
-      const names = members.map((d) => d.name || d.id).join(", ") || "none";
-      throw new UsageError(`${match.length ? "More than one computer" : "No computer"} named "${want}" in ${group.name}. Its computers: ${names}`);
+    const match = members.filter((d) => want === d.id || want.toLowerCase() === (d.name ?? "").toLowerCase());
+    if (match.length > 1) {
+      // Never guess: the computers can belong to different people.
+      const ids = match.map((d) => `${d.id} (${d.online ? "online" : "offline"})`).join(", ");
+      throw new UsageError(`More than one computer named "${want}" in ${group.name}. Use the id of the one you mean: ${ids}`);
     }
-    const id = match[0];
-    if (match.length === 1 && id && !chosen.includes(id)) chosen.push(id);
+    const id = match[0]?.id;
+    if (!id) {
+      const names = members.map((d) => d.name || d.id).join(", ") || "none";
+      throw new UsageError(`No computer named "${want}" in ${group.name}. Its computers: ${names}`);
+    }
+    if (!chosen.includes(id)) chosen.push(id);
   }
   return {
     prefer_device: null,
@@ -308,6 +313,9 @@ export function describe(job: JobView, progress = true): string {
   if ((job.state === "PENDING" || job.state === "SCHEDULED") && job.waiting_reason) return `Waiting: ${job.waiting_reason}`;
   if (job.state === "RUNNING") {
     if (job.stopping) return "Stopping…";
+    // Before the program starts: "Copying model: 1.2 GB of 3.1 GB (38%)".
+    const copy = job.waiting_reason?.match(/^Copying (.+): (.+) \((\d+)%\)$/);
+    if (copy) return `Copying ${copy[1]} to ${where ?? "the computer"}${progress ? `: ${copy[2]} (${copy[3]}%)` : ""}`;
     const f = job.progress?.fraction;
     const done = progress && f ? ` (${Math.round(f * 100)}%)` : "";
     return where ? `Running on ${where}${done}` : `Running${done}`;

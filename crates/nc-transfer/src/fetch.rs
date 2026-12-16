@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy)]
@@ -59,6 +60,31 @@ pub struct FetchStats {
     pub holders: Vec<HolderStats>,
 }
 
+/// How far a fetch is, readable while it runs (`fetch_tracked`).
+#[derive(Debug, Default)]
+pub struct FetchProgress {
+    bytes: AtomicU64,
+    chunks: AtomicU64,
+    stored: AtomicU64,
+}
+
+impl FetchProgress {
+    /// Bytes of content this device has, and bytes in all; `None` until the manifest is here.
+    /// Chunks are about the same size, so the first number is an estimate until the end.
+    pub fn bytes(&self) -> Option<(u64, u64)> {
+        let chunks = self.chunks.load(Ordering::Relaxed);
+        let total = self.bytes.load(Ordering::Relaxed);
+        if chunks == 0 {
+            return None;
+        }
+        let stored = self.stored.load(Ordering::Relaxed).min(chunks);
+        Some((
+            (u128::from(total) * u128::from(stored) / u128::from(chunks)) as u64,
+            total,
+        ))
+    }
+}
+
 /// Pull `manifest_hash` from `holders` into the local CAS with default options.
 pub async fn fetch(
     fabric: &Arc<Fabric>,
@@ -67,6 +93,25 @@ pub async fn fetch(
     manifest_hash: &str,
 ) -> anyhow::Result<FetchStats> {
     fetch_with(fabric, cas, holders, manifest_hash, FetchOptions::default()).await
+}
+
+/// `fetch` that keeps `progress` up to date while it runs.
+pub async fn fetch_tracked(
+    fabric: &Arc<Fabric>,
+    cas: &Arc<Cas>,
+    holders: &[DeviceId],
+    manifest_hash: &str,
+    progress: Arc<FetchProgress>,
+) -> anyhow::Result<FetchStats> {
+    fetch_inner(
+        fabric,
+        cas,
+        holders,
+        manifest_hash,
+        FetchOptions::default(),
+        progress,
+    )
+    .await
 }
 
 async fn wait_connected(fabric: &Fabric, peer: DeviceId, wait: Duration) -> bool {
@@ -134,6 +179,17 @@ pub async fn fetch_with(
     manifest_hash: &str,
     opt: FetchOptions,
 ) -> anyhow::Result<FetchStats> {
+    fetch_inner(fabric, cas, holders, manifest_hash, opt, Arc::default()).await
+}
+
+async fn fetch_inner(
+    fabric: &Arc<Fabric>,
+    cas: &Arc<Cas>,
+    holders: &[DeviceId],
+    manifest_hash: &str,
+    opt: FetchOptions,
+    progress: Arc<FetchProgress>,
+) -> anyhow::Result<FetchStats> {
     let t0 = Instant::now();
     let hash = Hash32::from_hex(manifest_hash)?;
     let me = fabric.self_id();
@@ -155,6 +211,11 @@ pub async fn fetch_with(
         chunks_already_present: total - missing.len() as u64,
         ..Default::default()
     };
+    progress.bytes.store(stats.logical_bytes, Ordering::Relaxed);
+    progress
+        .stored
+        .store(stats.chunks_already_present, Ordering::Relaxed);
+    progress.chunks.store(total, Ordering::Relaxed);
     if missing.is_empty() {
         stats.from = "local".into();
         stats.ms = t0.elapsed().as_millis() as u64;
@@ -192,6 +253,7 @@ pub async fn fetch_with(
         ),
         want,
         failed: Mutex::new(HashSet::new()),
+        progress,
     });
     let mut tasks = tokio::task::JoinSet::new();
     for h in &live {
@@ -242,6 +304,7 @@ struct Shared {
     want: HashSet<Hash32>,
     /// Holders that failed; their workers stop taking work.
     failed: Mutex<HashSet<DeviceId>>,
+    progress: Arc<FetchProgress>,
 }
 
 impl Shared {
@@ -274,6 +337,10 @@ async fn worker(
         let t = Instant::now();
         let (done, result) = fetch_batch(fabric, cas, shared, holder, &chunks, opt.priority).await;
         let took = t.elapsed();
+        shared
+            .progress
+            .stored
+            .fetch_add(done.len() as u64, Ordering::Relaxed);
         {
             let mut st = shared.stats.lock();
             if let Some(s) = st.get_mut(&holder) {

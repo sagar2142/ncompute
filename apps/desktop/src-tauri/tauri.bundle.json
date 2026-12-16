@@ -14,7 +14,8 @@
       "resources/images.lock.json": "images.lock.json",
       "resources/python-worker.tar": "python-worker.tar",
       "resources/egress-proxy.tar": "egress-proxy.tar",
-      "resources/postgres/": "postgres/"
+      "resources/postgres/": "postgres/",
+      "resources/postgres/bin/vcruntime140.dll": "vcruntime140.dll"
     },
     "windows": {
       "nsis": {

@@ -9,6 +9,8 @@ export interface EstimateResponse {
   tasks: number;
   /** Automatic split: how many partitions the job would run as now (1: not split). */
   split?: SplitChoice;
+  /** Its packages must be installed first and no computer can do that now: what it would say while waiting. */
+  packages_wait?: string;
 }
 
 export interface SplitChoice {
@@ -34,6 +36,7 @@ export interface EstimateSummary {
  */
 export function summarizeEstimate(r: EstimateResponse, tasks: number): EstimateSummary {
   const d = r.decision;
+  if (d.chosen && r.packages_wait) return { ...noInstaller(r.packages_wait), detail: "Submitting now would wait until one can. An owner can allow it under This PC → Sharing." };
   if (r.split) return summarizeSplit(r.split, d);
   if (!d.chosen) return { ok: false, headline: explainWaiting(d.summary).headline, detail: "Submitting now would wait until a computer can take it." };
   const eligible = d.candidates.filter((c) => c.eligible && c.terms).sort((a, b) => a.terms!.ect_s - b.terms!.ect_s);
@@ -60,6 +63,25 @@ export function summarizeEstimate(r: EstimateResponse, tasks: number): EstimateS
   }
   return { ok: true, headline: `${where}. Done in about ${duration(t.ect_s)}.`, detail: `${pool}.` };
 }
+
+/** Where something that runs until it is stopped (a shared model) fits, or what stands in the way. */
+export function summarizeFit(r: EstimateResponse): EstimateSummary {
+  const d = r.decision;
+  const best = d.candidates.find((c) => c.device_id === d.chosen);
+  if (!best) return { ok: false, headline: "No computer can take it right now.", detail: obstacles(d.summary) };
+  if (r.packages_wait) return noInstaller(r.packages_wait);
+  const others = d.candidates.filter((c) => c.eligible).length - 1;
+  return { ok: true, headline: `Fits on ${best.name}${others > 0 ? ` (${others} other${others === 1 ? "" : "s"} could take it too)` : ""}.`, detail: null };
+}
+
+/** What stands in the way on up to three computers, in one line. */
+function obstacles(summary: string): string {
+  const e = explainWaiting(summary);
+  const why = e.devices.filter((x) => x.reasons.length > 0).slice(0, 3).map((x) => `${x.name} ${x.reasons.map((y) => y.text).join(" and ")}.`);
+  return why.length ? why.join(" ") : e.headline;
+}
+
+const noInstaller = (wait: string): EstimateSummary => ({ ok: false, headline: "No computer can install its packages right now.", detail: obstacles(wait) });
 
 /** An automatic split, in the scheduler's numbers (06-scheduling.md: split only if ≥ 20% faster). */
 function summarizeSplit(c: SplitChoice, d: Decision): EstimateSummary {

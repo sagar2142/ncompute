@@ -31,6 +31,12 @@ Output: `target\release\bundle\nsis\Ncompute_<version>_x64-setup.exe` (≈ 100 M
 the agent and the engine). Send it to Device B (USB drive, network share, or a message).
 The job environments are not in it: Device B copies them from Device A after joining.
 
+Or without an installer: a preview ZIP from the releases page (`releasing-updates.md`, "Preview
+for your own test computers"). Unzip it on Device B and start `Ncompute\nc-desktop.exe`.
+
+Free disk space for the CUDA environment (3.1 GB): about 5.3 GB on Device A, which keeps a copy
+for its peers for a day, and about 16 GB on Device B. Without it the app says what is missing.
+
 ## 2. Device A: host the group
 
 Close the Ncompute app on Device A if it is open (it would hold UDP 47620), then:
@@ -38,6 +44,9 @@ Close the Ncompute app on Device A if it is open (it would hold UDP 47620), then
 ```powershell
 .\scripts\lan-host.ps1 -Fresh        # add -Gpu to share A's GPU too
 ```
+
+Leave out `-Fresh` to keep the group and its history; it deletes `C:\dev\ncompute-lan`. With a VPN
+or virtual network adapter, pass the Wi-Fi address yourself: `-Ip 192.168.x.y`.
 
 Windows asks once for administrator approval (two firewall rules, local network only). The
 script prints the **join code**.

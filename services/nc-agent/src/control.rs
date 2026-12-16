@@ -285,7 +285,18 @@ pub async fn sign_in(s: &Shared, req: SignInRequest) -> Result<SignInResponse, C
         .send()
         .await?;
     let session: SessionResponse = decode(r).await?;
+    enter(s, &http, base, pin, session).await
+}
 
+/// With a session of an account on the host at `base`: register this computer to the account
+/// and remember both.
+async fn enter(
+    s: &Shared,
+    http: &reqwest::Client,
+    base: String,
+    pin: Option<Vec<u8>>,
+    session: SessionResponse,
+) -> Result<SignInResponse, ControlError> {
     let inventory = s.inventory.read().clone();
     let reg = RegisterDeviceRequest {
         name: s.config.device_name.clone(),
@@ -860,8 +871,8 @@ pub async fn prepare_host_owner(s: &Shared, name: &str) -> Result<(), ControlErr
     Ok(())
 }
 
-/// Sign in again with this computer's device account (its group host and password are
-/// remembered). False when there is none or the host refuses it.
+/// Sign in again with this computer's device account: with its remembered password, else with
+/// the computer's key. False when there is no such account or the host refuses.
 pub async fn relogin(s: &Shared) -> bool {
     let (url, pin) = {
         let c = s.control.read();
@@ -872,6 +883,53 @@ pub async fn relogin(s: &Shared) -> bool {
 }
 
 async fn relogin_at(s: &Shared, url: String, pin: Option<String>) -> bool {
+    if relogin_with_password(s, url.clone(), pin.clone()).await {
+        return true;
+    }
+    match relogin_with_key(s, url, pin).await {
+        Ok(()) => {
+            tracing::info!("signed in again with this computer's key");
+            true
+        }
+        Err(e) => {
+            tracing::info!(error = %e, "no sign-in with this computer's key");
+            false
+        }
+    }
+}
+
+/// The host knows this computer by its key, also when the password of its account is not here:
+/// it joined with an early version that did not keep one. A new account would be refused
+/// then, as the computer is registered to the first.
+async fn relogin_with_key(
+    s: &Shared,
+    url: String,
+    pin: Option<String>,
+) -> Result<(), ControlError> {
+    let base = url.trim_end_matches('/').to_string();
+    let pin = pin
+        .map(hex::decode)
+        .transpose()
+        .map_err(|_| ControlError::Other("invalid pin".into()))?;
+    // The id is this computer's on one host only.
+    let same_host = current_credentials_key(s) == Some(credentials_key(&base, pin.as_deref()));
+    let device_id = s.control.read().device_id.filter(|_| same_host);
+    let device_id = device_id.ok_or(ControlError::NotSignedIn)?;
+    let http = client_with_pin(s, pin.as_deref());
+    let token = new_device_token(s, &http, &base, device_id).await?.token;
+    let r = http
+        .post(format!("{base}/v1/devices/auth/session"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    let session: SessionResponse = decode(r).await?;
+    let email = session.email.clone();
+    enter(s, &http, base, pin, session).await?;
+    let _ = s.db.set_setting(K_LAST_EMAIL, &email).await;
+    Ok(())
+}
+
+async fn relogin_with_password(s: &Shared, url: String, pin: Option<String>) -> bool {
     let decoded_pin = pin.as_ref().and_then(|p| hex::decode(p).ok());
     let key = credentials_key(&url, decoded_pin.as_deref());
     let Ok(Some(stored)) = s.db.get_setting(&key).await else {
@@ -1015,6 +1073,22 @@ async fn device_token(
             return Ok(t.clone());
         }
     }
+    let tok = new_device_token(s, http, base, device_id).await?;
+    let mut c = s.control.write();
+    if c.url.as_deref() != Some(base) || c.device_id != Some(device_id) {
+        return Err(ControlError::NotSignedIn);
+    }
+    c.device_token = Some(tok.token.clone());
+    c.device_token_expires = Some(tok.expires_at);
+    Ok(tok.token)
+}
+
+async fn new_device_token(
+    s: &Shared,
+    http: &reqwest::Client,
+    base: &str,
+    device_id: nc_core::DeviceId,
+) -> Result<DeviceTokenResponse, ControlError> {
     let r = http
         .post(format!("{base}/v1/devices/auth/challenge"))
         .json(&DeviceChallengeRequest { device_id })
@@ -1038,14 +1112,7 @@ async fn device_token(
         })
         .send()
         .await?;
-    let tok: DeviceTokenResponse = decode(r).await?;
-    let mut c = s.control.write();
-    if c.url.as_deref() != Some(base) || c.device_id != Some(device_id) {
-        return Err(ControlError::NotSignedIn);
-    }
-    c.device_token = Some(tok.token.clone());
-    c.device_token_expires = Some(tok.expires_at);
-    Ok(tok.token)
+    decode(r).await
 }
 
 /// Why the owner's own use of this computer holds back shared work right now, if it does
@@ -1091,6 +1158,9 @@ fn summarize(s: &Shared) -> Option<DeviceHeartbeat> {
                     vram_used_bytes: g.vram_used_bytes,
                     vram_total_bytes: g.vram_total_bytes,
                     power_w: g.power_w,
+                    clock_mhz: g.graphics_clock_mhz,
+                    pstate: g.pstate,
+                    clock_events: g.throttle_reasons.clone(),
                 })
                 .collect(),
             on_ac: sm.power.on_ac,

@@ -142,6 +142,33 @@ for step in range(steps):
 ncompute.result({"loss": loss.item()})
 `;
 
+const pytorchSweep = `import json, os
+import torch
+import ncompute
+
+params = json.loads(os.environ["NC_PARAMETERS"])
+torch.manual_seed(0)
+x = torch.randn(2048, 16)
+y = x[:, :4].sum(dim=1, keepdim=True)
+model = torch.nn.Linear(16, 1)
+optimizer = torch.optim.AdamW(model.parameters(), lr=params["learning_rate"])
+
+steps = 200
+for step in range(1, steps + 1):
+    optimizer.zero_grad()
+    loss = torch.nn.functional.mse_loss(model(x), y)
+    loss.backward()
+    optimizer.step()
+    if step % 10 == 0:
+        ncompute.progress(step / steps, step=step)
+
+ncompute.result({"loss": loss.item(), "parameters": params})
+`;
+
+/** The values a new sweep starts with, for its starter code. */
+export const sweepStart = (r: RuntimeId) =>
+  r === "cuda" || r === "pytorch" ? { name: "learning_rate", values: "[0.003, 0.01, 0.03]" } : { name: "n", values: "[10000, 50000, 100000]" };
+
 export const cudaScript = `from pathlib import Path
 import json, os
 import ncompute
@@ -173,21 +200,34 @@ torch.save(model.state_dict(), Path("/nc/out/model.pt"))
 ncompute.result({"loss": torch.nn.functional.mse_loss(model(x), y).item(), "gpu": torch.cuda.get_device_name(0), "parameters": params})
 `;
 
-const training = `import torch
+const training = `import copy
+import torch
 from ncompute.training import run_round
 
+STEPS = 200  # what each computer does on its own in a round, before the models are averaged
+
 torch.manual_seed(42)
-x = torch.randn(4096, 16)
-y = x[:, :4].sum(dim=1, keepdim=True)
-model = torch.nn.Linear(16, 1).cuda()
-optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+x = torch.randn(16384, 16)
+y = torch.sin(x[:, :4]).sum(dim=1, keepdim=True)
+model = torch.nn.Sequential(torch.nn.Linear(16, 64), torch.nn.Tanh(), torch.nn.Linear(64, 1)).cuda()
+# With this one, a round moves the shared model to the average of what the computers learned.
+optimizer = torch.optim.SGD(model.parameters(), lr=1.0)
 
-def shard_loss(model, rank, workers):
-    start, end = len(x) * rank // workers, len(x) * (rank + 1) // workers
-    loss = torch.nn.functional.mse_loss(model(x[start:end].cuda()), y[start:end].cuda())
-    return loss, end - start
+def train_shard(model, rank, workers):
+    data, target = x[rank::workers].cuda(), y[rank::workers].cuda()  # this computer's share
+    local = copy.deepcopy(model)
+    steps = torch.optim.AdamW(local.parameters(), lr=0.003)
+    for _ in range(STEPS):
+        batch = torch.randint(len(data), (256,), device="cuda")
+        loss = torch.nn.functional.mse_loss(local(data[batch]), target[batch])
+        steps.zero_grad()
+        loss.backward()
+        steps.step()
+    # A round collects gradients. The gradient of this sum is what the steps above changed.
+    learned = sum((p * (p - q).detach()).sum() for p, q in zip(model.parameters(), local.parameters()))
+    return learned - learned.detach() + loss.detach(), len(data)
 
-run_round(model, optimizer, shard_loss)
+run_round(model, optimizer, train_shard)
 `;
 
 const bashScript = `#!/usr/bin/env bash
@@ -308,7 +348,7 @@ export function starter(k: JobKind, r: RuntimeId): string {
   if (r === "bash") return k === "batch" ? bashBatch : k === "sweep" ? bashSweep : bashScript;
   if (r === "node") return k === "batch" ? nodeBatch : k === "sweep" ? nodeSweep : nodeScript;
   if (k === "batch") return pythonBatch;
-  if (k === "sweep") return r === "cuda" ? cudaScript : pythonSweep;
+  if (k === "sweep") return r === "cuda" ? cudaScript : r === "pytorch" ? pytorchSweep : pythonSweep;
   return r === "cuda" ? cudaScript : r === "pytorch" ? pytorchScript : pythonScript;
 }
 

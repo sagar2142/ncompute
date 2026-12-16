@@ -4,6 +4,7 @@
 // (ncompute.objects.input_dir). Verifies every byte (SHA-256 at the producer = SHA-256 at
 // the consumer), that the producers ran on both devices (so at least one object crossed the
 // network), and that the objects are listed on the group with their holders.
+// A large object afterwards: read-only, byte for byte, and fast, twice.
 import { A_DIR, agent, B_DIR, B_NAME, follow, shareForTest, sleep, spec, waitSchedulable } from "./agent.mjs";
 
 const A = agent(A_DIR);
@@ -70,4 +71,46 @@ check(parts.every((p) => seen[p.result?.name]?.sha256 === p.result?.sha256 && se
 check(new Set(parts.map(where)).size === 2, "the producers ran on both devices (one object crossed the network)");
 check(g.result?.inputs_writable === false, "object inputs are mounted read-only");
 check((g.objects ?? []).length === 2 && g.objects.every((o) => o.holders.length >= 1), "objects listed on the group with holders");
+
+// A large object (an AI model, say) is kept on the engine's own disk where this computer's
+// folders are slow to read for a job (Windows, macOS; ADR-0035), and the next job finds it there.
+const MiB = 2 ** 20, SIZE = 64;
+const make = await A.post(`/v1/rooms/${room.id}/jobs`, spec("large-object", `
+import hashlib, os, ncompute
+from ncompute import objects
+d = objects.output_dir("weights"); os.makedirs(os.path.join(d, "sub"))
+h = hashlib.sha256()
+with open(os.path.join(d, "sub", "weights.bin"), "wb") as f:
+    for _ in range(${SIZE}):
+        b = os.urandom(2**20); f.write(b); h.update(b)
+open(os.path.join(d, "config.json"), "w").write("{}")
+ncompute.result(h.hexdigest())
+`));
+const made = await follow(A, make.id, { timeoutMs: 180000 });
+check(made.state === "SUCCEEDED", `a job published a ${SIZE} MiB object`);
+const reader = `
+import hashlib, mmap, os, time, ncompute
+from ncompute import objects
+d = objects.input_dir("weights"); p = os.path.join(d, "sub", "weights.bin")
+t = time.perf_counter()
+with open(p, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+    x = 0
+    for i in range(0, len(m), 4096): x ^= m[i]   # how a model file is read
+s = time.perf_counter() - t
+try:
+    open(os.path.join(d, "x"), "w"); writable = True
+except OSError: writable = False
+ncompute.result({"sha256": hashlib.sha256(open(p, "rb").read()).hexdigest(), "config": open(os.path.join(d, "config.json")).read(),
+    "own_mount": os.path.ismount(d), "writable": writable, "mb_per_s": round(${SIZE} / s)})
+`;
+const slowFolders = process.platform !== "linux";
+for (const n of [1, 2]) {
+  const t0 = Date.now();
+  const j = await A.post(`/v1/rooms/${room.id}/jobs`, spec(`reads-large-object-${n}`, reader, { objects: [{ scope: make.id, name: "weights" }] }));
+  const r = await follow(A, j.id, { timeoutMs: 180000 });
+  console.log(`  read ${n}: ${JSON.stringify(r.result)} in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+  check(r.state === "SUCCEEDED" && r.result?.sha256 === made.result && r.result?.config === "{}", `job ${n} read exactly the bytes that were published${r.error ? ` (${r.error})` : ""}`);
+  check(r.result?.writable === false, `job ${n} cannot change the object`);
+  if (slowFolders) check(r.result?.own_mount === true && r.result.mb_per_s > 200, `job ${n} read it from the engine's disk (memory-mapped at ${r.result?.mb_per_s} MB/s)`);
+}
 if (!ok) process.exit(1);

@@ -25,10 +25,10 @@ const TRIGGER: Record<RebalanceDecisionView["trigger"], string> = {
 export function Migration({ go }: { go: (p: string) => void }) {
   const { status } = useAgent();
   const signedIn = !!status?.control_plane.signed_in_as;
-  const rooms = usePoll(() => (signedIn ? api.rooms() : Promise.resolve([] as RoomView[])), 15000, [signedIn]);
+  const rooms = usePoll(() => (signedIn ? api.rooms() : Promise.resolve([] as RoomView[])), 15000, [signedIn], "rooms");
   const room = rooms.data?.[0];
-  const jobs = usePoll(() => (room ? api.jobs(room.id) : Promise.resolve([] as JobView[])), 3000, [room?.id]);
-  const migrations = usePoll(() => (room ? api.migrations(room.id) : Promise.resolve([] as MigrationView[])), 2000, [room?.id]);
+  const jobs = usePoll(() => (room ? api.jobs(room.id) : Promise.resolve([] as JobView[])), 3000, [room?.id], "jobs");
+  const migrations = usePoll(() => (room ? api.migrations(room.id) : Promise.resolve([] as MigrationView[])), 2000, [room?.id], "migrations");
   const decisions = usePoll(() => (room ? api.rebalance(room.id) : Promise.resolve([] as RebalanceDecisionView[])), 5000, [room?.id]);
 
   if (!signedIn || !room) {
@@ -81,8 +81,8 @@ function MoveRow({ job, room, onDone }: { job: JobView; room: RoomView; onDone: 
           on {job.lease_holder_name} · epoch {job.epoch} · {job.progress ? `${(job.progress.fraction * 100).toFixed(0)}%` : "starting"} · {job.spec.checkpoint.adapter}
         </div>
       </div>
-      <div className="flex items-center gap-2">
-        <select className={inputClass} value={dest} onChange={(e) => setDest(e.target.value)}>
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <select className={`${inputClass} min-w-[200px]`} value={dest} onChange={(e) => setDest(e.target.value)}>
           <option value="">Best compatible computer</option>
           {targets.map((d) => (
             <option key={d.id} value={d.id}>{d.name}</option>
@@ -133,7 +133,7 @@ function MigrationCard({ m }: { m: MigrationView }) {
         ) : (
           m.reason && <div className="text-xs text-ink-2">Reason: {m.reason}</div>
         )}
-        <ol className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs sm:grid-cols-4 lg:grid-cols-7">
+        <ol className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs @min-[520px]:grid-cols-4 @min-[820px]:grid-cols-7">
           {STEPS.map((s, i) => (
             <li key={s} className="flex items-center gap-1.5">
               <span className={`inline-flex size-4 items-center justify-center rounded-[4px] text-[9px] font-semibold ${reached.has(s) ? "bg-accent text-accent-fg" : "bg-surface-3 text-ink-3"}`}>{i + 1}</span>
@@ -142,7 +142,7 @@ function MigrationCard({ m }: { m: MigrationView }) {
           ))}
         </ol>
         {failed && <Notice tone="warn">{m.error ?? "migration failed"}. {m.state === "ROLLED_BACK" ? "The source resumed from where it paused; no progress was lost." : ""}</Notice>}
-        <div className="grid grid-cols-2 gap-4 text-[13px] sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-4 text-[13px] @min-[520px]:grid-cols-4">
           <Metric label="Checkpoint" value={ck ? `${bytes(ck.size_bytes)} · ${ms(ck.create_ms)}` : "—"} sub={ck ? `seq ${ck.seq} · ${bytes(ck.new_bytes)} new after dedup` : undefined} />
           <Metric label="Transfer" value={rs?.transfer ? `${bytes(rs.transfer.bytes_on_wire)} · ${ms(rs.transfer.ms)}` : "—"} sub={rs?.transfer ? `${rs.transfer.chunks_fetched} chunks fetched · ${rs.transfer.chunks_already_present} already present` : undefined} />
           <Metric label="Restore" value={ms(rs?.restore_ms)} sub="launch → verified state" />
@@ -197,38 +197,27 @@ function RebalanceLog({ rows }: { rows: RebalanceDecisionView[] }) {
         its cost. One move per job per 10 minutes. A computer that is already critical stops its work immediately instead.
       </p>
       {rows.length > 0 && (
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="text-ink-2">
-              <tr className="border-b border-line">
-                <th className="py-1.5 pr-3 font-medium">When</th>
-                <th className="py-1.5 pr-3 font-medium">Job</th>
-                <th className="py-1.5 pr-3 font-medium">On</th>
-                <th className="py-1.5 pr-3 font-medium">Trigger</th>
-                <th className="py-1.5 pr-3 font-medium">Outcome</th>
-                <th className="py-1.5 font-medium">Why</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-line">
-              {rows.map((r) => (
-                <tr key={r.id} className="align-top">
-                  <td className="num whitespace-nowrap py-1.5 pr-3 text-ink-2">{ago(r.at)}</td>
-                  <td className="py-1.5 pr-3 text-ink">{r.job_name}</td>
-                  <td className="py-1.5 pr-3 text-ink">{r.source_name}</td>
-                  <td className="whitespace-nowrap py-1.5 pr-3 text-ink">{TRIGGER[r.trigger] ?? r.trigger}</td>
-                  <td className="whitespace-nowrap py-1.5 pr-3">
-                    {r.outcome === "migrate" ? (
-                      <span className="font-medium text-accent">Moved{r.detail.destination ? ` → ${r.detail.destination}` : ""}</span>
-                    ) : (
-                      <span className="text-ink-2">Held</span>
-                    )}
-                  </td>
-                  <td className="py-1.5 text-ink-2">{r.reason}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <ul className="divide-y divide-line border-t border-line text-xs">
+          {rows.map((r) => (
+            <li key={r.id} className="grid gap-x-5 gap-y-1 py-2.5 @min-[820px]:grid-cols-[minmax(200px,280px)_minmax(0,1fr)]">
+              <div className="min-w-0">
+                <div className="text-[13px] font-medium text-ink [overflow-wrap:anywhere]">{r.job_name}</div>
+                <div className="num mt-0.5 text-ink-3">on {r.source_name} · {ago(r.at)}</div>
+              </div>
+              <div className="min-w-0">
+                <div className="text-ink">
+                  {r.outcome === "migrate" ? (
+                    <span className="font-medium text-accent">Moved{r.detail.destination ? ` to ${r.detail.destination}` : ""}</span>
+                  ) : (
+                    <span className="font-medium">Held</span>
+                  )}
+                  <span className="text-ink-2"> · {TRIGGER[r.trigger] ?? r.trigger}</span>
+                </div>
+                <div className="mt-0.5 text-ink-2 [overflow-wrap:anywhere]">{r.reason}</div>
+              </div>
+            </li>
+          ))}
+        </ul>
       )}
     </Card>
   );

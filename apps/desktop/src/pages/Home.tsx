@@ -3,21 +3,22 @@ import { Icon } from "../components/icons";
 import { InviteShare } from "../components/InviteShare";
 import { Bar, Button, Card, Columns, CopyField, cx, Empty, Grid, imageLabel, Modal, Notice, Page, Progress, StatusBadge, Tag, Toggle } from "../components/ui";
 import { AgentError, api } from "../lib/api";
-import { bytes, pct, temp } from "../lib/format";
-import { useAgent, usePoll } from "../lib/store";
+import { bytes, duration, gpuLine, gpuResting, pct, temp } from "../lib/format";
+import { useAgent, usePoll, useTelemetry } from "../lib/store";
 import type { DeviceView, JoinCodeResponse, LocalTask, Notification, RoomView, SharingPolicy } from "../lib/types";
 import { useAccountName } from "./Auth";
 
 /** Home: this computer (am I sharing, is it healthy, what runs here) and the group. */
 export function Home({ go }: { go: (p: string) => void }) {
-  const { latest, status, inventory } = useAgent();
+  const { status, inventory } = useAgent();
+  const { latest } = useTelemetry();
   const signedIn = !!status?.control_plane.signed_in_as;
-  const policy = usePoll(() => api.sharing(), 4000);
-  const engine = usePoll(() => api.engine(), 3000);
-  const tasks = usePoll(() => api.localTasks(), 3000);
-  const rooms = usePoll(() => (signedIn ? api.rooms() : Promise.resolve([] as RoomView[])), 6000, [signedIn]);
-  const devices = usePoll(() => (signedIn ? api.devices() : Promise.resolve([] as DeviceView[])), 5000, [signedIn]);
-  const notes = usePoll(() => api.notifications(), 6000);
+  const policy = usePoll(() => api.sharing(), 4000, [], "sharing");
+  const engine = usePoll(() => api.engine(), 3000, [], "engine");
+  const tasks = usePoll(() => api.localTasks(), 3000, [], "tasks");
+  const rooms = usePoll(() => (signedIn ? api.rooms() : Promise.resolve([] as RoomView[])), 6000, [signedIn], "rooms");
+  const devices = usePoll(() => (signedIn ? api.devices() : Promise.resolve([] as DeviceView[])), 5000, [signedIn], "devices");
+  const notes = usePoll(() => api.notifications(), 6000, [], "notifications");
   const [inviteFor, setInviteFor] = useState<RoomView | null>(null);
   const [sharingError, setSharingError] = useState<string | null>(null);
   const { name } = useAccountName();
@@ -67,16 +68,16 @@ export function Home({ go }: { go: (p: string) => void }) {
       {sharingError && <Notice tone="error">{sharingError}</Notice>}
       {/* Sharing state */}
       <section className="panel overflow-hidden">
-        <div className="flex flex-wrap items-center gap-5 px-6 py-5">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-4 px-5 py-5 @min-[640px]:px-6">
           <div className={cx("flex size-12 shrink-0 items-center justify-center rounded-[8px]", p?.enabled ? "bg-accent text-white" : "bg-surface-3 text-ink-3")}>
             {p?.enabled ? <Icon.Bolt size={22} /> : <Icon.Pause size={22} />}
           </div>
-          <div className="min-w-0 flex-1">
+          <div className="min-w-[220px] flex-1">
             <div className="flex flex-wrap items-center gap-2.5">
               <h2 className="text-[17px] font-semibold tracking-[-0.01em] text-ink">{p?.enabled ? "Sharing is on" : "Sharing is paused"}</h2>
               {latest && <StatusBadge state={latest.health.overall} />}
             </div>
-            <p className="mt-1 truncate text-[13px] text-ink-2">{p ? limits(p, gpuInfo?.name) : "…"}</p>
+            <p className="mt-1 text-[13px] text-ink-2">{p ? limits(p, gpuInfo?.name) : "…"}</p>
           </div>
           <div className="flex items-center gap-2">
             <Button variant="ghost" onClick={() => go("sharing")}>
@@ -88,7 +89,7 @@ export function Home({ go }: { go: (p: string) => void }) {
             </div>
           </div>
         </div>
-        <div className="grid grid-cols-1 divide-y divide-line border-t border-line bg-surface-2/60 sm:grid-cols-3 sm:divide-x sm:divide-y-0">
+        <div className="grid grid-cols-1 divide-y divide-line border-t border-line bg-surface-2/60 @min-[720px]:grid-cols-3 @min-[720px]:divide-x @min-[720px]:divide-y-0">
           <Strip icon={<Icon.Engine size={15} />} label="Engine">
             {engine.data?.available ? (
               <span className="text-ink">Running{engine.data.gpu ? " · GPU ready" : ""}</span>
@@ -124,7 +125,8 @@ export function Home({ go }: { go: (p: string) => void }) {
           icon={<Icon.Gpu size={14} />}
           label="Graphics"
           value={gpuSample?.utilization_pct ?? null}
-          detail={gpuSample ? `${pct(gpuSample.utilization_pct)} busy · ${temp(gpuSample.temperature_c)}` : "No NVIDIA GPU"}
+          none={gpuSample && gpuResting(gpuSample) ? "Idle" : undefined}
+          detail={gpuSample ? gpuLine(gpuSample) : "No NVIDIA GPU"}
         />
         <Gauge
           icon={s?.power.on_ac === false ? <Icon.Battery size={14} /> : <Icon.Plug size={14} />}
@@ -172,7 +174,7 @@ export function Home({ go }: { go: (p: string) => void }) {
                             <span className="truncate text-[13px] font-medium text-ink">{x.name}</span>
                             {x.id === status?.device_id && <Tag tone="accent">This computer</Tag>}
                           </div>
-                          <div className="num mt-0.5 truncate text-[11px] text-ink-3">{conditionLine(x)}</div>
+                          <div className="num mt-0.5 text-[11px] text-ink-3">{conditionLine(x)}</div>
                         </div>
                         {x.online ? <StatusBadge state={x.health} /> : <Tag>Offline</Tag>}
                       </button>
@@ -198,14 +200,14 @@ export function Home({ go }: { go: (p: string) => void }) {
       </Columns>
 
       {/* What this computer is doing for the group: one row, cards of equal height. */}
-      <div className={cx("grid grid-cols-1 items-stretch gap-5", fetching.length > 0 && "lg:grid-cols-2")}>
+      <div className={cx("grid grid-cols-1 items-stretch gap-5", fetching.length > 0 && "@min-[820px]:grid-cols-2")}>
         <Card title="Running on this computer" aside={<button className="font-medium text-accent hover:underline" onClick={() => go("workloads")}>All jobs</button>}>
           {running.length === 0 ? (
             <p className="flex items-center gap-2.5 text-xs text-ink-3">
               <Icon.Jobs size={14} /> No jobs from the group are running here right now.
             </p>
           ) : (
-            <div className={cx("grid grid-cols-1 gap-x-8 gap-y-3", fetching.length === 0 && "lg:grid-cols-2")}>
+            <div className={cx("grid grid-cols-1 gap-x-8 gap-y-3", fetching.length === 0 && "@min-[820px]:grid-cols-2")}>
               {running.slice(0, 4).map((t) => (
                 <TaskRow key={t.job_id} t={t} />
               ))}
@@ -286,7 +288,7 @@ function deviceLine(d: RoomView["devices"][number]): string {
 
 function Strip({ icon, label, children }: { icon: ReactNode; label: string; children: ReactNode }) {
   return (
-    <div className="flex items-center gap-3 px-6 py-3">
+    <div className="flex items-center gap-3 px-5 py-3 @min-[640px]:px-6">
       <span className="text-ink-3">{icon}</span>
       <span className="text-xs text-ink-3">{label}</span>
       <span className="ml-auto truncate text-[13px] font-medium">{children}</span>
@@ -294,7 +296,7 @@ function Strip({ icon, label, children }: { icon: ReactNode; label: string; chil
   );
 }
 
-function Gauge({ icon, label, value, detail, warn }: { icon: ReactNode; label: string; value: number | null; detail: string; warn?: boolean }) {
+function Gauge({ icon, label, value, none = "—", detail, warn }: { icon: ReactNode; label: string; value: number | null; /** Shown without a value. */ none?: string; detail: string; warn?: boolean }) {
   const v = value === null ? null : Math.max(0, Math.min(100, value));
   return (
     <div className="panel min-w-0 px-5 py-4">
@@ -303,7 +305,7 @@ function Gauge({ icon, label, value, detail, warn }: { icon: ReactNode; label: s
           <span className="text-ink-3">{icon}</span>
           {label}
         </span>
-        <span className="num text-[20px] font-semibold tracking-[-0.01em] text-ink">{v === null ? "—" : `${Math.round(v)}%`}</span>
+        <span className="num text-[20px] font-semibold tracking-[-0.01em] text-ink">{v === null ? none : `${Math.round(v)}%`}</span>
       </div>
       <div className="mt-3">
         <Bar value={v} tone={warn ? "warn" : "accent"} />
@@ -319,9 +321,10 @@ function TaskRow({ t }: { t: LocalTask }) {
     <div>
       <div className="flex justify-between gap-3 text-xs">
         <span className="truncate font-medium text-ink">{t.name}</span>
-        <span className="num shrink-0 text-ink-3">{f !== null ? pct(f * 100) : `${Math.round(t.running_for_s)} s`}</span>
+        <span className="num shrink-0 text-ink-3">{f !== null ? pct(f * 100) : `running for ${duration(t.running_for_s)}`}</span>
       </div>
-      <div className="mt-1.5">{f !== null ? <Progress value={f} max={1} tone="ok" /> : <Progress tone="ok" />}</div>
+      {/* A job that reports no progress gets no bar: one that only moves says nothing and costs power for hours. */}
+      {f !== null && <div className="mt-1.5"><Progress value={f} max={1} tone="ok" /></div>}
     </div>
   );
 }

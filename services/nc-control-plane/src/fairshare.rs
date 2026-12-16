@@ -260,12 +260,12 @@ pub async fn make_room(s: &AppState) -> anyhow::Result<()> {
             Err(_) => continue,
         };
         // So do packages that are not installed yet (ADR-0029).
-        if spec.packages.is_some() {
-            match crate::environments::ready(s, room, &spec)
-                .await
-                .map_err(|e| anyhow::anyhow!("{:?}", e.body))?
-            {
-                Some(env) => objects.push(env),
+        let packages = crate::environments::installed(s, room, &spec)
+            .await
+            .map_err(|e| anyhow::anyhow!("{:?}", e.body))?;
+        if let Some(p) = &packages {
+            match p.copy() {
+                Some(env) => objects.push(env.clone()),
                 None => continue,
             }
         }
@@ -274,7 +274,10 @@ pub async fn make_room(s: &AppState) -> anyhow::Result<()> {
             Some(d) => Some(d),
             None => crate::objects::data_source(&objects),
         };
-        let candidates = load_candidates(&mut tx, s, room, &spec, data.as_ref()).await?;
+        let mut candidates = load_candidates(&mut tx, s, room, &spec, data.as_ref()).await?;
+        if let Some(p) = &packages {
+            p.mark(&mut candidates);
+        }
         tx.rollback().await?;
         let request = JobRequest {
             spec: &spec,
@@ -549,7 +552,7 @@ async fn carry_on(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::TimeZone;
 
@@ -627,10 +630,11 @@ mod tests {
     }
 
     /// A healthy computer sharing 8 cores, `used` of them granted to running jobs.
-    fn computer(name: &str, used: u64) -> Candidate {
+    pub(crate) fn computer(name: &str, used: u64) -> Candidate {
         Candidate {
             device_id: DeviceId::new(),
             name: name.into(),
+            arch: "x86_64".into(),
             online: true,
             health: nc_core::health::HealthState::Healthy,
             confidence: nc_core::health::Confidence::High,
@@ -654,6 +658,7 @@ mod tests {
             relative_speed: None,
             reliability: 1.0,
             suspect: None,
+            packages_missing: None,
             declined: None,
             admission: None,
             active_jobs: 0,
@@ -662,7 +667,7 @@ mod tests {
         }
     }
 
-    fn spec(cpu: u64, priority: Priority) -> JobSpec {
+    pub(crate) fn spec(cpu: u64, priority: Priority) -> JobSpec {
         let mut s: JobSpec = serde_json::from_value(serde_json::json!({
             "name": "j", "image": "ncompute/worker-python:3.12-cpu", "command": [], "env": {},
             "resources": { "cpu_millicores": cpu, "memory_bytes": 1u64 << 28, "storage_bytes": 0, "gpu": null },

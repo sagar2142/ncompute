@@ -520,6 +520,27 @@ async fn accounts_sign_out_password_claim_and_limits() {
         .await
         .unwrap();
     assert!(r.status().is_success(), "{}", r.status());
+    // Such a computer gets into its own account with its key when its password is gone.
+    let own: SessionResponse = r.json().await.unwrap();
+    let session = |bearer: String| {
+        let http = http.clone();
+        let base = base.clone();
+        async move {
+            http.post(format!("{base}/v1/devices/auth/session"))
+                .bearer_auth(bearer)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let pc = common::register_device(&http, &base, &own.token, "old-laptop").await;
+    let again: SessionResponse = session(pc.token).await.json().await.unwrap();
+    assert_eq!(again.account_id, own.account_id);
+    assert_eq!(me(again.token).await, 200);
+    // Not into a person's account, and not with anything but a device token.
+    let daves = common::register_device(&http, &base, &dave.token, "daves-laptop").await;
+    assert_eq!(session(daves.token).await.status(), 403);
+    assert_eq!(session(dave.token.clone()).await.status(), 401);
 
     db.drop().await;
 }

@@ -15,7 +15,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { A_DIR, agent, B_DIR, B_NAME, follow, REPO, shareForTest, sleep, spec, waitSchedulable } from "./agent.mjs";
+import { A_DIR, agent, B_DIR, B_NAME, B_REMOTE, follow, REPO, shareForTest, sleep, spec, waitSchedulable } from "./agent.mjs";
 
 const PYTHON_IMAGE = "ncompute/worker-python:3.12-cpu";
 const NODE_IMAGE = "ncompute/worker-node:26";
@@ -24,6 +24,8 @@ const A = agent(A_DIR);
 const B = agent(B_DIR);
 const room = (await A.get("/v1/rooms"))[0];
 const bId = room.devices.find((d) => d.name === B_NAME).id;
+// A group of real computers can hold two entries with one name (a laptop that joined again).
+const bRef = B_REMOTE ? bId : B_NAME;
 const aDev = room.devices.find((d) => d.name !== B_NAME && d.name !== "agent-c");
 
 // Both owners opt in and allow the Node.js image (new groups get it by default; the test
@@ -183,7 +185,8 @@ const failedRows = batchStages.filter((s) => NOT_OK.includes(s.state)).map((s) =
 check(batch.state !== "SUCCEEDED", `the batch did not succeed (${batch.state}) with two failing rows`);
 check(batchStages.filter((s) => s.state === "FAILED").map((s) => rows[s.partition].values.name).sort().join() === "b,e",
   `exactly rows b and e failed (${failedRows.join(", ")} did not succeed)`);
-const batchDevices = new Set(batchStages.filter((s) => s.state === "SUCCEEDED").map(ranOn));
+// Where every row ran, the failing ones as well: a faster computer rightly takes more rows.
+const batchDevices = new Set(batchStages.map(ranOn).filter(Boolean));
 check(batchDevices.size === 2, `the batch spread over both computers (${[...batchDevices].join(", ")})`);
 
 const rerunBatch = failedOnly(batch, batchStages);
@@ -241,7 +244,7 @@ writeFileSync(program, `import json, sys
 sys.path.insert(0, ${JSON.stringify(join(REPO, "python", "ncompute-sdk", "src"))})
 import ncompute
 
-@ncompute.remote(group=${JSON.stringify(room.name)}, computers=[${JSON.stringify(B_NAME)}], cpu=0.5, memory="256 MiB", retries=0)
+@ncompute.remote(group=${JSON.stringify(room.name)}, computers=[${JSON.stringify(bRef)}], cpu=0.5, memory="256 MiB", retries=0)
 def collatz_steps(n, limit=10_000):
     steps = 0
     while n != 1 and steps < limit:
@@ -249,7 +252,7 @@ def collatz_steps(n, limit=10_000):
         steps += 1
     return {"steps": steps}
 
-@ncompute.remote(group=${JSON.stringify(room.name)}, computers=[${JSON.stringify(B_NAME)}], cpu=0.5, memory="256 MiB", retries=0)
+@ncompute.remote(group=${JSON.stringify(room.name)}, computers=[${JSON.stringify(bRef)}], cpu=0.5, memory="256 MiB", retries=0)
 def divide(a, b):
     return a / b
 

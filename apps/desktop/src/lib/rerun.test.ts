@@ -34,6 +34,17 @@ describe("rerunning failed items", () => {
     expect(planLabel(second.spec.plan!, 0)).toBe("batch = 8, rate = 0.2");
   });
 
+  it("does not count or rerun trials the sweep stopped early as failures", () => {
+    const j = job(sweep, ["SUCCEEDED", "CANCELLED", "FAILED", "CANCELLED"]);
+    j.children![1]!.error = "Stopped early: best loss 1.02 by step 8 was higher than the median 0.0751 of 3 other trials.";
+    j.children![3]!.error = "cancelled by its submitter";
+    expect(pieceCounts(j)).toEqual({ ok: 1, failed: 2, stopped: 1, total: 4, noun: "trial" });
+    expect(failedOnly(j)!.spec.plan).toEqual({ ...sweep, trials: [2, 3] });
+    const onlyStopped = job(sweep, ["SUCCEEDED", "SUCCEEDED", "SUCCEEDED", "CANCELLED"]);
+    onlyStopped.children![3]!.error = "Stopped early: best loss 1.02 by step 8 was higher than the median 0.0751 of 3 other trials.";
+    expect(failedOnly(onlyStopped)).toBeNull();
+  });
+
   it("offers nothing when everything succeeded or the job is not a batch or sweep", () => {
     expect(failedOnly(job(sweep, ["SUCCEEDED", "SUCCEEDED", "SUCCEEDED", "SUCCEEDED"]))).toBeNull();
     expect(pieceCounts({ spec: { plan: null }, children: [] } as unknown as JobView)).toBeNull();

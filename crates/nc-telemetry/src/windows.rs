@@ -164,6 +164,8 @@ unsafe fn wide_to_string(p: *const u16) -> String {
 
 pub(crate) struct WindowsSource {
     pdh: Option<Pdh>,
+    watch: crate::zones::ZoneWatch,
+    started: std::time::Instant,
 }
 
 const COUNTERS: &[(&str, &str)] = &[
@@ -194,6 +196,8 @@ impl WindowsSource {
     pub fn new() -> Self {
         Self {
             pdh: Pdh::open(COUNTERS),
+            watch: crate::zones::ZoneWatch::default(),
+            started: std::time::Instant::now(),
         }
     }
 
@@ -203,7 +207,9 @@ impl WindowsSource {
         pdh.value("freq").map(|v| v as u32).filter(|v| *v > 0)
     }
 
-    pub fn sample_cpu(&mut self) -> PlatformCpu {
+    /// `load`: processor use in percent, to tell thermal zones that only hold a constant.
+    pub fn sample_cpu(&mut self, load: f32) -> PlatformCpu {
+        let now_s = self.started.elapsed().as_secs_f64();
         let Some(pdh) = self.pdh.as_ref() else {
             return PlatformCpu::default();
         };
@@ -235,8 +241,15 @@ impl WindowsSource {
                 }
             })
             .collect();
+        let watch = &mut self.watch;
+        let constant: Vec<bool> = thermal_zones
+            .iter()
+            .map(|z| watch.is_constant(&z.name, z.temperature_c, load, now_s))
+            .collect();
         let hottest = thermal_zones
             .iter()
+            .zip(constant)
+            .filter_map(|(z, constant)| (!constant).then_some(z))
             .max_by(|a, b| a.temperature_c.total_cmp(&b.temperature_c));
         PlatformCpu {
             effective_mhz,
@@ -267,7 +280,7 @@ impl WindowsSource {
         } else {
             SensorStatus::unavailable("PDH performance limit counter unavailable")
         };
-        let zones = self.sample_cpu().thermal_zones.len();
+        let zones = self.sample_cpu(0.0).thermal_zones.len();
         s.cpu_temperature = if zones > 0 {
             SensorStatus {
                 available: true,

@@ -12,6 +12,7 @@
 //! deadline even if this agent dies.
 
 use crate::control::{self, ControlError};
+use crate::environments::{Content, acquire};
 use crate::state::Shared;
 use chrono::Utc;
 use nc_api::control::{
@@ -82,6 +83,8 @@ struct Task {
     started: Instant,
     started_at: chrono::DateTime<Utc>,
     progress: Option<JobProgress>,
+    /// What happens before the program starts, for the job's page (files being copied).
+    preparing: Option<String>,
     pending_logs: VecDeque<String>,
     /// Experiment tracking: metrics not yet sent, and the step the next one without a step gets.
     pending_metrics: VecDeque<MetricPoint>,
@@ -142,8 +145,8 @@ pub struct Executor {
     starting: Mutex<HashSet<JobId>>,
     known_images: Mutex<HashSet<String>>,
     work_root: PathBuf,
-    /// Owner label for containers (device fingerprint).
-    owner: String,
+    /// Label value of everything this agent creates in the engine (its device fingerprint).
+    pub(crate) owner: String,
 }
 
 impl Executor {
@@ -811,6 +814,7 @@ async fn run(
             started: Instant::now(),
             started_at: Utc::now(),
             progress: None,
+            preparing: None,
             pending_logs: VecDeque::new(),
             pending_metrics: VecDeque::new(),
             next_metric_step: 0,
@@ -1023,9 +1027,12 @@ async fn execute(
     }
     // Object inputs (Phase 12) and the job's packages (ADR-0029): fetched from their holders,
     // mounted read-only under /nc/in.
+    let mut packages = None;
+    let mut large = Vec::new();
     if !spec.objects.is_empty() || spec.packages.is_some() {
         let t = Instant::now();
-        let fetched = tokio::select! {
+        let fetched;
+        (fetched, packages, large) = tokio::select! {
             _ = stop.cancelled() => return Err("stopped while fetching object inputs".into()),
             r = fetch_object_inputs(s, http, job, ws) => r?,
         };
@@ -1105,6 +1112,40 @@ async fn execute(
         }
     }
     let launch_image = pinned.map_or(spec.image.as_str(), |image| image.id.as_str());
+    // The packages, unpacked once on this computer (ADR-0033). Kept until this function ends.
+    let packages = match packages {
+        None => None,
+        Some((mount, hash)) => {
+            std::fs::create_dir_all(ws.join("in").join(mount)).map_err(|e| e.to_string())?;
+            let env = tokio::select! {
+                _ = stop.cancelled() => return Err("stopped while unpacking the packages".into()),
+                r = acquire(s, &sandbox, launch_image, Content::Packages, &hash) => r?,
+            };
+            Some((mount, env))
+        }
+    };
+    // Large objects, kept on the engine's disk (ADR-0035). The way through the job's folder is
+    // slower but always works, so a copy that fails is no reason to fail the job.
+    let mut objects = Vec::new();
+    for (name, hash) in large {
+        let t = Instant::now();
+        let dest = ws.join("in").join("objects").join(&name);
+        let kept = tokio::select! {
+            _ = stop.cancelled() => return Err("stopped while getting object inputs ready".into()),
+            r = acquire(s, &sandbox, launch_image, Content::Object, &hash) => r,
+        };
+        match kept {
+            Ok(volume) => {
+                std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+                tracing::info!(%job, object = %name, ms = t.elapsed().as_millis() as u64, "object ready on the engine's disk");
+                objects.push((name, volume));
+            }
+            Err(error) => {
+                tracing::warn!(%job, object = %name, %error, "using the job's folder for this object");
+                materialize_object(s, &hash, dest).await?;
+            }
+        }
+    }
     s.executor.known_images.lock().insert(spec.image.clone());
     if let Mode::Prewarm { cmd_id, .. } = mode
         && sandbox
@@ -1147,6 +1188,14 @@ async fn execute(
     }
     let t_launch = Instant::now();
     let network = network_access(spec, &s.policy.read().workloads);
+    // The owner's limit on graphics memory. A card runs one job at a time, so this is also the
+    // job's limit (what it asked for only decides where it fits).
+    let gpu_memory_fraction = gpu_index.and_then(|i| {
+        let inventory = s.inventory.read();
+        let card = inventory.gpus.iter().find(|g| g.index == i)?;
+        let shared = s.policy.read().gpu_share(&card.uuid)?.max_vram_bytes;
+        (shared < card.vram_total_bytes).then(|| shared as f64 / card.vram_total_bytes as f64)
+    });
     let mut task = sandbox
         .launch(&SandboxSpec {
             name: format!("nc-{job}-e{}", epoch.0),
@@ -1159,8 +1208,21 @@ async fn execute(
             memory_bytes: spec.resources.memory_bytes,
             pids_limit: 256,
             gpu_uuid,
+            gpu_memory_fraction,
             network,
             workspace: ws.to_path_buf(),
+            volumes: packages
+                .iter()
+                .map(|(mount, env)| nc_executor::VolumeMount {
+                    volume: env.volume.clone(),
+                    target: format!("/nc/in/{mount}"),
+                })
+                .chain(objects.iter().map(|(name, kept)| nc_executor::VolumeMount {
+                    volume: kept.volume.clone(),
+                    target: format!("/nc/in/objects/{name}"),
+                }))
+                .collect(),
+            scratch: spec.installs.is_some(),
             owner: s.executor.owner.clone(),
         })
         .await
@@ -1524,7 +1586,7 @@ fn spawn_renewals(
                 continue;
             }
             last_attempt = Instant::now();
-            let (progress, logs, metrics) = {
+            let (progress, logs, metrics, preparing) = {
                 let mut t = s.executor.tasks.lock();
                 match t.get_mut(&job) {
                     Some(task) => {
@@ -1533,6 +1595,7 @@ fn spawn_renewals(
                             task.progress.clone(),
                             task.pending_logs.drain(..).take(100).collect::<Vec<_>>(),
                             task.pending_metrics.drain(..n).collect::<Vec<_>>(),
+                            task.preparing.clone(),
                         )
                     }
                     None => break,
@@ -1547,6 +1610,7 @@ fn spawn_renewals(
                     progress,
                     log_lines: logs,
                     metrics,
+                    preparing,
                 },
             )
             .await
@@ -2083,10 +2147,6 @@ fn proxy_allow(w: &nc_core::policy::WorkloadPermissions) -> Vec<String> {
     }
 }
 
-/// Fetch every object input of `job` from its holders into the local store and materialize
-/// it under `ws/in/objects/<name>`, or where the control plane mounts it (a job's package
-/// environment, ADR-0029). This computer then counts as a holder of the environment, so the
-/// group's next job here needs no transfer. Returns the bytes that crossed the network.
 /// Write the results of the jobs this one runs after to `in/after/<job id>.json`.
 async fn fetch_after_results(
     s: &Shared,
@@ -2116,12 +2176,51 @@ async fn fetch_after_results(
     Ok(())
 }
 
+/// A job's package environment: its folder under `/nc/in` and the manifest of its archive.
+type PackageInput = (&'static str, String);
+/// An object that goes to the engine's disk: its name and manifest.
+type LargeObject = (String, String);
+
+/// Copy an object of the local store into a job's folder.
+async fn materialize_object(s: &Shared, hash: &str, dest: PathBuf) -> Result<(), String> {
+    let (cas, hash) = (s.cas.clone(), hash.to_string());
+    tokio::task::spawn_blocking(move || {
+        let h = nc_core::Hash32::from_hex(&hash).map_err(|e| e.to_string())?;
+        let m = cas.get_manifest(&h).map_err(|e| e.to_string())?;
+        cas.materialize(&m, &dest).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// "Copying model: 1.2 GB of 3.1 GB (38%)": the app reads the amounts and the share from it.
+fn copying(what: &str, (done, total): (u64, u64)) -> String {
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
+    let share = (done as f64 / total.max(1) as f64 * 100.0) as u64;
+    if total < 1_000_000_000 {
+        let mb = |b: u64| format!("{} MB", b / 1_000_000);
+        return format!("Copying {what}: {} of {} ({share}%)", mb(done), mb(total));
+    }
+    format!("Copying {what}: {} of {} ({share}%)", gb(done), gb(total))
+}
+
+fn set_preparing(s: &Shared, job: JobId, what: Option<String>) {
+    if let Some(t) = s.executor.tasks.lock().get_mut(&job) {
+        t.preparing = what;
+    }
+}
+
+/// Fetch every object input of `job` from its holders into the local store and copy it to
+/// `ws/in/objects/<name>`, except large ones that are kept on the engine's disk (ADR-0035):
+/// those are returned. A job's package environment (ADR-0029) stays an archive in the store
+/// and is returned; this computer then counts as a holder of it, so the group's next job here
+/// needs no transfer. Also returns the bytes that crossed the network.
 async fn fetch_object_inputs(
     s: &Shared,
     http: &reqwest::Client,
     job: JobId,
     ws: &Path,
-) -> Result<u64, String> {
+) -> Result<(u64, Option<PackageInput>, Vec<LargeObject>), String> {
     let (base, _, token) = control::device_ctx(s, http)
         .await
         .map_err(|e| e.to_string())?;
@@ -2136,43 +2235,64 @@ async fn fetch_object_inputs(
         .map_err(|e| format!("object inputs: {e}"))?;
     let fabric = s.fabric.read().clone().ok_or("peer fabric not running")?;
     let mut wire = 0;
+    let mut packages = None;
+    let mut large = Vec::new();
     for o in objects {
-        let st = nc_transfer::fetch(&fabric, &s.cas, &o.holders, &o.manifest_hash)
-            .await
-            .map_err(|e| format!("object {}: {e}", o.name))?;
-        wire += st.bytes_on_wire;
-        let cas = s.cas.clone();
-        let dest = match o.mount.as_deref() {
-            None => ws.join("in").join("objects").join(&o.name),
-            Some(m @ (nc_core::environment::PYTHON_MOUNT | nc_core::environment::NODE_MOUNT)) => {
-                ws.join("in").join(m)
+        let progress = Arc::new(nc_transfer::FetchProgress::default());
+        let st = {
+            let fetch = nc_transfer::fetch_tracked(
+                &fabric,
+                &s.cas,
+                &o.holders,
+                &o.manifest_hash,
+                progress.clone(),
+            );
+            tokio::pin!(fetch);
+            loop {
+                tokio::select! {
+                    r = &mut fetch => break r,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                        let what = if o.mount.is_some() { "packages" } else { &o.name };
+                        set_preparing(s, job, progress.bytes().map(|b| copying(what, b)));
+                    }
+                }
             }
-            Some(m) => return Err(format!("object {}: unexpected mount {m:?}", o.name)),
         };
-        let held = o.mount.is_some().then(|| (o.id, o.manifest_hash.clone()));
-        let hash = o.manifest_hash.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
-            let h = nc_core::Hash32::from_hex(&hash).map_err(|e| e.to_string())?;
-            let m = cas.get_manifest(&h).map_err(|e| e.to_string())?;
-            cas.materialize(&m, &dest).map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        if let Some((id, manifest_hash)) = held {
+        set_preparing(s, job, None);
+        let st = st.map_err(|e| format!("object {}: {e}", o.name))?;
+        wire += st.bytes_on_wire;
+        if let Some(m) = o.mount.as_deref() {
+            use nc_core::environment::{NODE_MOUNT, PYTHON_MOUNT};
+            let mount = [PYTHON_MOUNT, NODE_MOUNT]
+                .into_iter()
+                .find(|k| *k == m)
+                .ok_or_else(|| format!("object {}: unexpected mount {m:?}", o.name))?;
             // Best effort: without it this computer simply fetches the environment again.
             let r: Result<nc_api::control::ObjectView, _> = post_json(
                 s,
                 http,
-                &format!("/v1/objects/{id}/held"),
-                &nc_api::control::ObjectHeld { manifest_hash },
+                &format!("/v1/objects/{}/held", o.id),
+                &nc_api::control::ObjectHeld {
+                    manifest_hash: o.manifest_hash.clone(),
+                },
             )
             .await;
             if let Err(e) = r {
-                tracing::warn!(%job, object = %id, error = %e, "could not register as a holder of the environment");
+                tracing::warn!(%job, object = %o.id, error = %e, "could not register as a holder of the environment");
             }
+            packages = Some((mount, o.manifest_hash));
+            continue;
         }
+        let h = nc_core::Hash32::from_hex(&o.manifest_hash).map_err(|e| e.to_string())?;
+        let m = s.cas.get_manifest(&h).map_err(|e| e.to_string())?;
+        if crate::environments::suits(s, &m).await {
+            large.push((o.name, o.manifest_hash));
+            continue;
+        }
+        let dest = ws.join("in").join("objects").join(&o.name);
+        materialize_object(s, &o.manifest_hash, dest).await?;
     }
-    Ok(wire)
+    Ok((wire, packages, large))
 }
 
 /// Publish each directory under `ws/out/objects/` as a named object.
@@ -2320,6 +2440,19 @@ pub async fn usage_loop(s: Shared, cancel: CancellationToken) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_how_much_of_a_file_is_here() {
+        assert_eq!(
+            copying("model", (1_200_000_000, 3_098_972_056)),
+            "Copying model: 1.2 GB of 3.1 GB (38%)"
+        );
+        assert_eq!(
+            copying("packages", (55_000_000, 222_095_360)),
+            "Copying packages: 55 MB of 222 MB (24%)"
+        );
+        assert_eq!(copying("empty", (0, 0)), "Copying empty: 0 MB of 0 MB (0%)");
+    }
 
     /// A grant seen by two polls before its admission finished starts once: the second poll
     /// finds the claim (the job is in neither `tasks` nor running yet).

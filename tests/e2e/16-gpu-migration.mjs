@@ -6,9 +6,14 @@
 // bitwise identical to the reference on the same GPU model. Between different GPU models
 // (two laptops, e.g. RTX 3050 → RTX 4060) CUDA libraries pick different kernels, so bitwise
 // identity is not expected: the final loss must then agree to a relative 1e-4.
-// Needs an NVIDIA GPU and ncompute/worker-pytorch:2.5-cu121.
+// Then the release CUDA runtime (ncompute/worker-pytorch:2.14.1-cu130) runs the outer product
+// that rotary embeddings use, which PyTorch 2.14 would otherwise compile with Triton: the
+// sandbox cannot (read-only root, noexec /tmp), so chat models failed on the GPU.
+// Needs an NVIDIA GPU, ncompute/worker-pytorch:2.5-cu121 and, from
+// scripts/build-ai-runtime.ps1, ncompute/worker-pytorch:2.14.1-cu130. With B on another
+// computer (NC_E2E_B_REMOTE=1) all of it uses the release runtime, the one the app installs.
 import { readFileSync } from "node:fs";
-import { A_DIR, agent, B_DIR, B_NAME, follow, sleep, spec, sharedCores } from "./agent.mjs";
+import { A_DIR, agent, B_DIR, B_NAME, B_REMOTE, follow, sleep, spec, sharedCores } from "./agent.mjs";
 
 const A = agent(A_DIR);
 const B = agent(B_DIR);
@@ -28,7 +33,7 @@ for (const api of [A, B]) {
     enabled: true,
     cpu: { max_cores: await sharedCores(api), max_utilization_pct: 100 },
     memory: { max_bytes: 6 * 2 ** 30 },
-    storage: { max_bytes: 4 * 2 ** 30 },
+    storage: { max_bytes: Math.max(p.storage?.max_bytes ?? 0, 4 * 2 ** 30) },
     power: { allow_on_battery: true, min_battery_pct: 40 },
     gpus: [{ uuid: gpu.uuid, shared: true, max_vram_bytes: 2 * 2 ** 30, max_power_w: null }],
     workloads: { ...p.workloads, allow_gpu: true, allowed_images: ["ncompute/worker-python:*", "ncompute/worker-pytorch:*"] },
@@ -39,7 +44,7 @@ await sleep(7000);
 const script = readFileSync(new URL("./train.py", import.meta.url), "utf8");
 const gpuSpec = (name, pin) =>
   spec(name, script, {
-    image: "ncompute/worker-pytorch:2.5-cu121",
+    image: B_REMOTE ? "ncompute/worker-pytorch:2.14.1-cu130" : "ncompute/worker-pytorch:2.5-cu121",
     // Pacing (no effect on computed values): a CUDA destination needs time to warm up.
     env: { TRAIN_DEVICE: "cuda", TRAIN_STEP_SLEEP_S: "0.3" },
     resources: {
@@ -101,4 +106,29 @@ if (sameGpu) {
   console.log(`  different GPU models (${ref.result?.device} → ${done.result?.device}): CUDA picks different kernels per architecture, so bitwise identity is not expected`);
   check(Number.isFinite(rel) && rel < 1e-4, `final loss agrees across GPU models (relative difference ${rel.toExponential(1)})`);
 }
+
+console.log("— release CUDA runtime: an eager outer product on the GPU, in the sandbox");
+const outer = `
+import ncompute, torch
+a = torch.rand(1, 32, 1, device="cuda")
+b = torch.rand(1, 1, 64, device="cuda")
+r = a @ b  # rotary embeddings' outer product (PyTorch 2.14 routes it to Triton unless told not to)
+torch.cuda.synchronize()
+ncompute.result({"torch": torch.__version__, "device": torch.cuda.get_device_name(0),
+                 "matches_cpu": bool(torch.allclose(r.cpu(), a.cpu() @ b.cpu()))})
+`;
+let rt = await A.post(`/v1/rooms/${room.id}/jobs`, spec("gpu-runtime-outer-product", outer, {
+  image: "ncompute/worker-pytorch:2.14.1-cu130",
+  resources: {
+    cpu_millicores: 1000,
+    memory_bytes: 2 * 2 ** 30,
+    storage_bytes: 0,
+    gpu: { vram_bytes: 256 * 2 ** 20, min_compute_capability: null, min_cuda_driver: null },
+  },
+  placement: { prefer_device: null, avoid_devices: [], pin_device: aId },
+}));
+rt = await follow(A, rt.id, { timeoutMs: 600000 });
+console.log(`  ${rt.state}: ${JSON.stringify(rt.result)}${rt.state === "SUCCEEDED" ? "" : ` (${rt.executions.at(-1)?.reason ?? "see the job's log"})`}`);
+check(rt.state === "SUCCEEDED" && rt.result?.matches_cpu === true && String(rt.result?.device).includes("NVIDIA"),
+  `the release CUDA runtime runs PyTorch ${rt.result?.torch ?? "?"} ops on the GPU in the sandbox`);
 if (!ok) process.exit(1);

@@ -39,6 +39,10 @@ describe("newlyFinished", () => {
     expect(partly.title).toBe("Job finished, 1 item failed");
     expect(partly.body).toBe("resize: 23 of 24 items succeeded. Open the job to rerun the one that failed.");
     expect(alertText({ ...base, counts: { ok: 0, failed: 3, total: 3, noun: "trial" } }).body).toContain("none of the 3 trials");
+    // Stopping trials that fall behind is what the sweep asked for: not a failure.
+    const early = alertText({ ...base, counts: { ok: 2, failed: 0, stopped: 2, total: 4, noun: "trial" } });
+    expect(early.title).toBe("Job finished");
+    expect(early.body).toContain("2 of 4 trials succeeded; 2 were stopped early.");
     expect(alertText({ ...base, state: "SUCCEEDED", counts: { ok: 1, failed: 0, total: 1, noun: "trial" } }).body).toBe("resize: the trial succeeded.");
     expect(alertText({ ...base, state: "CANCELLED", counts: { ok: 1, failed: 2, total: 3, noun: "item" } }).title).toBe("Job cancelled");
   });

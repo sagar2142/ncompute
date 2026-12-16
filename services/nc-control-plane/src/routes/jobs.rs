@@ -107,6 +107,10 @@ pub struct EstimateResponse {
     /// For an automatic split: how many partitions it would run as now, and why.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split: Option<nc_scheduler::SplitChoice>,
+    /// Its packages would have to be installed first and no computer can do that now: what it
+    /// would say while it waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packages_wait: Option<String>,
 }
 
 /// An automatic split (`max_partitions` without `partitions`): choose the number of
@@ -169,16 +173,16 @@ pub async fn estimate(
     let mut tx = s.pool.begin().await?;
     let candidates = placement::load_candidates(&mut tx, &s, room, &spec, None).await?;
     let split = choose_split(&mut tx, &s, room, &req.spec, submitter).await?;
+    let request = nc_scheduler::JobRequest {
+        spec: &spec,
+        excluded: &[],
+        submitter_device: submitter,
+        input_bytes: 0,
+    };
+    let packages_wait =
+        crate::environments::blocked(&s, &mut tx, room, &request, &candidates).await?;
     tx.rollback().await?;
-    let decision = nc_scheduler::place(
-        &nc_scheduler::JobRequest {
-            spec: &spec,
-            excluded: &[],
-            submitter_device: submitter,
-            input_bytes: 0,
-        },
-        &candidates,
-    );
+    let decision = nc_scheduler::place(&request, &candidates);
     Ok(Json(EstimateResponse {
         decision,
         runtime_known: req.spec.estimate.reference_runtime_s.is_some(),
@@ -186,6 +190,7 @@ pub async fn estimate(
             .as_ref()
             .map_or(req.spec.partitions.unwrap_or(0), |c| c.partitions),
         split,
+        packages_wait,
     }))
 }
 
@@ -278,7 +283,8 @@ pub(crate) async fn submit_with_workers(
     crate::workspaces::save_project(&mut tx, room, id, &req.files).await?;
     // Its packages (ADR-0029): installed once for the group, before it (or its stages) run.
     let install =
-        crate::environments::ensure(&mut tx, room, owner, req.submitter_device, &req.spec).await?;
+        crate::environments::submitted(&mut tx, room, owner, req.submitter_device, &req.spec)
+            .await?;
     if let Some(c) = &split {
         // Shown as the group's decision: how many partitions, and why.
         let decision = nc_scheduler::Decision {
@@ -371,12 +377,14 @@ pub async fn history(
         "SELECT j.id,j.name,j.state,j.current_epoch,j.progress,j.created_at,a.email,j.waiting_reason,
                 (j.spec->>'partitions')::int, j.spec #>> '{plan,kind}',
                 COALESCE(d.name,(SELECT wd.name FROM job_executions e JOIN devices wd ON wd.id=e.device_id
-                                 WHERE e.job_id=j.id ORDER BY e.epoch DESC LIMIT 1))
+                                 WHERE e.job_id=j.id ORDER BY e.epoch DESC LIMIT 1)),
+                j.spec->>'image'
          FROM jobs j JOIN accounts a ON a.id=j.submitter_id LEFT JOIN devices d ON d.id=j.lease_holder
          WHERE j.room_id=$1 AND j.parent_id IS NULL
            AND ($2::uuid IS NULL OR (j.created_at,j.id) < (SELECT created_at,id FROM jobs WHERE id=$2 AND room_id=$1))
+           AND (NOT $4 OR (j.spec->>'image' LIKE '%/worker-pytorch%' AND NOT j.spec ? 'service' AND j.spec->'estimate'->>'class' <> 'install'))
          ORDER BY j.created_at DESC,j.id DESC LIMIT $3",
-    ).bind(room).bind(q.before.map(|i| i.0)).bind(q.limit.unwrap_or(30).clamp(1,100))
+    ).bind(room).bind(q.before.map(|i| i.0)).bind(q.limit.unwrap_or(30).clamp(1,100)).bind(q.pytorch.unwrap_or(false))
         .fetch_all(&s.pool).await?;
     Ok(Json(
         rows.into_iter()
@@ -394,6 +402,7 @@ pub async fn history(
                 partitions: r.get::<Option<i32>, _>(8).map(|n| n as u32),
                 plan_kind: r.get(9),
                 device_name: r.get(10),
+                image: r.get(11),
             })
             .collect(),
     ))
@@ -627,7 +636,8 @@ async fn renew_inner(
         "UPDATE jobs SET lease_expires_at = now() + $2::interval,
                 state = CASE WHEN state = 'SCHEDULED' THEN 'RUNNING' ELSE state END,
                 started_at = COALESCE(started_at, CASE WHEN $5 THEN now() END),
-                progress = COALESCE($3, progress), log_tail = $4, updated_at = now()
+                progress = COALESCE($3, progress), log_tail = $4, waiting_reason = $6,
+                updated_at = now()
          WHERE id = $1",
     )
     .bind(p.job)
@@ -641,6 +651,11 @@ async fn renew_inner(
     )
     .bind(tail)
     .bind(starting)
+    .bind(
+        req.preparing
+            .as_deref()
+            .map(|p| p.chars().take(200).collect::<String>()),
+    )
     .execute(&mut *tx)
     .await?;
     crate::experiments::record(&mut tx, p.job, &req.metrics).await?;
@@ -928,7 +943,7 @@ pub(crate) async fn view(s: &AppState, id: uuid::Uuid) -> Result<JobView, AppErr
     };
     let objects = crate::objects::for_scope(s, id).await?;
     let spec: JobSpec = serde_json::from_value(r.get(17)).map_err(anyhow::Error::from)?;
-    let environment = crate::environments::view(s, r.get(0), &spec).await?;
+    let environment = crate::environments::view(s, r.get(0), id, &spec).await?;
     let (after_steps, next_steps) = crate::pipelines::steps(s, id, &spec).await?;
     Ok(JobView {
         id: JobId(id),

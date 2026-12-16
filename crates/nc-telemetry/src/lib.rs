@@ -14,6 +14,8 @@ mod nvml;
 mod overrides;
 #[cfg(windows)]
 mod windows;
+#[cfg(any(windows, test))]
+mod zones;
 
 pub use overrides::SampleOverride;
 
@@ -249,7 +251,7 @@ impl Collector {
 
     #[cfg(windows)]
     fn platform_cpu(&mut self) -> PlatformCpu {
-        self.platform.sample_cpu()
+        self.platform.sample_cpu(self.sys.global_cpu_usage())
     }
     #[cfg(target_os = "linux")]
     fn platform_cpu(&mut self) -> PlatformCpu {

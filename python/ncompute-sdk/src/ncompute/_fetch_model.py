@@ -41,9 +41,10 @@ def get(url: str, timeout: float = 60, start: int = 0):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
-def fetch(url: str, dest: str, size: int | None, sha256: str | None) -> int:
+def fetch(url: str, dest: str, size: int | None, sha256: str | None, moved=lambda have: None) -> int:
     """Download to `dest`, checking size and SHA-256. A broken transfer continues where it
-    stopped (HTTP range), so a slow link does not start a large file over."""
+    stopped (HTTP range), so a slow link does not start a large file over. `moved` hears how
+    many bytes of the file are here as they arrive."""
     part = dest + ".part"
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     for attempt in range(8):
@@ -61,6 +62,7 @@ def fetch(url: str, dest: str, size: int | None, sha256: str | None) -> int:
                         if not b:
                             break
                         f.write(b)
+                        moved(f.tell())
             n = os.path.getsize(part)
             if size is not None and n != size:
                 raise OSError(f"got {n} bytes, expected {size}")
@@ -126,14 +128,25 @@ def main(argv: list[str]) -> int:
         sys.exit(f"{model} has no config.json: not a Transformers model")
     total = sum(int(s.get("size") or 0) for s in wanted)
     print(f"{model} at {commit[:12]}: {len(wanted)} files, {total / 2**20:.0f} MiB", flush=True)
-    done = 0
+    done, told = 0, 0.0
+
+    def report(i: int, name: str, have: int = 0) -> None:
+        """`have`: what is here of a file still on its way. Most of a model is one large file."""
+        nonlocal told
+        if have and time.monotonic() - told < 2:
+            return
+        told = time.monotonic()
+        now = done + have
+        ncompute.progress(min(1.0, now / total) if total else i / len(wanted),
+                          step=i, message=f"{name} ({now / 2**20:.0f} of {total / 2**20:.0f} MiB)")
+
     for i, s in enumerate(wanted):
         name = s["rfilename"]
         lfs = s.get("lfs") or {}
         url = f"{HUB}/{quoted}/resolve/{urllib.parse.quote(commit, safe='')}/{urllib.parse.quote(name)}"
-        done += fetch(url, os.path.join(OUT, name), s.get("size"), lfs.get("sha256"))
-        ncompute.progress(min(1.0, done / total) if total else (i + 1) / len(wanted),
-                          step=i + 1, message=f"{name} ({done / 2**20:.0f} of {total / 2**20:.0f} MiB)")
+        done += fetch(url, os.path.join(OUT, name), s.get("size"), lfs.get("sha256"),
+                      lambda have, i=i, name=name: report(i, name, have))
+        report(i + 1, name)
     with open(os.path.join(OUT, "ncompute-model.json"), "w") as f:
         json.dump({"model": model, "revision": commit, "files": len(wanted), "bytes": done}, f)
     ncompute.result({"model": model, "revision": commit, "bytes": done})

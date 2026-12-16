@@ -8,7 +8,7 @@
 
 use crate::AppState;
 use crate::audit::{self, Event};
-use crate::environments::Need;
+use crate::environments::Next;
 use chrono::{Duration, Utc};
 use nc_core::health::{Confidence, HealthState};
 use nc_core::job::JobSpec;
@@ -180,8 +180,27 @@ pub(crate) async fn lock_capacity(
         .map(|_| ())
 }
 
-/// Try to place one PENDING/LOST job. Grants a lease when a device is eligible.
+/// Try to place one PENDING/LOST job. Grants a lease when a device is eligible. If the job
+/// lists packages nobody has installed, the job that installs them is placed instead.
 pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<DeviceId>> {
+    match attempt(s, job).await? {
+        Attempt::Granted(device) => Ok(Some(device)),
+        Attempt::Waiting => Ok(None),
+        Attempt::Installing(install) => {
+            attempt(s, install).await?;
+            Ok(None)
+        }
+    }
+}
+
+enum Attempt {
+    Granted(DeviceId),
+    Waiting,
+    /// The job waits for this one, created now, which installs its packages.
+    Installing(JobId),
+}
+
+async fn attempt(s: &AppState, job: JobId) -> anyhow::Result<Attempt> {
     let mut tx = s.pool.begin().await?;
     let Some(row) = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT room_id, spec, current_epoch, excluded_devices, submitter_device, waiting_reason
@@ -193,7 +212,7 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
     .fetch_optional(&mut *tx)
     .await?
     else {
-        return Ok(None);
+        return Ok(Attempt::Waiting);
     };
     let room: uuid::Uuid = row.get(0);
     let spec: JobSpec = serde_json::from_value(row.get(1))?;
@@ -220,7 +239,7 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
                 .await?;
         }
         tx.commit().await?;
-        return Ok(None);
+        return Ok(Attempt::Waiting);
     }
     // Object inputs (Phase 12) must exist before the job can run anywhere.
     let objects = match crate::objects::resolve(s, room, &spec)
@@ -239,54 +258,19 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
                 .await?;
             }
             tx.commit().await?;
-            return Ok(None);
+            return Ok(Attempt::Waiting);
         }
     };
-    // The job's packages (ADR-0029) are installed first; a failed install fails the job.
+    // The job's packages (ADR-0029): it runs only where they are installed.
     let mut objects = objects;
-    match crate::environments::need(s, room, job, &spec)
+    let packages = crate::environments::installed(s, room, &spec)
         .await
-        .map_err(|e| anyhow::anyhow!("{:?}", e.body))?
-    {
-        None => {}
-        Some(Need::Ready(env)) => objects.push(env),
-        Some(Need::Wait(why)) => {
-            if prev_reason.as_deref() != Some(why.as_str()) {
-                sqlx::query(
-                    "UPDATE jobs SET waiting_reason = $2, updated_at = now() WHERE id = $1",
-                )
-                .bind(job.0)
-                .bind(&why)
-                .execute(&mut *tx)
-                .await?;
-            }
-            tx.commit().await?;
-            return Ok(None);
-        }
-        Some(Need::Fail(why)) => {
-            sqlx::query(
-                "UPDATE jobs SET state = 'FAILED', error = $2, waiting_reason = NULL,
-                        finished_at = now(), updated_at = now() WHERE id = $1",
-            )
-            .bind(job.0)
-            .bind(&why)
-            .execute(&mut *tx)
-            .await?;
-            audit::append_tx(
-                &mut tx,
-                Event {
-                    actor_account: None,
-                    actor_device: None,
-                    action: "job.failed",
-                    target: Some(format!("job:{job}")),
-                    detail: serde_json::json!({ "reason": why }),
-                },
-            )
-            .await?;
-            tx.commit().await?;
-            tracing::info!(%job, "failed: {why}");
-            return Ok(None);
-        }
+        .map_err(|e| anyhow::anyhow!("{:?}", e.body))?;
+    if let Some(env) = packages.as_ref().and_then(|p| p.copy()) {
+        objects.push(env.clone());
+        crate::environments::used(s, room, &spec)
+            .await
+            .map_err(|e| anyhow::anyhow!("{:?}", e.body))?;
     }
     // A job resuming from a checkpoint needs that checkpoint on the chosen device; otherwise
     // its object inputs decide where the data already is.
@@ -296,6 +280,9 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
     };
     lock_capacity(&mut tx).await?;
     let mut candidates = load_candidates(&mut tx, s, room, &spec, data.as_ref()).await?;
+    if let Some(p) = &packages {
+        p.mark(&mut candidates);
+    }
     // Devices that turned this job down a moment ago for a passing reason wait out their
     // back-off; then they are asked again (their heartbeats meanwhile show the real state).
     for r in sqlx::query(
@@ -315,18 +302,82 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
         }
     }
     let t0 = std::time::Instant::now();
-    let decision = place(
-        &JobRequest {
-            spec: &spec,
-            excluded: &excluded,
-            submitter_device: submitter,
-            input_bytes: data.as_ref().map_or(0, |d| d.bytes),
-        },
-        &candidates,
-    );
+    let request = JobRequest {
+        spec: &spec,
+        excluded: &excluded,
+        submitter_device: submitter,
+        input_bytes: data.as_ref().map_or(0, |d| d.bytes),
+    };
+    let decision = place(&request, &candidates);
     let latency_us = t0.elapsed().as_micros() as i64;
 
     let Some(chosen) = decision.chosen else {
+        let mut install = None;
+        let why = match packages.as_ref().map(|p| p.next(&request, &candidates)) {
+            None | Some(Next::Wait) => None,
+            Some(Next::WaitForPackages(why)) => Some(why),
+            Some(Next::Install(arch)) => {
+                let owner: uuid::Uuid =
+                    sqlx::query_scalar("SELECT submitter_id FROM jobs WHERE id = $1")
+                        .bind(job.0)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                install = crate::environments::install(
+                    &mut tx,
+                    room,
+                    nc_core::AccountId(owner),
+                    submitter,
+                    &spec,
+                    &arch,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("{:?}", e.body))?;
+                let p = spec.packages.as_ref().expect("it lists packages");
+                Some(format!(
+                    "Installing its {} packages ({})",
+                    p.kind.label(),
+                    p.summary()
+                ))
+            }
+            // A failed install fails the job.
+            Some(Next::Fail(why)) => {
+                sqlx::query(
+                    "UPDATE jobs SET state = 'FAILED', error = $2, waiting_reason = NULL,
+                            finished_at = now(), updated_at = now() WHERE id = $1",
+                )
+                .bind(job.0)
+                .bind(&why)
+                .execute(&mut *tx)
+                .await?;
+                audit::append_tx(
+                    &mut tx,
+                    Event {
+                        actor_account: None,
+                        actor_device: None,
+                        action: "job.failed",
+                        target: Some(format!("job:{job}")),
+                        detail: serde_json::json!({ "reason": why }),
+                    },
+                )
+                .await?;
+                tx.commit().await?;
+                tracing::info!(%job, "failed: {why}");
+                return Ok(Attempt::Waiting);
+            }
+        };
+        if let Some(why) = why {
+            if prev_reason.as_deref() != Some(why.as_str()) {
+                sqlx::query(
+                    "UPDATE jobs SET waiting_reason = $2, updated_at = now() WHERE id = $1",
+                )
+                .bind(job.0)
+                .bind(&why)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+            return Ok(install.map_or(Attempt::Waiting, Attempt::Installing));
+        }
         // While running jobs make room for this one, its reason says so (fairshare.rs).
         let making_room: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM jobs WHERE preempted_for = $1 AND preempt_requested_at IS NOT NULL)",
@@ -349,7 +400,7 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
                 .await?;
         }
         tx.commit().await?;
-        return Ok(None);
+        return Ok(Attempt::Waiting);
     };
 
     let new_epoch = epoch + 1;
@@ -370,7 +421,7 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
     .rows_affected();
     if granted != 1 {
         tx.rollback().await?;
-        return Ok(None); // lost the compare-and-set; someone else changed the epoch
+        return Ok(Attempt::Waiting); // lost the compare-and-set; someone else changed the epoch
     }
     sqlx::query("INSERT INTO job_executions(job_id, epoch, device_id, state, gpu_index) VALUES($1,$2,$3,'GRANTED',$4)")
         .bind(job.0)
@@ -400,7 +451,7 @@ pub async fn try_place(s: &AppState, job: JobId) -> anyhow::Result<Option<Device
     tx.commit().await?;
     tracing::info!(%job, device = %chosen, epoch = new_epoch, "lease granted: {}", decision.summary);
     s.notifier.wake(chosen);
-    Ok(Some(chosen))
+    Ok(Attempt::Granted(chosen))
 }
 
 /// Where a job's data lives and how large it is (the transfer term of ECT).
@@ -493,7 +544,7 @@ pub(crate) async fn load_candidates(
         false
     };
     let rows = sqlx::query(
-        "SELECT d.id, d.name, d.last_seen_at, sn.health, sn.health_confidence, sn.capacity, sn.summary, sp.policy
+        "SELECT d.id, d.name, d.last_seen_at, sn.health, sn.health_confidence, sn.capacity, sn.summary, sp.policy, d.arch
          FROM room_devices rd
          JOIN devices d ON d.id = rd.device_id
          LEFT JOIN device_snapshots sn ON sn.device_id = d.id
@@ -611,6 +662,7 @@ pub(crate) async fn load_candidates(
         out.push(Candidate {
             device_id: DeviceId(id),
             name: r.get(1),
+            arch: r.get(8),
             online: last_seen.is_some_and(|t| now - t < s.config.online_window),
             health,
             confidence,
@@ -633,6 +685,7 @@ pub(crate) async fn load_candidates(
                 .get(&id)
                 .filter(|at| last_seen.is_none_or(|seen| seen <= **at))
                 .map(|_| "suspected failed: lost a lease and not heard from since".to_string()),
+            packages_missing: None,
             declined: None,
             admission: summary.admission.clone(),
             active_jobs: g.jobs,

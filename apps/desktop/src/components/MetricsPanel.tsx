@@ -24,7 +24,7 @@ export function RunMetricsPanel({ runs }: { runs: RunMetrics[] }) {
     return <Card title="Metrics"><p className="text-xs text-ink-3">Nothing recorded yet. In the job, call <code className="font-mono">ncompute.metric(loss=..., step=epoch)</code>.</p></Card>;
   }
   return (
-    <div className="grid gap-5 xl:grid-cols-2">
+    <div className="grid gap-5 @min-[640px]:grid-cols-2">
       {names.map((name) => {
         const s = summarize(run.series[name] ?? [], lowerIsBetter(name));
         return (

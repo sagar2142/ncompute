@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Icon } from "./icons";
 import type { Confidence, HealthState } from "../lib/types";
 
@@ -81,17 +82,23 @@ export function subsystemLabel(s: { kind: string; index?: number }): string {
 
 // ------------------------------------------------------------------ layout
 
-/** Every page: the same width, gutters and header. */
-export function Page({ title, subtitle, actions, children, back, wide }: { title: string; subtitle?: ReactNode; actions?: ReactNode; children: ReactNode; back?: ReactNode; wide?: boolean }) {
+/**
+ * Every page: the same width, gutters and header, in line with the tabs above it. The page is a
+ * container: its parts react to the room the page really has (the sidebar can be open or folded),
+ * not to the size of the window. Two columns need 820 px, three 1200 px.
+ */
+export const pageWidth = "mx-auto w-full max-w-[1480px] px-4 sm:px-8";
+
+export function Page({ title, subtitle, actions, children, back }: { title: string; subtitle?: ReactNode; actions?: ReactNode; children: ReactNode; back?: ReactNode }) {
   return (
-    <div className={cx("mx-auto w-full px-8 pb-12 pt-7", wide ? "max-w-[1520px]" : "max-w-[1200px]")}>
+    <div className={cx(pageWidth, "@container/page pb-10 pt-6")}>
       {back && <div className="mb-3">{back}</div>}
-      <header className="mb-6 flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
-        <div className="min-w-0">
-          <h1 className="text-[22px] font-semibold leading-tight tracking-[-0.015em] text-ink">{title}</h1>
-          {subtitle && <p className="mt-1 text-[13px] text-ink-2">{subtitle}</p>}
+      <header className="mb-5">
+        <div className="flex min-h-8 flex-wrap items-center justify-between gap-x-6 gap-y-3">
+          <h1 className="min-w-0 text-[22px] font-semibold leading-tight tracking-[-0.015em] text-ink">{title}</h1>
+          {actions && <div className="flex min-w-0 flex-wrap items-center gap-2">{actions}</div>}
         </div>
-        {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
+        {subtitle && <p className="mt-1 max-w-[110ch] text-[13px] text-ink-2">{subtitle}</p>}
       </header>
       <div className="flex flex-col gap-5">{children}</div>
     </div>
@@ -103,7 +110,7 @@ export function Page({ title, subtitle, actions, children, back, wide }: { title
  * the same line: a single card stretches, and in a Stack the last card takes up the rest.
  */
 export function Columns({ children, side = "wide" }: { children: ReactNode; side?: "wide" | "even" }) {
-  return <div className={cx("grid grid-cols-1 items-stretch gap-5", side === "even" ? "lg:grid-cols-2" : "lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]")}>{children}</div>;
+  return <div className={cx("grid grid-cols-1 items-stretch gap-5", side === "even" ? "@min-[820px]:grid-cols-2" : "@min-[820px]:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]")}>{children}</div>;
 }
 
 export function Stack({ children }: { children: ReactNode }) {
@@ -114,9 +121,9 @@ export function Card({ title, aside, children, className, pad = true }: { title?
   return (
     <section className={cx("panel flex min-w-0 flex-col", className)}>
       {(title || aside) && (
-        <div className="flex min-h-12 items-center justify-between gap-3 border-b border-line/40 px-5 py-2">
-          <h2 className="min-w-0 truncate text-[13px] font-semibold text-ink">{title}</h2>
-          {aside && <div className="flex shrink-0 items-center gap-2 text-xs text-ink-2">{aside}</div>}
+        <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-line/40 px-5 py-2">
+          <h2 className="min-w-0 text-[13px] font-semibold text-ink [overflow-wrap:anywhere]">{title}</h2>
+          {aside && <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-ink-2">{aside}</div>}
         </div>
       )}
       <div className={cx("min-h-0 flex-1", pad && "p-5")}>{children}</div>
@@ -133,7 +140,7 @@ export const th = "px-5 py-2.5 text-left text-xs font-medium text-ink-2 whitespa
 export const td = "px-5 py-2.5 align-middle";
 
 export function Grid({ cols = 4, children }: { cols?: 2 | 3 | 4; children: ReactNode }) {
-  const c = cols === 2 ? "lg:grid-cols-2" : cols === 3 ? "lg:grid-cols-3" : "sm:grid-cols-2 xl:grid-cols-4";
+  const c = cols === 2 ? "@min-[820px]:grid-cols-2" : cols === 3 ? "@min-[820px]:grid-cols-3" : "@min-[440px]:grid-cols-2 @min-[820px]:grid-cols-4";
   return <div className={cx("grid grid-cols-1 gap-5", c)}>{children}</div>;
 }
 
@@ -160,7 +167,8 @@ export function Bar({ value, max = 100, tone = "series", height = 6 }: { value: 
   const fill = { series: "bg-[var(--series)]", accent: "bg-accent", ok: "bg-ok", warn: "bg-throttle", critical: "bg-critical" }[tone];
   return (
     <div className="w-full overflow-hidden rounded-[2px] bg-surface-3" style={{ height }} role="meter" aria-valuenow={Math.round(f * 100)} aria-valuemin={0} aria-valuemax={100}>
-      {value !== null && <div className={cx("h-full rounded-[2px] transition-[width] duration-500", fill)} style={{ width: `${f * 100}%` }} />}
+      {/* No sliding to the new value: it made the app draw 100 frames a second for half of every two seconds. */}
+      {value !== null && <div className={cx("h-full rounded-[2px]", fill)} style={{ width: `${f * 100}%` }} />}
     </div>
   );
 }
@@ -184,7 +192,7 @@ export function KV({ rows }: { rows: [ReactNode, ReactNode][] }) {
       {rows.map(([k, v], i) => (
         <div key={i} className="contents">
           <dt className="text-ink-2">{k}</dt>
-          <dd className="num min-w-0 truncate text-ink">{v}</dd>
+          <dd className="num min-w-0 text-ink [overflow-wrap:anywhere]">{v}</dd>
         </div>
       ))}
     </dl>
@@ -415,7 +423,7 @@ function IconUnknown() {
 
 // ------------------------------------------------------------------ newer building blocks
 
-/** Determinate (value/max) or indeterminate progress. */
+/** Determinate (value/max) progress, or a moving bar for a short wait. Not for something that can take hours: the movement keeps the graphics busy. */
 export function Progress({ value, max, tone = "accent" }: { value?: number; max?: number; tone?: "accent" | "ok" }) {
   const f = value !== undefined && max ? Math.min(1, Math.max(0, value / max)) : null;
   return (
@@ -423,7 +431,7 @@ export function Progress({ value, max, tone = "accent" }: { value?: number; max?
       {f === null ? (
         <div className={cx("nc-indeterminate h-full w-1/3 rounded-[2px]", tone === "ok" ? "bg-ok" : "bg-accent")} />
       ) : (
-        <div className={cx("h-full rounded-[2px] transition-[width] duration-500", tone === "ok" ? "bg-ok" : "bg-accent")} style={{ width: `${f * 100}%` }} />
+        <div className={cx("h-full rounded-[2px]", tone === "ok" ? "bg-ok" : "bg-accent")} style={{ width: `${f * 100}%` }} />
       )}
     </div>
   );
@@ -468,10 +476,10 @@ export function Modal({ title, onClose, children, footer, width = 520 }: { title
     window.addEventListener("keydown", k);
     return () => window.removeEventListener("keydown", k);
   }, [onClose]);
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-6" onMouseDown={(e) => e.target === e.currentTarget && onClose?.()}>
-      <div role="dialog" aria-modal aria-label={title} className="w-full rounded-[var(--radius)] bg-surface shadow-2xl" style={{ maxWidth: width }}>
-        <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
+  return createPortal(
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 sm:p-6" onMouseDown={(e) => e.target === e.currentTarget && onClose?.()}>
+      <div role="dialog" aria-modal aria-label={title} className="flex max-h-full w-full flex-col rounded-[var(--radius)] bg-surface shadow-2xl" style={{ maxWidth: width }}>
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-3.5">
           <h2 className="text-[15px] font-semibold text-ink">{title}</h2>
           {onClose && (
             <button onClick={onClose} className="rounded-[4px] p-1 text-ink-3 hover:bg-surface-2 hover:text-ink" aria-label="Close">
@@ -479,10 +487,11 @@ export function Modal({ title, onClose, children, footer, width = 520 }: { title
             </button>
           )}
         </div>
-        <div className="px-5 py-4">{children}</div>
-        {footer && <div className="flex justify-end gap-2 border-t border-line px-5 py-3">{footer}</div>}
+        <div className="@container min-h-0 flex-1 overflow-y-auto px-5 py-4">{children}</div>
+        {footer && <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-line px-5 py-3">{footer}</div>}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

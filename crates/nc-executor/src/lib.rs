@@ -9,7 +9,8 @@
 //! - no network unless the owner allows it, and then only through the egress proxy
 //!   ([`egress`]): public HTTP(S), never the owner's LAN, this host or metadata addresses
 //! - the only host mounts are the per-job workspace directories under the agent's data
-//!   directory: `/nc/in` (read-only), `/nc/out`, `/nc/ckpt`, `/nc/control` (read-only)
+//!   directory: `/nc/in` (read-only), `/nc/out`, `/nc/ckpt`, `/nc/control` (read-only);
+//!   package environments come from engine volumes, read-only ([`volumes`])
 //!
 //! On Windows the engine runs inside the WSL2 VM, so a container escape still lands in a VM
 //! rather than on the Windows host. Two engines are supported ([`Endpoint`]):
@@ -23,6 +24,7 @@
 pub mod egress;
 pub mod protocol;
 pub mod relay;
+pub mod volumes;
 
 use bollard::Docker;
 use bollard::container::{
@@ -41,6 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
+pub use volumes::VolumeMount;
 
 pub const LABEL_MANAGED: &str = "com.ncompute.managed";
 pub const LABEL_JOB: &str = "com.ncompute.job";
@@ -94,11 +97,50 @@ pub struct SandboxSpec {
     pub pids_limit: i64,
     /// GPU UUID to expose, if the job was granted one.
     pub gpu_uuid: Option<String>,
+    /// The share of the card's memory the job may use (0 to 1), if less than all of it.
+    /// Docker cannot cap graphics memory; PyTorch can (see [`limits_gpu_memory`]).
+    pub gpu_memory_fraction: Option<f64>,
     pub network: NetworkAccess,
     /// Host directory that holds `in/`, `out/`, `ckpt/`, `control/`.
     pub workspace: PathBuf,
+    /// Filled volumes, read-only. A target under `/nc/in` needs that (empty) folder in `in/`.
+    pub volumes: Vec<VolumeMount>,
+    /// A writable folder on the engine's own disk, gone with the container (`NC_BUILD_DIR`).
+    pub scratch: bool,
     /// Owner label value (the agent's device fingerprint).
     pub owner: String,
+}
+
+/// Names the runtime of a job image, like "ncompute worker (PyTorch 2.14.1, cu130)".
+const LABEL_TITLE: &str = "org.opencontainers.image.title";
+
+/// Whether the image's PyTorch takes a memory limit from its environment. An older one refuses
+/// to start with a setting it does not know (seen with 2.5.1), so it must not be given one.
+fn limits_gpu_memory(title: &str) -> bool {
+    let version = title.split_once("PyTorch ").map(|(_, v)| v);
+    let mut parts = version.unwrap_or_default().split('.').map(|p| {
+        let digits = p.find(|c: char| !c.is_ascii_digit()).unwrap_or(p.len());
+        p[..digits].parse::<u32>().ok()
+    });
+    matches!((parts.next().flatten(), parts.next().flatten()), (Some(major), Some(minor)) if (major, minor) >= (2, 14))
+}
+
+/// Tell PyTorch how much of the card it may use. A job that needs more fails with PyTorch's
+/// "out of memory", which names the limit, and leaves the owner's programs their memory. What
+/// the job set for the allocator itself stays; the limit comes last, so it wins.
+fn limit_gpu_memory(env: &mut Vec<String>, fraction: f64) {
+    const NAMES: [&str; 2] = ["PYTORCH_ALLOC_CONF=", "PYTORCH_CUDA_ALLOC_CONF="];
+    let own = NAMES
+        .iter()
+        .find_map(|n| env.iter().find_map(|e| e.strip_prefix(n)))
+        .filter(|v| !v.is_empty())
+        .map(|v| format!("{v},"))
+        .unwrap_or_default();
+    env.retain(|e| !NAMES.iter().any(|n| e.starts_with(n)));
+    let fraction = fraction.clamp(0.0, 1.0);
+    env.push(format!(
+        "PYTORCH_ALLOC_CONF={own}per_process_memory_fraction:{fraction:.4}"
+    ));
 }
 
 impl SandboxSpec {
@@ -247,6 +289,12 @@ impl Sandbox {
     }
 
     pub async fn connect_to(endpoint: &Endpoint, layout: EngineLayout) -> Result<Self, ExecError> {
+        // bollard builds its TLS client with rustls' process-wide default provider. Two are
+        // compiled in (ring and aws-lc, ADR-0026), so rustls picks neither and panics: the
+        // Ncompute engine then stayed "starting" for good. An error means one is set already.
+        if matches!(endpoint, Endpoint::Tls { .. }) {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        }
         let docker = match endpoint {
             Endpoint::LocalDefault => Docker::connect_with_local_defaults()?,
             Endpoint::Tls {
@@ -377,6 +425,17 @@ impl Sandbox {
         if net.is_some() {
             env.extend(egress::proxy_env());
         }
+        if spec.scratch {
+            env.push(format!("NC_BUILD_DIR={}", volumes::SCRATCH_DIR));
+        }
+        if let Some(fraction) = spec.gpu_memory_fraction
+            && self
+                .image_label(&spec.image, LABEL_TITLE)
+                .await
+                .is_some_and(|title| limits_gpu_memory(&title))
+        {
+            limit_gpu_memory(&mut env, fraction);
+        }
         if self.layout.gpu_cdi
             && let Some(u) = &spec.gpu_uuid
         {
@@ -388,6 +447,17 @@ impl Sandbox {
             "/tmp".to_string(),
             "rw,noexec,nosuid,size=268435456".to_string(),
         );
+
+        let mut mounts = vec![
+            self.mount(&ws.join("in"), "/nc/in", true)?,
+            self.mount(&ws.join("out"), "/nc/out", false)?,
+            self.mount(&ws.join("ckpt"), "/nc/ckpt", false)?,
+            self.mount(&ws.join("control"), "/nc/control", true)?,
+        ];
+        mounts.extend(spec.volumes.iter().map(VolumeMount::mount));
+        if spec.scratch {
+            mounts.push(volumes::scratch_mount());
+        }
 
         let host = HostConfig {
             nano_cpus: Some((spec.cpu_millicores as i64) * 1_000_000),
@@ -407,12 +477,7 @@ impl Sandbox {
                 ])),
             }),
             network_mode: Some(net.unwrap_or("none").to_string()),
-            mounts: Some(vec![
-                self.mount(&ws.join("in"), "/nc/in", true)?,
-                self.mount(&ws.join("out"), "/nc/out", false)?,
-                self.mount(&ws.join("ckpt"), "/nc/ckpt", false)?,
-                self.mount(&ws.join("control"), "/nc/control", true)?,
-            ]),
+            mounts: Some(mounts),
             device_requests: spec.gpu_uuid.as_ref().map(|u| {
                 vec![if self.layout.gpu_cdi {
                     DeviceRequest {
@@ -451,9 +516,20 @@ impl Sandbox {
                 cfg,
             )
             .await?;
-        self.docker
-            .start_container::<String>(&created.id, None)
-            .await?;
+        let started = async {
+            if spec.scratch {
+                self.prepare_scratch(&created.id).await?;
+            }
+            Ok(self
+                .docker
+                .start_container::<String>(&created.id, None)
+                .await?)
+        }
+        .await;
+        if let Err(e) = started {
+            let _ = self.remove(&created.id).await;
+            return Err(e);
+        }
         tracing::info!(container = %created.id, job = %spec.job_id, epoch = spec.epoch, "sandbox started");
 
         let (tx, rx) = mpsc::channel(1024);
@@ -600,20 +676,20 @@ impl Sandbox {
         self.docker.inspect_image(image).await.ok()?.id
     }
 
-    /// Write `docker save` of one image to `dest`. Returns the bytes written.
-    pub async fn export_image(&self, image: &str, dest: &Path) -> Result<u64, ExecError> {
-        use tokio::io::AsyncWriteExt;
-        let mut f = tokio::fs::File::create(dest).await?;
+    /// About how many bytes `docker save` of an image gives.
+    pub async fn image_size(&self, image: &str) -> Option<u64> {
+        let size = self.docker.inspect_image(image).await.ok()?.size?;
+        u64::try_from(size).ok()
+    }
+
+    /// `docker save` of one image, to be read by a blocking thread. Call it inside a Tokio
+    /// runtime.
+    pub fn export_image(&self, image: &str) -> impl std::io::Read + Send + use<> {
         let docker = self.docker.clone().with_timeout(IMAGE_ARCHIVE_TIMEOUT);
-        let mut s = docker.export_image(image);
-        let mut n = 0u64;
-        while let Some(chunk) = s.next().await {
-            let chunk = chunk?;
-            n += chunk.len() as u64;
-            f.write_all(&chunk).await?;
-        }
-        f.flush().await?;
-        Ok(n)
+        let archive = docker
+            .export_image(image)
+            .map(|r| r.map_err(std::io::Error::other));
+        tokio_util::io::SyncIoBridge::new(tokio_util::io::StreamReader::new(Box::pin(archive)))
     }
 
     /// `docker load` an image archive from a file (streamed, never fully in memory).

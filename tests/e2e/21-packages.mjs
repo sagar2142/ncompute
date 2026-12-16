@@ -2,7 +2,7 @@
 // its computers share them peer-to-peer.
 //
 // A allows package installs; B does not. Jobs pinned to B list packages:
-//   a) Python (`tabulate==0.9.0`): the control plane creates an installing job, which only A may
+//   a) Python (`tabulate` 0.9.0): the control plane creates an installing job, which only A may
 //      run (pip through A's egress proxy, PyPI's hosts only). The job waits for it, then runs on
 //      B with the environment fetched from A, mounted read-only at /nc/in/env.
 //   b) The same packages written differently (comments, blank lines), on A: the same
@@ -11,6 +11,8 @@
 //      installs it on A; the job on B uses it through both `import` and `require`.
 //   d) A package that does not exist: the installing job fails and the job that needs it fails
 //      with the reason, instead of waiting forever.
+//   e) A package that comes only as C++ source (`annoy`): A fetches a compiler from PyPI, builds
+//      it, and B uses the result.
 // Needs Internet access from this computer's Docker (pypi.org, files.pythonhosted.org,
 // registry.npmjs.org).
 import { A_DIR, agent, B_DIR, B_NAME, follow, shareForTest, sleep, spec, waitSchedulable } from "./agent.mjs";
@@ -28,6 +30,10 @@ async function setInstalls(api, on) {
   const p = await api.get("/v1/sharing");
   await api.put("/v1/sharing", { ...p, workloads: { ...p.workloads, allowed_images: IMAGES, allow_package_installs: on } });
 }
+
+// Part of both package lists (a Python version that never existed is excluded, and the
+// package.json has its own version), so a group that ran this before installs them again.
+const unique = 1000 + (Date.now() % 1_000_000_000);
 
 let ok = true;
 const check = (cond, msg) => {
@@ -70,7 +76,7 @@ try {
   ].join("\n");
   const first = await submit(spec("uses-tabulate", pyScript, {
     placement: pinned(bId),
-    packages: { kind: "python", manifest: "tabulate==0.9.0\n" },
+    packages: { kind: "python", manifest: `tabulate>=0.9.0,<0.10,!=0.8.${unique}\n` },
   }));
   const a = await run(first);
   for (const r of a.reasons) console.log(`  waited: ${r}`);
@@ -91,7 +97,7 @@ try {
   console.log("— b) the same packages written differently, job on A");
   const second = await submit(spec("uses-tabulate-again", pyScript, {
     placement: pinned(aDev.id),
-    packages: { kind: "python", manifest: "# tables\r\n\r\ntabulate==0.9.0   # pinned\r\n" },
+    packages: { kind: "python", manifest: `# tables\r\n\r\ntabulate>=0.9.0,<0.10,!=0.8.${unique}   # bounded\r\n` },
   }));
   const b = await run(second, 180000);
   check(b.done.state === "SUCCEEDED" && b.done.result?.version === "0.9.0", `it ran with the same packages (${b.done.state})`);
@@ -112,7 +118,7 @@ try {
     command: ["node", "/nc/in/main.mjs"],
     inline_files: { "main.mjs": nodeScript },
     placement: pinned(bId),
-    packages: { kind: "node", manifest: JSON.stringify({ private: true, dependencies: { ms: "2.1.3" } }, null, 2) + "\n" },
+    packages: { kind: "node", manifest: JSON.stringify({ private: true, version: `0.0.${unique}`, dependencies: { ms: "2.1.3" } }, null, 2) + "\n" },
   }));
   const c = await run(third);
   for (const r of c.reasons) console.log(`  waited: ${r}`);
@@ -134,8 +140,28 @@ try {
   check(d.done.state === "FAILED" && /could not be installed/.test(d.done.error ?? ""), "the job failed with the reason");
   check(d.done.executions.length === 0, "it never ran");
 
+  console.log("— e) a package that has to be compiled, job on B");
+  const cppScript = [
+    "import ncompute, annoy",
+    "t = annoy.AnnoyIndex(2, 'euclidean')",
+    "for i in range(100): t.add_item(i, [i, 0])",
+    "t.build(5)",
+    "ncompute.result({'nearest': t.get_nns_by_vector([41.9, 0], 2), 'module': annoy.__file__})",
+  ].join("\n");
+  const fifth = await submit(spec("uses-annoy", cppScript, {
+    placement: pinned(bId),
+    packages: { kind: "python", manifest: `annoy==1.17.3,!=0.8.${unique}\n` },
+  }));
+  const e = await run(fifth, 900000);
+  check(e.done.state === "SUCCEEDED" && ranOn(e.done) === B_NAME, `the job ran on ${B_NAME} (${e.done.state}${e.done.error ? `: ${e.done.error}` : ""})`);
+  check(JSON.stringify(e.done.result?.nearest) === "[42,41]", `the compiled package works (${JSON.stringify(e.done.result)})`);
+  const envE = (await A.get(`/v1/jobs/${fifth.id}`)).environment;
+  const cppInstall = envE?.install_job ? await A.get(`/v1/jobs/${envE.install_job}`) : null;
+  check(cppInstall?.log_tail?.some((l) => l.includes("fetching a C and C++ compiler")), "the installing job fetched a compiler (the image has none)");
+  check((cppInstall?.result?.packages ?? []).join() === "annoy-1.17.3", `only the package was published, not the compiler (${JSON.stringify(cppInstall?.result?.packages)}, ${Math.round((cppInstall?.result?.bytes ?? 0) / 1024)} KiB)`);
+
   const after = (await installJobs()).length;
-  check(after - before === 3, `${after - before} installing jobs for 3 different package lists`);
+  check(after - before === 4, `${after - before} installing jobs for 4 different package lists`);
 } finally {
   await setInstalls(A, false).catch(() => {});
 }

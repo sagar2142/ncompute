@@ -11,7 +11,7 @@ use nc_core::health::{AdmissionPolicy, Confidence, HealthState};
 use nc_core::job::{ExecutionMode, JobSpec, PYTORCH_CUDA_IMAGE};
 use nc_core::net::LinkEstimate;
 use nc_core::policy::SharingPolicy;
-use nc_core::resources::CapacityView;
+use nc_core::resources::{CapacityView, FitFailure};
 use serde::Serialize;
 
 /// Conservative bandwidth assumption when no link has been measured yet (Mbit/s).
@@ -49,6 +49,8 @@ impl Headroom {
 pub struct Candidate {
     pub device_id: DeviceId,
     pub name: String,
+    /// Its processor type, as it reported it ("x86_64", "aarch64").
+    pub arch: String,
     pub online: bool,
     pub health: HealthState,
     pub confidence: Confidence,
@@ -76,6 +78,8 @@ pub struct Candidate {
     pub reliability: f32,
     /// Set when the device recently lost a lease and has not been heard from since.
     pub suspect: Option<String>,
+    /// Set when the packages the job lists are not there for this device's processor type.
+    pub packages_missing: Option<String>,
     /// Set when this device turned this job down a moment ago for a passing reason (no room
     /// right now, owner busy): it is asked again once the back-off ends.
     pub declined: Option<String>,
@@ -148,23 +152,11 @@ pub fn warm_admissible(spec: &JobSpec) -> bool {
             .is_some_and(|s| s <= WARM_MAX_MINUTES * 60)
 }
 
-/// Hard filters. Returns the GPU index to use when a GPU is requested.
-fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String>> {
+/// What the job itself rules out: the computers its submitter chose or avoids, its mode, the
+/// processor type it needs.
+fn unwanted(req: &JobRequest<'_>, c: &Candidate) -> Vec<String> {
     let spec = req.spec;
-    let p = &c.policy;
     let mut why = Vec::new();
-    if let Some(why_suspect) = &c.suspect {
-        why.push(why_suspect.clone());
-    }
-    if !c.online {
-        why.push("offline".into());
-    }
-    if req.excluded.contains(&c.device_id) {
-        why.push("excluded after a previous rejection or failure".into());
-    }
-    if let Some(declined) = &c.declined {
-        why.push(declined.clone());
-    }
     let only = &spec.placement.only_devices;
     if !only.is_empty() && !only.contains(&c.device_id) {
         why.push("not one of the computers chosen for this job".into());
@@ -184,6 +176,52 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
             why.push("REMOTE mode: submitting device excluded".into())
         }
         _ => {}
+    }
+    if let Some(arch) = &spec.placement.arch
+        && *arch != c.arch
+    {
+        why.push(format!("needs {} processor", arch_label(arch)));
+    }
+    why
+}
+
+/// A processor type in words, with its article: "an ARM".
+pub fn arch_label(arch: &str) -> String {
+    match arch {
+        "x86_64" => "an Intel or AMD".into(),
+        "aarch64" => "an ARM".into(),
+        other => format!("a {other}"),
+    }
+}
+
+/// Whether this device could run the job at some point, whatever it is doing now: nothing in
+/// the job rules it out and it has the kind of hardware the job needs.
+pub fn could_run(req: &JobRequest<'_>, c: &Candidate) -> bool {
+    unwanted(req, c).is_empty()
+        && !req.excluded.contains(&c.device_id)
+        && (!req.spec.requires_gpu() || !c.capacity.gpus.is_empty())
+}
+
+/// Hard filters. Returns the GPU index to use when a GPU is requested.
+fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String>> {
+    let spec = req.spec;
+    let p = &c.policy;
+    let mut why = Vec::new();
+    if let Some(why_suspect) = &c.suspect {
+        why.push(why_suspect.clone());
+    }
+    if !c.online {
+        why.push("offline".into());
+    }
+    if req.excluded.contains(&c.device_id) {
+        why.push("excluded after a previous rejection or failure".into());
+    }
+    if let Some(declined) = &c.declined {
+        why.push(declined.clone());
+    }
+    why.extend(unwanted(req, c));
+    if let Some(missing) = &c.packages_missing {
+        why.push(missing.clone());
     }
     if !p.enabled {
         why.push("owner has sharing disabled".into());
@@ -213,10 +251,16 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
     if (spec.project.is_some() || spec.collect_outputs) && !c.job_workspaces {
         why.push("update this computer to use job workspaces".into());
     }
-    if !c.health.admits_new_work() {
+    // A device that reports its own rule is held to that rule, not to its worst part: a hot
+    // graphics card takes no GPU work (`blocked_gpus`) and leaves processor work alone.
+    let admits = match &c.admission {
+        Some(a) => a.allow_new_work,
+        None => c.health.admits_new_work(),
+    };
+    if !admits {
         why.push(format!("health {}", c.health));
     } else if let Some(a) = &c.admission {
-        // The device's own rule: what it would refuse when the grant arrives.
+        // What it would refuse when the grant arrives.
         if !a.admits_job(spec) {
             why.push(match a.max_new_job_minutes {
                 Some(m) => {
@@ -242,6 +286,18 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
     }
     let gpu = match c.capacity.fits(&spec.resources) {
         Ok(g) => g,
+        // A card its health rule holds back is reported as not shared for now.
+        Err(FitFailure::GpuNotShared { index })
+            if c.admission
+                .as_ref()
+                .is_some_and(|a| a.blocked_gpus.contains(&index)) =>
+        {
+            // With `allow_new_work` off, the reason is there already.
+            if admits {
+                why.push(format!("gpu{index} held back by its health"));
+            }
+            None
+        }
         Err(f) => {
             why.push(f.to_string());
             None

@@ -10,7 +10,7 @@ const KEY = "nc-job-room";
 export function useJobRoom() {
   const { status } = useAgent();
   const signedIn = !!status?.control_plane.signed_in_as;
-  const rooms = usePoll(() => (signedIn ? api.rooms() : Promise.resolve([] as RoomView[])), 15000, [signedIn]);
+  const rooms = usePoll(() => (signedIn ? api.rooms() : Promise.resolve([] as RoomView[])), 15000, [signedIn], "rooms");
   const [roomId, setId] = useState<string | null>(() => {
     try { return localStorage.getItem(KEY); } catch { return null; }
   });
@@ -25,7 +25,7 @@ export function useJobRoom() {
 export function GroupPicker({ rooms, room, onChange }: { rooms: RoomView[] | undefined; room: RoomView | undefined; onChange: (id: string) => void }) {
   if (!rooms || rooms.length < 2) return null;
   return (
-    <select className={`${inputClass} w-auto min-w-[160px]`} aria-label="Group" value={room?.id} onChange={(e) => onChange(e.target.value)}>
+    <select className={`${inputClass} w-auto! min-w-[160px]`} aria-label="Group" value={room?.id} onChange={(e) => onChange(e.target.value)}>
       {rooms.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
     </select>
   );

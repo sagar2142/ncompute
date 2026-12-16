@@ -47,7 +47,12 @@ The control plane decides what each device keeps; the device decides when to del
   progress). An object is deleted only if no root reaches it **and** it was last written or
   deduplicated more than an hour ago. A dedup hit refreshes the object's mtime, so a chunk a
   new checkpoint is reusing is never swept from under it, even before its manifest exists. The
-  sweep holds the store's lock exclusively; writers share it.
+  sweep holds the store's lock exclusively; writers share it. A pass opens every folder of the
+  store (about 2.5 s for 20,000 objects), so a tick runs one only if it could find something
+  new: the retain list, the room under the cap or the stored objects changed, the last pass
+  ended above the cap or with something missing, or it was half an hour ago. The store's size
+  is counted once and then kept in memory (writes add to it, each sweep sets it). Folders left
+  empty are removed.
 - **Owner cap.** With `storage.max_bytes` > 0, the agent evicts retained replicas oldest first
   (by the manifest's `created_at`) until the store fits. Checkpoints of jobs running or held on
   the device, and anything from the last hour, are never evicted; if only those remain, the
@@ -94,8 +99,9 @@ reservations for objects go through the same ledger as job memory. Transparent r
 > Placement locality: the transfer term counts the input bytes; devices holding all inputs
 > (or else the largest one) pay no transfer. Objects follow checkpoint retention: they live as
 > long as their scope job plus the linger, holders keep them through the `retain` list, and
-> evicted or lost copies are reported and removed as holders. Not done: memory-tier objects
-> (objects are files in the store, read from disk), and a byte-range `get`.
+> evicted or lost copies are reported and removed as holders. On Windows and macOS, objects of
+> 16 MiB and more are mounted from a volume on the engine's disk, whose Linux keeps them in memory
+> while there is room, so there is no separate memory tier (ADR-0035). Not done: a byte-range `get`.
 
 ## 3. Checkpoint engine (`nc-checkpoint`)
 

@@ -343,12 +343,13 @@ async function startNotebook() {
 }
 
 /** A model download of the group that succeeded and whose files are still held. */
-async function earlierDownload(group: Group, model: string): Promise<string | null> {
+async function earlierDownload(group: Group, model: string): Promise<{ id: string; size: number | null } | null> {
   const recent = await agent.request<{ id: string; name: string; state: string }[]>("GET", `/v1/rooms/${group.id}/job-history?limit=100`);
   for (const j of recent) {
     if (j.name !== `Model download: ${model}` || j.state !== "SUCCEEDED") continue;
     const full = await agent.request<JobView>("GET", `/v1/jobs/${j.id}`);
-    if ((full.objects ?? []).some((o) => o.name === "model" && (o.holders?.length ?? 0) > 0)) return j.id;
+    const files = (full.objects ?? []).find((o) => o.name === "model" && (o.holders?.length ?? 0) > 0);
+    if (files) return { id: j.id, size: files.size_bytes ?? null };
   }
   return null;
 }
@@ -376,9 +377,10 @@ async function startModel() {
   );
   if (!gpu) throw new vscode.CancellationError();
   const cpu = Math.max(2, setting<number>("cpu") ?? 1);
-  const memory = "4 GiB";
   const earlier = await earlierDownload(group, model);
-  const req = modelRequest(LAUNCHERS, model, { gpu: gpu.gpu, cpu, memory, placement: placement(group, setting<string[]>("computers") ?? []) }, earlier);
+  const req = modelRequest(LAUNCHERS, model, {
+    gpu: gpu.gpu, cpu, placement: placement(group, setting<string[]>("computers") ?? []), sizeBytes: earlier?.size,
+  }, earlier?.id ?? null);
   let job: JobView;
   let waitingOn: string | undefined;
   if ("job" in req) {

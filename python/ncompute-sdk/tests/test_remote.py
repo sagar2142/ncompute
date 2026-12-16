@@ -113,6 +113,20 @@ def test_calls_can_be_kept_on_chosen_computers(tmp_path):
         a.close()
 
 
+def test_two_computers_with_one_name_are_told_apart_by_id(tmp_path):
+    devices = [{"id": "d1", "name": "DESK", "online": False}, {"id": "d2", "name": "desk", "online": True}]
+    a = FakeAgent(tmp_path, [{"id": "g1", "name": "Lab", "devices": devices}])
+    try:
+        with pytest.raises(RemoteError) as e:
+            ncompute.remote(count_primes, computers=["DESK"], agent=Agent(a.endpoint))(10)
+        assert "More than one computer named 'DESK'" in str(e.value)
+        assert "Use the id of the one you mean: d1 (offline), d2 (online)" in str(e.value)
+        assert ncompute.remote(count_primes, computers=["d2"], agent=Agent(a.endpoint))(10) == 4
+        assert a.specs[-1][1]["placement"]["only_devices"] == ["d2"]
+    finally:
+        a.close()
+
+
 def test_only_json_crosses_computers(agent):
     f = ncompute.remote(count_primes, agent=Agent(agent.endpoint))
     with pytest.raises(RemoteError, match="JSON"):

@@ -836,8 +836,12 @@ pub(crate) async fn start_migration(
     // The destination's capacity is reserved in this transaction (DEST_RESERVED): count it
     // against grants made at the same moment.
     crate::placement::lock_capacity(&mut tx).await?;
-    let candidates =
+    let mut candidates =
         crate::placement::load_candidates(&mut tx, s, room, &spec, Some(&data)).await?;
+    // Its packages must be there for the destination's processor type too.
+    if let Some(p) = crate::environments::installed(s, room, &spec).await? {
+        p.mark(&mut candidates);
+    }
     let decision = nc_scheduler::place(
         &nc_scheduler::JobRequest {
             spec: &pinned,
@@ -1007,10 +1011,24 @@ pub(crate) async fn retention_sweep(s: &AppState) -> Result<u64, AppError> {
     if n > 0 {
         tracing::info!(released = n, "checkpoint replicas released by retention");
     }
-    // Objects live as long as their job (or group), plus the linger.
+    // Objects live as long as their job (or group), plus the linger; and as long as a job that
+    // takes one as an input has not finished, plus the linger. A shared model's copy is the
+    // finished download's object: without the second rule it went an hour after the download,
+    // under a model server still serving it, and a start that chose it waited forever. The
+    // linger of a downloaded model is days, so a model stopped in the evening starts in the
+    // morning without downloading it again.
     let o = sqlx::query(
-        "DELETE FROM objects o USING jobs j WHERE j.id = o.scope_job
-           AND j.state IN ('SUCCEEDED','FAILED','CANCELLED') AND j.finished_at < now() - make_interval(secs => $1)
+        "DELETE FROM objects o USING (
+             SELECT x.id, p.room_id, p.state, p.finished_at,
+                    CASE WHEN x.name = $5 AND starts_with(p.name, $3) THEN make_interval(days => $4)
+                         ELSE make_interval(secs => $1) END AS linger
+             FROM objects x JOIN jobs p ON p.id = x.scope_job
+           ) j WHERE j.id = o.id
+           AND j.state IN ('SUCCEEDED','FAILED','CANCELLED') AND j.finished_at < now() - j.linger
+           AND NOT EXISTS (SELECT 1 FROM jobs k WHERE k.room_id = j.room_id
+                           AND k.spec->'objects' @> jsonb_build_array(jsonb_build_object('scope', o.scope_job, 'name', o.name))
+                           AND (k.state NOT IN ('SUCCEEDED','FAILED','CANCELLED')
+                                OR k.finished_at > now() - j.linger))
            AND NOT EXISTS (SELECT 1 FROM environments e WHERE e.install_job = o.scope_job
                            AND e.last_used_at > now() - make_interval(days => $2))
            AND NOT (o.name = 'training-state' AND EXISTS (
@@ -1020,6 +1038,9 @@ pub(crate) async fn retention_sweep(s: &AppState) -> Result<u64, AppError> {
     )
     .bind(r.linger.as_secs_f64())
     .bind(crate::environments::KEEP_UNUSED_DAYS as i32)
+    .bind(crate::models::DOWNLOAD)
+    .bind(crate::models::KEEP_UNUSED_DAYS as i32)
+    .bind(crate::models::OBJECT)
     .execute(&s.pool)
     .await?
     .rows_affected();

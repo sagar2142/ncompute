@@ -79,6 +79,11 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+/* A number and its unit stay on one line; tables scroll in their card instead. */
+td.num {
+  white-space: nowrap;
+}
+
 @layer components {
   .panel {
     border-radius: var(--radius);
@@ -107,7 +112,15 @@ body {
   100% { transform: translateX(300%); }
 }
 .nc-indeterminate {
-  animation: nc-indeterminate 1.4s ease-in-out infinite;
+  /* In steps: a fraction of the frames, and it still reads as movement. */
+  animation: nc-indeterminate 1.4s steps(20) infinite;
+}
+.animate-spin {
+  animation-timing-function: steps(12);
+}
+/* Minimized or in the tray (windowVisible.ts): nothing moves. */
+:root[data-hidden] * {
+  animation-play-state: paused !important;
 }
 @media (prefers-reduced-motion: reduce) {
   .nc-indeterminate, .animate-spin { animation: none; }

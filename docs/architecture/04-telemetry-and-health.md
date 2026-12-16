@@ -43,7 +43,9 @@ UNAVAILABLE  — required signals missing/stale, or agent unresponsive
 
 The engine evaluates each **subsystem** separately (`cpu`, each `gpu[i]`, `memory`,
 `power`). Device health is the worst subsystem, but scheduling uses the per-subsystem
-states. A hot GPU does not block CPU-only work unless the CPU is affected too.
+states. A hot GPU does not block CPU-only work unless the CPU is affected too: the agent reports
+its own admission rule (`allow_new_work`, `blocked_gpus`), and the scheduler follows that rule
+instead of the worst state.
 
 ### Thresholds come from the hardware, then from the owner
 
@@ -78,8 +80,24 @@ Raw level for a GPU sample at temperature `T`:
 | WARM | `T ≥ warm`; power draw above the owner's `max_power_w` |
 | HEALTHY | otherwise |
 
+A protective reason counts only with evidence that it means something: the card is known to be
+working (utilization of 10% or more; without that reading, at least a quarter of its power limit),
+**and** it is less than 10 °C below `warm` or its core clock is at most half its maximum (the
+hardware slowdown divides the clock by two or more). Laptop drivers raise these flags on a card that
+has nothing to slow down (measured: RTX 4060 Laptop GPU, `SW_THERMAL_SLOWDOWN` without a break
+whenever idle, at 31 °C and at 62 °C right after a job, no utilization reading; gone under load at
+2595 MHz and 45 W). The temperature itself is judged in any case, with one
+exception: a card that gave utilization readings before, gives none now, draws little power and has
+repeated the same temperature for a minute is asleep, and its driver repeats an old value (measured:
+69 °C for six minutes, 63 °C on waking). Such a reading does not raise the state.
+
 `SW_POWER_CAP` is reported but does **not** raise the level. Power-capped clocks under load
 are normal operation, not a thermal emergency.
+
+Windows CPU temperature: the hottest ACPI thermal zone. Some laptops expose a zone with a constant in
+it (measured: i7-13650HX laptop, 27.85 °C at every load), so a zone whose value has not changed for
+ten minutes while the smoothed load moved by 10 points is left out until it changes
+(`nc-telemetry/src/zones.rs`). The state then rests on the two limits below, with Medium confidence.
 
 Windows CPU: `% Passive Limit < 100` on any thermal zone means THROTTLING (the firmware is
 applying passive cooling). `% Performance Limit < 85` for longer than the sustain window,

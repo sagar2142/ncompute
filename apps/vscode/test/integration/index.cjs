@@ -57,7 +57,7 @@ async function run() {
 
     // 2. Save Output Files.
     void vscode.commands.executeCommand("ncompute.saveOutputs", { kind: "job", job });
-    const saved = path.join(ws, "ncompute-outputs", `hello-${job.id.slice(0, 8)}`, "out.txt");
+    const saved = path.join(ws, "ncompute-outputs", `hello-${job.id.replace(/-/g, "").slice(-8)}`, "out.txt");
     await waitFor("the output file", () => fs.existsSync(saved), 60000);
     check(fs.readFileSync(saved, "utf8") === "written by the job\n", "Save Output Files wrote the job's file into the workspace");
 

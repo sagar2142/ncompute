@@ -15,8 +15,8 @@
         "title": "Ncompute",
         "width": 1360,
         "height": 860,
-        "minWidth": 1024,
-        "minHeight": 640,
+        "minWidth": 560,
+        "minHeight": 440,
         "dragDropEnabled": false
       }
     ],

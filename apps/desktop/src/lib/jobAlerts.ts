@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { pieceCounts, pieces, type PieceCounts } from "./rerun";
-import type { JobHistoryItem, JobState } from "./types";
+import type { JobHistoryItem, JobState, RoomView } from "./types";
+import { windowVisible } from "./windowVisible";
 
 /**
  * "Tell me when my job finishes": a desktop notification when a job you submitted ends.
@@ -10,7 +11,11 @@ import type { JobHistoryItem, JobState } from "./types";
 
 const TERMINAL: JobState[] = ["SUCCEEDED", "FAILED", "CANCELLED"];
 const KEY = "nc-job-alerts";
+/** How often finished jobs are looked for, with the window open and in the background. */
 const POLL_MS = 5000;
+const HIDDEN_POLL_MS = 15000;
+/** The groups themselves change rarely. */
+const ROOMS_MS = 60000;
 
 export interface Finished {
   id: string;
@@ -41,10 +46,12 @@ export function alertText(f: Finished): { title: string; body: string } {
   const c = f.counts;
   if (c && f.state !== "CANCELLED") {
     if (c.ok === c.total) return { title: "Job finished", body: `${f.name}: ${c.total === 1 ? `the ${c.noun}` : `all ${pieces(c.total, c.noun)}`} succeeded.` };
+    const stopped = c.stopped ? `${c.stopped} ${c.stopped === 1 ? "was" : "were"} stopped early` : "";
+    if (c.ok > 0 && c.failed === 0 && stopped) return { title: "Job finished", body: `${f.name}: ${c.ok} of ${pieces(c.total, c.noun)} succeeded; ${stopped}.` };
     if (c.ok === 0) return { title: "Job failed", body: `${f.name}: none of the ${pieces(c.total, c.noun)} succeeded. Open Run jobs to see why.` };
     return {
       title: `Job finished, ${pieces(c.failed, c.noun)} failed`,
-      body: `${f.name}: ${c.ok} of ${pieces(c.total, c.noun)} succeeded. Open the job to rerun the ${c.failed === 1 ? "one" : `${c.failed}`} that failed.`,
+      body: `${f.name}: ${c.ok} of ${pieces(c.total, c.noun)} succeeded${stopped ? `, ${stopped}` : ""}. Open the job to rerun the ${c.failed === 1 ? "one" : `${c.failed}`} that failed.`,
     };
   }
   if (f.state === "SUCCEEDED") return { title: "Job finished", body: `${f.name} finished. Open Run jobs to see results.` };
@@ -107,9 +114,14 @@ export function useJobAlerts(me: string | null | undefined) {
   useEffect(() => {
     if (!on || !me) return;
     let stop = false;
+    let rooms: RoomView[] = [];
+    let roomsAt = 0;
     const tick = async () => {
       try {
-        const rooms = await api.rooms();
+        if (rooms.length === 0 || Date.now() - roomsAt > ROOMS_MS) {
+          rooms = await api.rooms();
+          roomsAt = Date.now();
+        }
         for (const r of rooms) {
           const jobs = await api.jobHistory(r.id);
           for (const f of newlyFinished(seen.current, jobs, me)) {
@@ -119,9 +131,10 @@ export function useJobAlerts(me: string | null | undefined) {
           }
         }
       } catch {
-        /* agent restarting or offline: try again on the next tick */
+        // The agent is restarting or offline, or a group is gone: try again on the next tick.
+        rooms = [];
       }
-      if (!stop) timer = setTimeout(tick, POLL_MS);
+      if (!stop) timer = setTimeout(tick, windowVisible() ? POLL_MS : HIDDEN_POLL_MS);
     };
     let timer = setTimeout(tick, 0);
     return () => {

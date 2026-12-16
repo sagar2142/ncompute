@@ -33,7 +33,9 @@ would undo both properties.
   (`POST /v1/jobs/{id}/service/open`). Each accepted connection becomes a stream on the peer
   fabric's `CHANNEL_TUNNEL` to the device that holds the job's lease. It goes straight into
   the sandbox when this device runs the job. The forward follows the job if it moves, and
-  closes when the job ends. An agent keeps a bounded number of forwards.
+  closes when the job ends. Closing it also cuts the connections already open (since 2026-12-15:
+  a program that kept its connection could go on using a closed address). An agent keeps a
+  bounded number of forwards.
 - **Access.** The serving agent asks the group host for every new stream:
   `GET /v1/jobs/{id}/service/peers/{device}`. The host answers allowed, with the port, only
   for a device that is not revoked, belongs to an account allowed by `share`, and asks about a

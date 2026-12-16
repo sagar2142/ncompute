@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { Button, Card, Empty, Grid, KV, Notice, Page, TableWrap } from "../components/ui";
+import { Button, Card, Empty, Grid, KV, Notice, Page } from "../components/ui";
 import { api, AgentError } from "../lib/api";
-import { ago, fingerprint } from "../lib/format";
+import { ago, auditDetail, fingerprint } from "../lib/format";
 import { useAgent, usePoll } from "../lib/store";
 import type { PeerTrust } from "../lib/types";
 
@@ -27,7 +27,7 @@ const STATUS: Record<PeerTrust["status"], string> = {
 };
 
 function PeerKeys() {
-  const trust = usePoll(() => api.peerTrust(), 5000);
+  const trust = usePoll(() => api.peerTrust(), 5000, [], "trust");
   const [msg, setMsg] = useState<string | null>(null);
   const t = trust.data;
   return (
@@ -47,45 +47,40 @@ function PeerKeys() {
           {t.peers.length === 0 ? (
             <Empty title="No peers yet" />
           ) : (
-            <TableWrap>
-            <table className="w-full text-left text-xs">
-              <tbody>
-                {t.peers.map((p) => {
-                  const code = p.offered_code ?? p.pinned_code;
-                  const fp = p.offered_fingerprint ?? p.pinned_fingerprint;
-                  return (
-                    <tr key={p.device_id} className="border-t border-line align-top">
-                      <td className="py-1.5 pr-3 text-ink">{p.name ?? p.device_id}</td>
-                      <td className={`py-1.5 pr-3 ${p.status === "key_changed" ? "font-medium text-[var(--danger,#c0392b)]" : "text-ink-2"}`}>
-                        {STATUS[p.status]}
-                        {p.status === "key_changed" && p.pinned_code && <div className="font-mono text-[11px] text-ink-3">was {p.pinned_code}</div>}
-                      </td>
-                      <td className="py-1.5 pr-3 font-mono text-[11px] text-ink">{code}</td>
-                      <td className="py-1.5 text-right">
-                        {p.status !== "verified" && fp && (
-                          <Button
-                            variant="ghost"
-                            onClick={async () => {
-                              if (!window.confirm(`Does ${p.name ?? "the other device"} show exactly this safety code?\n\n${code}`)) return;
-                              try {
-                                await api.verifyPeer(p.device_id, fp);
-                                setMsg(`${p.name ?? "Peer"} verified.`);
-                                trust.refresh();
-                              } catch (e) {
-                                setMsg(e instanceof AgentError ? e.message : String(e));
-                              }
-                            }}
-                          >
-                            Mark verified
-                          </Button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-            </TableWrap>
+            <ul className="divide-y divide-line border-t border-line text-xs">
+              {t.peers.map((p) => {
+                const code = p.offered_code ?? p.pinned_code;
+                const fp = p.offered_fingerprint ?? p.pinned_fingerprint;
+                return (
+                  <li key={p.device_id} className="flex min-h-12 flex-wrap items-center gap-x-5 gap-y-1 py-2">
+                    <div className="min-w-[200px] flex-1">
+                      <div className="text-[13px] font-medium text-ink">{p.name ?? p.device_id}</div>
+                      <div className={p.status === "key_changed" ? "font-medium text-critical" : "text-ink-2"}>{STATUS[p.status]}</div>
+                    </div>
+                    <div className="min-w-0 flex-1 basis-[300px] font-mono text-[11px] text-ink">
+                      {code}
+                      {p.status === "key_changed" && p.pinned_code && <div className="text-ink-3">was {p.pinned_code}</div>}
+                    </div>
+                    {p.status !== "verified" && fp && (
+                      <Button
+                        onClick={async () => {
+                          if (!window.confirm(`Does ${p.name ?? "the other device"} show exactly this safety code?\n\n${code}`)) return;
+                          try {
+                            await api.verifyPeer(p.device_id, fp);
+                            setMsg(`${p.name ?? "Peer"} verified.`);
+                            trust.refresh();
+                          } catch (e) {
+                            setMsg(e instanceof AgentError ? e.message : String(e));
+                          }
+                        }}
+                      >
+                        Mark verified
+                      </Button>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
           )}
         </div>
       ) : (
@@ -97,7 +92,7 @@ function PeerKeys() {
 
 export function Security() {
   const { status } = useAgent();
-  const audit = usePoll(() => api.audit(), 10000);
+  const audit = usePoll(() => api.audit(), 10000, [], "audit");
   const signedIn = !!status?.control_plane.signed_in_as;
 
   return (
@@ -150,28 +145,15 @@ export function Security() {
         ) : !audit.data?.length ? (
           <div className="p-4"><Empty title="No security events recorded yet" /></div>
         ) : (
-          <TableWrap>
-          <table className="w-full text-[13px]">
-            <thead className="bg-surface-2 text-left text-xs text-ink-2">
-              <tr>
-                <th className="px-4 py-2 font-medium">Time</th>
-                <th className="px-4 py-2 font-medium">Action</th>
-                <th className="px-4 py-2 font-medium">Detail</th>
-              </tr>
-            </thead>
-            <tbody>
-              {audit.data.map((a) => (
-                <tr key={a.seq} className="border-t border-line align-top">
-                  <td className="num whitespace-nowrap px-4 py-1.5 text-ink-2">{new Date(a.at).toLocaleString()}</td>
-                  <td className="px-4 py-1.5 font-mono text-xs text-ink">{a.action}</td>
-                  <td className="max-w-[560px] truncate px-4 py-1.5 font-mono text-xs text-ink-2" title={JSON.stringify(a.detail)}>
-                    {JSON.stringify(a.detail)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          </TableWrap>
+          <ul className="max-h-[560px] divide-y divide-line overflow-y-auto text-xs">
+            {audit.data.map((a) => (
+              <li key={a.seq} className="grid gap-x-5 gap-y-0.5 px-5 py-2 @min-[640px]:grid-cols-[150px_minmax(160px,220px)_minmax(0,1fr)]" title={JSON.stringify(a.detail)}>
+                <span className="num text-ink-3">{new Date(a.at).toLocaleString()}</span>
+                <span className="font-mono text-ink [overflow-wrap:anywhere]">{a.action}</span>
+                <span className="text-ink-2 [overflow-wrap:anywhere]">{auditDetail(a.detail)}</span>
+              </li>
+            ))}
+          </ul>
         )}
       </Card>
     </Page>

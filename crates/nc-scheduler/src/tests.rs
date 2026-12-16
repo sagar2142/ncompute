@@ -1,7 +1,7 @@
 use super::*;
 use chrono::NaiveDate;
 use nc_core::job::{CheckpointAdapterKind, CheckpointSpec, PlacementHints, WorkEstimate};
-use nc_core::resources::{Layers, ResourceRequest};
+use nc_core::resources::{GpuCapacity, GpuRequirement, Layers, ResourceRequest};
 use std::collections::BTreeMap;
 
 fn layers(contributed: u64, reserved: u64) -> Layers {
@@ -22,6 +22,7 @@ fn candidate(name: &str) -> Candidate {
     Candidate {
         device_id: DeviceId::new(),
         name: name.into(),
+        arch: "x86_64".into(),
         online: true,
         health: HealthState::Healthy,
         confidence: Confidence::High,
@@ -42,6 +43,7 @@ fn candidate(name: &str) -> Candidate {
         relative_speed: None,
         reliability: 1.0,
         suspect: None,
+        packages_missing: None,
         declined: None,
         admission: None,
         active_jobs: 0,
@@ -215,6 +217,59 @@ fn prefers_less_loaded_and_healthier_devices() {
         place(&req(&short), std::slice::from_ref(&warm)).chosen,
         None
     );
+}
+
+#[test]
+fn a_gpu_in_trouble_leaves_processor_work_alone() {
+    // The graphics card is held back, so the device's worst part is THROTTLING; its own rule
+    // still takes processor work.
+    let mut c = candidate("laptop");
+    c.policy.workloads.allow_gpu = true;
+    c.health = HealthState::Throttling;
+    c.capacity.gpus = vec![GpuCapacity {
+        index: 0,
+        uuid: "GPU-test".into(),
+        name: "RTX 4060 Laptop".into(),
+        shared: false,
+        compute_capability: None,
+        cuda_driver_version: None,
+        slot: layers(0, 0),
+        vram_bytes: layers(0, 0),
+    }];
+    c.admission = Some(nc_core::health::AdmissionPolicy {
+        allow_new_work: true,
+        max_fraction_of_contribution: 1.0,
+        only_checkpointable: false,
+        max_new_job_minutes: None,
+        concurrency_reduction: 0,
+        blocked_gpus: vec![0],
+    });
+    let cpu = spec();
+    assert_eq!(
+        place(&req(&cpu), std::slice::from_ref(&c)).chosen,
+        Some(c.device_id)
+    );
+    let mut gpu = spec();
+    gpu.resources.gpu = Some(GpuRequirement {
+        vram_bytes: 1 << 30,
+        min_compute_capability: None,
+        min_cuda_driver: None,
+    });
+    let d = place(&req(&gpu), std::slice::from_ref(&c));
+    assert_eq!(d.chosen, None);
+    assert_eq!(
+        d.candidates[0].rejections,
+        vec!["gpu0 held back by its health".to_string()]
+    );
+
+    // Trouble that stops everything is still named by the state, once.
+    c.admission.as_mut().unwrap().allow_new_work = false;
+    let d = place(&req(&gpu), std::slice::from_ref(&c));
+    assert_eq!(
+        d.candidates[0].rejections,
+        vec!["health THROTTLING".to_string()]
+    );
+    assert_eq!(place(&req(&cpu), std::slice::from_ref(&c)).chosen, None);
 }
 
 #[test]
@@ -569,4 +624,31 @@ fn with_no_computer_free_it_splits_one_per_computer() {
     b.health = HealthState::Critical;
     let c = choose_partitions(&req(&s), &[a, b], 8, false);
     assert_eq!((c.partitions, c.ect_one_s), (2, None), "{}", c.summary);
+}
+
+#[test]
+fn a_job_for_one_processor_type_skips_the_others() {
+    let pc = candidate("pc");
+    let mut pi = candidate("pi");
+    pi.arch = "aarch64".into();
+    let mut s = spec();
+    s.placement.arch = Some("aarch64".into());
+    let d = place(&req(&s), &[pc.clone(), pi.clone()]);
+    assert_eq!(d.chosen, Some(pi.device_id));
+    let why = &d
+        .candidates
+        .iter()
+        .find(|c| c.name == "pc")
+        .unwrap()
+        .rejections;
+    assert_eq!(why, &["needs an ARM processor"]);
+    assert!(could_run(&req(&s), &pi) && !could_run(&req(&s), &pc));
+    // What passes by itself does not matter to `could_run`; a graphics card it lacks does.
+    pi.online = false;
+    assert!(could_run(&req(&s), &pi));
+    s.resources.gpu = Some(nc_core::resources::GpuRequirement {
+        vram_bytes: 1 << 30,
+        ..Default::default()
+    });
+    assert!(!could_run(&req(&s), &pi));
 }

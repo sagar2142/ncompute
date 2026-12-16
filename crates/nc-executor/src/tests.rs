@@ -35,8 +35,11 @@ fn spec(ws: &Path, name: &str, script: &str, memory: u64) -> SandboxSpec {
         memory_bytes: memory,
         pids_limit: 64,
         gpu_uuid: None,
+        gpu_memory_fraction: None,
         network: NetworkAccess::None,
         workspace: ws.to_path_buf(),
+        volumes: vec![],
+        scratch: false,
         owner: "nc-executor-tests".into(),
     }
 }
@@ -254,17 +257,7 @@ json.dump(r, open("/nc/out/egress.json", "w"))
     eprintln!("allowed destination: {allowed}");
 }
 
-/// Phase 6: a granted GPU reaches the hardened sandbox (`--gpus device=<uuid>`), CUDA works
-/// as the unprivileged user with a read-only root, and nothing else changes. Needs an NVIDIA
-/// GPU (`nvidia-smi`) and `ncompute/worker-pytorch:2.5-cu121`; skipped otherwise.
-#[tokio::test]
-async fn granted_gpu_runs_cuda_in_the_hardened_sandbox() {
-    const CUDA_IMAGE: &str = "ncompute/worker-pytorch:2.5-cu121";
-    let Some(sb) = sandbox().await else { return };
-    if !sb.has_image(CUDA_IMAGE).await {
-        eprintln!("skipping: image {CUDA_IMAGE} not built (deploy/docker/worker-pytorch-cuda)");
-        return;
-    }
+fn gpu_uuid() -> Option<String> {
     let uuid = std::env::var("NC_TEST_GPU_UUID").ok().or_else(|| {
         let out = std::process::Command::new("nvidia-smi")
             .args(["--query-gpu=uuid", "--format=csv,noheader"])
@@ -276,10 +269,120 @@ async fn granted_gpu_runs_cuda_in_the_hardened_sandbox() {
             .next()
             .map(|l| l.trim().to_string())
     });
-    let Some(uuid) = uuid.filter(|u| u.starts_with("GPU-")) else {
+    let uuid = uuid.filter(|u| u.starts_with("GPU-"));
+    if uuid.is_none() {
         eprintln!("skipping: no NVIDIA GPU");
+    }
+    uuid
+}
+
+#[test]
+fn only_a_pytorch_that_knows_the_limit_is_given_one() {
+    use crate::{limit_gpu_memory, limits_gpu_memory};
+    for yes in [
+        "ncompute worker (PyTorch 2.14.1, cu130)",
+        "PyTorch 2.20",
+        "PyTorch 3.0.0",
+    ] {
+        assert!(limits_gpu_memory(yes), "{yes}");
+    }
+    for no in [
+        "ncompute worker (PyTorch 2.5.1, cu121)",
+        "ncompute worker (python, cpu)",
+        "PyTorch 2.x",
+        "",
+    ] {
+        assert!(!limits_gpu_memory(no), "{no}");
+    }
+
+    let mut env = vec!["A=1".to_string()];
+    limit_gpu_memory(&mut env, 0.75);
+    assert_eq!(
+        env,
+        [
+            "A=1",
+            "PYTORCH_ALLOC_CONF=per_process_memory_fraction:0.7500"
+        ]
+    );
+    // The job's own allocator settings stay, under the name PyTorch reads first; the limit wins.
+    let mut env = vec![
+        "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,per_process_memory_fraction:1.0"
+            .to_string(),
+    ];
+    limit_gpu_memory(&mut env, 0.5);
+    assert_eq!(
+        env,
+        [
+            "PYTORCH_ALLOC_CONF=expandable_segments:True,per_process_memory_fraction:1.0,per_process_memory_fraction:0.5000"
+        ]
+    );
+}
+
+/// A job cannot take more of the card than its owner shares. Needs an NVIDIA GPU with 2 GiB or
+/// more and the release's CUDA image; skipped otherwise.
+#[tokio::test]
+async fn a_job_stays_within_the_shared_graphics_memory() {
+    const CUDA_IMAGE: &str = "ncompute/worker-pytorch:2.14.1-cu130";
+    let Some(sb) = sandbox().await else { return };
+    if !sb.has_image(CUDA_IMAGE).await {
+        eprintln!("skipping: image {CUDA_IMAGE} not built (scripts/build-ai-runtime.ps1)");
         return;
-    };
+    }
+    let Some(uuid) = gpu_uuid() else { return };
+    let script = r#"
+import json, torch
+total, held = torch.cuda.get_device_properties(0).total_memory, []
+try:
+    while len(held) * 2**26 < total: held.append(torch.ones(2**24, device="cuda"))
+    error = None
+except torch.cuda.OutOfMemoryError as e: error = str(e)
+json.dump({"share": len(held) * 2**26 / total, "error": error}, open("/nc/out/gpu.json", "w"))
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("nc-test-vram-{}", std::process::id());
+    let mut s = spec(dir.path(), &name, script, 3 << 30);
+    s.image = CUDA_IMAGE.into();
+    s.args = vec!["/nc/in/main.py".into()];
+    s.gpu_uuid = Some(uuid);
+    s.gpu_memory_fraction = Some(0.25);
+    // What the job asks for itself does not lift the owner's limit.
+    s.env.insert(
+        "PYTORCH_CUDA_ALLOC_CONF".into(),
+        "per_process_memory_fraction:1.0".into(),
+    );
+    let task = sb.launch(&s).await.unwrap();
+    let id = task.container_id.clone();
+    let exit = sb.wait(&id).await.unwrap();
+    let events = collect(task).await;
+    sb.remove(&id).await.unwrap();
+    assert_eq!(exit.exit_code, 0, "{events:?}");
+    let r: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("out/gpu.json")).unwrap())
+            .unwrap();
+    eprintln!("limited to a quarter of the card: {r}");
+    let share = r["share"].as_f64().unwrap();
+    assert!((0.1..=0.25).contains(&share), "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("out of memory"),
+        "{r}"
+    );
+}
+
+/// Phase 6: a granted GPU reaches the hardened sandbox (`--gpus device=<uuid>`), CUDA works
+/// as the unprivileged user with a read-only root, and nothing else changes. Needs an NVIDIA
+/// GPU (`nvidia-smi`) and `ncompute/worker-pytorch:2.5-cu121`; skipped otherwise.
+#[tokio::test]
+async fn granted_gpu_runs_cuda_in_the_hardened_sandbox() {
+    const CUDA_IMAGE: &str = "ncompute/worker-pytorch:2.5-cu121";
+    let Some(sb) = sandbox().await else { return };
+    if !sb.has_image(CUDA_IMAGE).await {
+        eprintln!("skipping: image {CUDA_IMAGE} not built (deploy/docker/worker-pytorch-cuda)");
+        return;
+    }
+    let Some(uuid) = gpu_uuid() else { return };
     let script = r#"
 import json, os, torch
 r = {"uid": os.getuid(), "available": torch.cuda.is_available()}
@@ -393,4 +496,135 @@ while True:
         Err(relay::RelayError::NotReady(_))
     ));
     sb.remove(&cid).await.unwrap();
+}
+
+/// The Ncompute engine's API is reached over mutual TLS. With two crypto providers compiled in
+/// and no process default, building that client panicked, so the app's engine never started.
+/// Nothing listens here: the connection must fail as an error, after the client was built.
+#[tokio::test]
+async fn a_tls_engine_that_does_not_answer_is_an_error_not_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let write = |name: &str, pem: String| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, pem).unwrap();
+        p
+    };
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let endpoint = Endpoint::Tls {
+        addr: format!("127.0.0.1:{port}"),
+        client_key: write("key.pem", key.serialize_pem()),
+        client_cert: write("cert.pem", cert.pem()),
+        ca: write("ca.pem", cert.pem()),
+    };
+    let r = Sandbox::connect_to(&endpoint, EngineLayout::default()).await;
+    assert!(matches!(r, Err(ExecError::Unavailable(_))));
+    assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+}
+
+/// A plain file entry of a tar archive.
+fn tar_file(path: &str, data: &[u8]) -> Vec<u8> {
+    let mut h = [0u8; 512];
+    h[..path.len()].copy_from_slice(path.as_bytes());
+    h[100..108].copy_from_slice(b"0000644\0");
+    h[108..116].copy_from_slice(b"0000000\0");
+    h[116..124].copy_from_slice(b"0000000\0");
+    h[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+    h[136..148].copy_from_slice(b"00000000000\0");
+    h[148..156].copy_from_slice(b"        ");
+    h[156] = b'0';
+    h[257..265].copy_from_slice(b"ustar\x0000");
+    let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
+    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    let mut out = h.to_vec();
+    out.extend_from_slice(data);
+    out.resize(out.len().next_multiple_of(512), 0);
+    out
+}
+
+/// A filled volume is readable and read-only in a job; the scratch folder is writable, runs
+/// native code from it, and goes with the container.
+#[tokio::test]
+async fn volumes_and_scratch() {
+    let Some(sb) = sandbox().await else { return };
+    let owner = "nc-executor-tests";
+    let vol = format!("nc-test-env-{}", std::process::id());
+    let mut tar = tar_file("greeting.py", b"TEXT = 'from the volume'\n");
+    tar.resize(tar.len() + 1024, 0);
+    sb.fill_volume(
+        owner,
+        &vol,
+        IMAGE,
+        futures::stream::iter([bytes::Bytes::from(tar)]),
+    )
+    .await
+    .unwrap();
+    assert!(sb.has_volume(&vol).await);
+    assert!(sb.list_volumes(owner).await.unwrap().contains(&vol));
+
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("nc-test-vol-{}", std::process::id());
+    let mut s = spec(
+        dir.path(),
+        &name,
+        r#"
+import os, sys, ncompute
+sys.path.insert(0, "/nc/in/env")
+import greeting
+def refused(p):
+    try:
+        open(p, "w").close()
+        return False
+    except OSError:
+        return True
+b = os.environ["NC_BUILD_DIR"]
+os.makedirs(b + "/x")
+open(b + "/x/f", "w").write("ok")
+ncompute.result({"text": greeting.TEXT, "env_ro": refused("/nc/in/env/new"), "root_ro": refused("/nc/build/new"), "build": open(b + "/x/f").read()})
+"#,
+        256 << 20,
+    );
+    std::fs::create_dir_all(dir.path().join("in/env")).unwrap();
+    s.volumes = vec![VolumeMount {
+        volume: vol.clone(),
+        target: "/nc/in/env".into(),
+    }];
+    s.scratch = true;
+    let task = sb.launch(&s).await.unwrap();
+    let id = task.container_id.clone();
+    assert!(sb.remove_volume(&vol).await.is_err(), "in use");
+    let anonymous = |c: bollard::models::ContainerInspectResponse| {
+        c.mounts
+            .unwrap_or_default()
+            .into_iter()
+            .find(|m| m.destination.as_deref() == Some(volumes::SCRATCH_MOUNT))
+            .and_then(|m| m.name)
+    };
+    let scratch = anonymous(sb.docker.inspect_container(&id, None).await.unwrap()).unwrap();
+    let exit = sb.wait(&id).await.unwrap();
+    let events = collect(task).await;
+    sb.remove(&id).await.unwrap();
+    assert_eq!(exit.exit_code, 0, "{events:?}");
+    let result: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("out/result.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        result,
+        serde_json::json!({ "text": "from the volume", "env_ro": true, "root_ro": true, "build": "ok" })
+    );
+    assert!(!sb.has_volume(&scratch).await, "the scratch volume is gone");
+    sb.remove_volume(&vol).await.unwrap();
+
+    // A broken archive fails the fill and leaves nothing behind.
+    let bad = futures::stream::iter([bytes::Bytes::from(vec![7u8; 4096])]);
+    assert!(sb.fill_volume(owner, &vol, IMAGE, bad).await.is_err());
+    assert!(!sb.has_volume(&vol).await);
 }

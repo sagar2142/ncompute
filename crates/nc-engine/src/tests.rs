@@ -151,8 +151,11 @@ json.dump(r, open("/nc/out/probe.json", "w"))
         memory_bytes: 256 << 20,
         pids_limit: 64,
         gpu_uuid: None,
+        gpu_memory_fraction: None,
         network: NetworkAccess::None,
         workspace: ws.clone(),
+        volumes: vec![],
+        scratch: false,
         owner: "nc-engine-tests".into(),
     };
     let task = sb.launch(&spec).await.unwrap();
@@ -205,7 +208,10 @@ json.dump(r, open("/nc/out/gpu.json", "w"))
             job_id: "job-gpu".into(),
             memory_bytes: 2 << 30,
             gpu_uuid: Some(uuid),
+            gpu_memory_fraction: None,
             workspace: ws.clone(),
+            volumes: vec![],
+            scratch: false,
             ..spec
         };
         let task = sb.launch(&spec).await.unwrap();

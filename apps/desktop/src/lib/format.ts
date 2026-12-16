@@ -1,3 +1,5 @@
+import type { GpuSample } from "./types";
+
 export const GiB = 1024 ** 3;
 export const MiB = 1024 ** 2;
 
@@ -61,4 +63,33 @@ export function jobShortId(id: string): string {
 
 export function fingerprint(hex: string): string {
   return (hex.match(/.{1,4}/g) ?? []).slice(0, 8).join(" ");
+}
+
+/** `{"job":"01a2…"}` as "job 35d48d88": long IDs by their end, the rest as it is (the full record is the tooltip). */
+export function auditDetail(detail: unknown): string {
+  if (detail === null || detail === undefined) return "";
+  if (typeof detail !== "object") return String(detail).replace(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/g, (id) => jobShortId(id));
+  return Object.entries(detail)
+    .filter(([, v]) => v !== null && v !== "" && !(Array.isArray(v) && v.length === 0))
+    .map(([k, v]) => `${k.replace(/_/g, " ")} ${Array.isArray(v) ? v.map(auditDetail).join(", ") : typeof v === "object" ? `(${auditDetail(v)})` : auditDetail(v)}`)
+    .join(" · ");
+}
+
+type GpuReading = Pick<GpuSample, "utilization_pct" | "power_w" | "power_limit_w" | "temperature_c" | "vram_used_bytes" | "vram_total_bytes">;
+
+/** Laptop drivers give no usage number while the card sleeps. Without one, only a card that
+ * draws real power may be working. */
+export function gpuResting(g: GpuReading): boolean {
+  return g.utilization_pct == null && !(g.power_w != null && g.power_limit_w && g.power_w >= g.power_limit_w / 4);
+}
+
+/** "49% busy · 3.5 GiB of 8.0 GiB · 55 °C". The memory shows that a model is loaded on a card
+ * that has nothing to answer right now. */
+export function gpuLine(g: GpuReading): string {
+  return [
+    g.utilization_pct != null ? `${pct(g.utilization_pct)} busy` : gpuResting(g) ? "asleep" : "no usage reading",
+    g.vram_used_bytes != null && g.vram_total_bytes ? `${bytes(g.vram_used_bytes)} of ${bytes(g.vram_total_bytes)}` : null,
+    // A sleeping card's driver repeats the temperature from before it fell asleep.
+    g.temperature_c != null ? `${gpuResting(g) ? "last " : ""}${temp(g.temperature_c)}` : null,
+  ].filter(Boolean).join(" · ");
 }

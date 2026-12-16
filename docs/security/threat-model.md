@@ -48,7 +48,7 @@ agent ─► (B7) engine API (127.0.0.1, mTLS) ─► Ncompute engine (WSL2 VM) 
 | T7 | Replay or stale commits | B1/B4 | execution epochs (fencing); nonces in device auth challenge | implemented with leases |
 | T8 | Local API hijack | B5 | loopback only, random 256-bit token in a user-only file, `Host` header check (prevents DNS rebinding from browsers), no CORS except the Tauri origin | implemented |
 | T9 | Device key theft | B6 | Windows: DPAPI-protected for the current user with application entropy (`device.key.dpapi`); a copy of the file is useless under another account or machine; plaintext keys of older builds are migrated, overwritten and removed. Linux: 0600 permissions. On Windows with a ready TPM, the agent's device key lives in the TPM (non-exportable): malware running as the user can ask it to sign while it runs, but cannot copy the key off the computer. A group host's key stays on DPAPI so a backup host can take it over | implemented (TPM on Windows when present, else DPAPI) |
-| T10 | Password or session theft | B1 | Argon2id, session tokens stored hashed (server), DPAPI-sealed on Windows devices (agent database), short-lived device tokens, TLS | implemented |
+| T10 | Password or session theft | B1 | Argon2id, session tokens stored hashed (server), DPAPI-sealed on Windows devices (agent database), short-lived device tokens, TLS. A computer's key opens a session only for the account a join code made for that computer, never for an account with a person's email (ADR-0023) | implemented |
 | T11 | Audit tampering | control plane | hash-chained audit log; DB role without UPDATE/DELETE on `audit_log` | implemented |
 | T12 | Owner cannot stop usage | B2 | emergency stop works locally without the control plane; revocation stops containers (measured 0.4 s); orphaned containers stop at the lease deadline even if the agent died (ADR-0011) | implemented |
 | T13 | Relay MITM | B4 | relay forwards ciphertext only; QUIC end-to-end with pinned certs | implemented, tested (relay-only connection keeps pinned mTLS) |
@@ -72,7 +72,7 @@ agent ─► (B7) engine API (127.0.0.1, mTLS) ─► Ncompute engine (WSL2 VM) 
 | T29 | Workload output or unauthenticated requests exhaust the agent or host | B2/B3/B8 | Bound streamed log lines, rotate Docker logs, limit concurrent password work and device challenges, and remove expired credentials. | implemented |
 | T30 | The backup host's copy (group membership and the host's TLS key) is stolen, or a computer on the network poses as a newer host to attract members or make the host stand down | B8 | only the host's owner names the backup host, and only on a desktop host (`NC_HOST_OWNER`); the copy travels only over the pinned connection to that device and is DPAPI-sealed at rest; announcements are hints only: members and hosts read the generation from a server that passed the pin check, and check at most four per look; takeover is manual (ADR-0027) | implemented, integration-tested (only the chosen device gets the copy; shared deployments offer none). Residual: the backup computer's user can act as the group's host and holds accounts' Argon2id password hashes |
 | T31 | A device reaches a service job it was not given access to, or reaches anything else on the computer that runs it | B4/B3 | only the declared port of a running service job, inside that job's sandbox, through a relay run in the sandbox (no published ports, workload network unchanged); the serving agent asks the group host for every new stream (device not revoked, account allowed by `share: me` or `group`, viewers excluded); answers reused 30 s (allowed) or 5 s (denied); open connections checked again every 31 s and cut when access ended (ADR-0030) | implemented, tested (`services_admit_only_allowed_devices_and_stop_keeping_their_files`, e2e 24) |
-| T32 | Another process or user on a member's computer uses that member's open service forward | B5 | forwards listen on 127.0.0.1 only and close when the member closes them or the service ends; a notebook needs its own token, fresh per start and given only to its starter; the model API has no key | residual (see below) |
+| T32 | Another process or user on a member's computer uses that member's open service forward | B5 | forwards listen on 127.0.0.1 only and close when the member closes them or the service ends, cutting connections still open; a notebook needs its own token, fresh per start and given only to its starter; the model API has no key | residual (see below) |
 | T33 | A workload plants files that the relay would import, to run code as the agent or outside its limits | B3 | the relay runs `python3 -I` (no `PYTHONPATH`, no script or working directory on the path, no user site) from `/`, as the sandbox user under the job's limits; it is inside the same sandbox, so it holds nothing the workload does not | implemented, tested (`relays_connections_to_a_port_the_workload_serves`) |
 | T34 | An invite link joins a group without the user's consent, or passes arguments to the app | B5 | only `ncompute://join/<code>` is read, and only a code of letters, digits and single dashes up to 256 characters; the app shows the join form with the code filled in and joining takes a click; the agent checks the code's checksum and the host's pinned key when it is used | implemented, unit-tested |
 | T35 | A shared model's download is tampered with, writes outside its folder, or leaks the member's Hugging Face token | B3/B8 | the download runs as a job in a sandbox through the egress proxy; it is pinned to one commit, and each file is checked against its size and the SHA-256 in the hub's listing; file names must be relative, without hidden or `..` parts; a token, if set, is not sent on to hosts the hub redirects to | implemented, unit-tested |
@@ -80,6 +80,7 @@ agent ─► (B7) engine API (127.0.0.1, mTLS) ─► Ncompute engine (WSL2 VM) 
 | T37 | The desktop window asks the system to open an arbitrary link, file or program | B5 | `open_local_url` accepts only `http://127.0.0.1:<port>/…` without user name or password, up to 2,048 characters | implemented, unit-tested |
 | T38 | A job reads the result of another group's job, or learns that it exists, by running after it | B1 | `after` must name jobs of the job's own group, checked before the job is stored, with the same answer for a job that does not exist; results go only to the device that holds the lease (ADR-0031) | implemented, tested (unknown job refused) |
 | T24 | The developer's update signing key leaks | release | key readable only by the developer's Windows account, password DPAPI-protected and decrypted only during builds, never committed; back it up offline. A leak lets the holder ship code to every installation: rotate by shipping a build with a new key | residual (key custody) |
+| T39 | A chat with a shared model is read by someone else, or the model's answer attacks the app | B1, B5 | conversations are stored only in the app on the person's own computer, never on the group host; they travel over the encrypted peer connection; the model server stores nothing and logs only counts; the app's chat opens no local port; answers are shown as text (no HTML, no clickable links, no pictures). The owner of the computer that runs the model controls it and could read what is sent to it | implemented, tested (chat without a forward: `25-shared-model`; Markdown: unit tests); residual for the owner of that computer |
 
 ## Residual risks (documented, accepted for now)
 
@@ -87,16 +88,24 @@ agent ─► (B7) engine API (127.0.0.1, mTLS) ─► Ncompute engine (WSL2 VM) 
   shares one Linux kernel, in the WSL2 VM, across all workloads on that device. The boundary to the Windows host is the VM; between workloads it
   is the container. For mutually untrusted tenants on Linux workers, enable gVisor or Kata.
 - GPU isolation: a granted GPU is shared at the driver level. A workload can observe GPU
-  memory contention. MIG partitioning is not available on consumer GPUs.
+  memory contention. MIG partitioning is not available on consumer GPUs. The limit on a job's
+  graphics memory is PyTorch's own (ADR-0035): a program written to get around it can.
 - Peer CAS access uses a pinned peer identity and a content hash. The holder currently does not
   check a per-job transfer grant. A peer that learns a hash may be able to fetch the associated bytes
   from a holder with which it shares a group.
 - Writable job directories are host-backed. The scheduler reserves requested storage, while runtime
   output limits bound the data saved to history. Per-container disk quotas for these mounts remain open.
-- A shared model's API has no key of its own (T32). While a member has a forward open, any
+- A shared model's API has no key of its own (T32). The app's chat opens no forward (ADR-0034), so this
+  concerns only members who use the model in their own programs. While a member has a forward open, any
   process on that member's computer can call the model through it. Only computers of the group
   can open a forward, and `--share me` limits it to the starter's computers. A per-service key
   is an open decision.
+- Installing a package that comes as source runs its build in the installing job's sandbox, since
+  ADR-0029; with a compiler it can now also run C and C++ code it brings along. It gains nothing by
+  it: Python code of the same package could do the same before.
+- **Let this PC download models** (AI → Models) lets the group's jobs on that computer reach Hugging Face, and
+  PyPI and npm for packages. A job could send data there. It is one click by the computer's owner, names the
+  sites, and is off again under This PC → Sharing.
 - A service relay runs one `docker exec` and one Python process per connection, under the
   job's limits. A member with access can open many connections; the agent bounds the number of
   forwards, not the connections through one forward.

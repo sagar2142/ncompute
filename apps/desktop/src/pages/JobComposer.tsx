@@ -8,7 +8,7 @@ import { AgentError, api } from "../lib/api";
 import { bytes } from "../lib/format";
 import {
   commandFor, CUDA_IMAGE, cudaScript, datasetStarter, defaultEntry, entryScripts, isStarter, kind as kindOf, KINDS, PYTHON_IMAGE,
-  runtime as runtimeById, runtimeOf, RUNTIMES, starter, type JobKind, type RuntimeId,
+  runtime as runtimeById, runtimeOf, RUNTIMES, starter, sweepStart, type JobKind, type RuntimeId,
 } from "../lib/jobRuntimes";
 import { csvItems, droppedFiles, encodeFiles, folderFiles, MAX_FILES, MAX_FILE_BYTES, MAX_ITEMS, sweepPlan } from "../lib/jobWorkspace";
 import type { DraftFile, ParameterDraft } from "../lib/jobWorkspace";
@@ -92,12 +92,12 @@ function ServesPort({ port, share, onPort, onShare, disabled }: {
       : port ? "Keeps running until you stop it; open it from the job's page. Listen on 127.0.0.1 at this port."
       : "Optional: a web app or API the script serves, opened from this computer."}>
       <div className="flex gap-2">
-        <input className={cx(inputClass, "w-20 shrink-0")} inputMode="numeric" placeholder="8080" value={port} disabled={disabled}
-          aria-label="Port the script listens on" onChange={e => onPort(e.target.value.replace(/[^0-9]/g, "").slice(0, 5))} />
-        <select className={cx(inputClass, "min-w-0 flex-1")} value={share} disabled={disabled || !port} aria-label="Who may open it" onChange={e => onShare(e.target.value as ServiceShare)}>
+        <div className="w-20 shrink-0"><input className={inputClass} inputMode="numeric" placeholder="8080" value={port} disabled={disabled}
+          aria-label="Port the script listens on" onChange={e => onPort(e.target.value.replace(/[^0-9]/g, "").slice(0, 5))} /></div>
+        <div className="min-w-0 flex-1"><select className={inputClass} value={share} disabled={disabled || !port} aria-label="Who may open it" onChange={e => onShare(e.target.value as ServiceShare)}>
           <option value="me">Only my computers</option>
           <option value="group">Everyone in the group</option>
-        </select>
+        </select></div>
       </div>
     </Field>
   );
@@ -170,7 +170,7 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
   const [batchPrefix, setBatchPrefix] = useState("");
   const initialParams: ParameterDraft[] = original?.plan?.kind === "sweep"
     ? Object.entries(original.plan.parameters).map(([name, values]) => ({ name, values: JSON.stringify(values) }))
-    : firstRuntime === "cuda" ? [{ name: "learning_rate", values: "[0.003, 0.01, 0.03]" }] : [{ name: "n", values: "[10000, 50000, 100000]" }];
+    : [sweepStart(firstRuntime)];
   const [params, setParams] = useState<ParameterDraft[]>(initialParams);
   // A rerun of some trials keeps to them until a value changes.
   const originalTrials = original?.plan?.kind === "sweep" ? original.plan.trials ?? null : null;
@@ -245,8 +245,8 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
       if (next === "pytorch" && cores < 1) setCores(1);
     }
     if (k === "sweep" && params.length === 1) {
-      if (next === "cuda" && params[0]?.name === "n") setParams([{ name: "learning_rate", values: "[0.003, 0.01, 0.03]" }]);
-      if (next !== "cuda" && params[0]?.name === "learning_rate") setParams([{ name: "n", values: "[10000, 50000, 100000]" }]);
+      const first = sweepStart(next);
+      if (params[0]?.name !== first.name && ["n", "learning_rate"].includes(params[0]?.name ?? "")) setParams([first]);
     }
   }
 
@@ -478,15 +478,15 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
         {error && <Notice tone="error">{error}</Notice>}
 
         {/* Both columns end on one line: the last block on the left (usually the editor) takes up the rest. */}
-        <div className="grid items-stretch gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
+        <div className="grid items-stretch gap-5 @min-[820px]:grid-cols-[minmax(0,1fr)_300px] @min-[1100px]:grid-cols-[minmax(0,1fr)_340px]">
           <div className="flex min-w-0 flex-col gap-5 [&>:last-child]:flex-1">
             <section className="panel min-w-0">
-              <div role="tablist" aria-label="Job type" className="flex gap-1 overflow-x-auto border-b border-line/40 px-3">
+              <div role="tablist" aria-label="Job type" className="flex overflow-x-auto border-b border-line/40 px-3 [scrollbar-width:none] @min-[520px]:gap-1">
                 {KINDS.map(item => (
                   <button key={item.id} type="button" role="tab" aria-selected={mode === item.id} onClick={() => changeMode(item.id)}
-                    className={cx("relative flex h-12 shrink-0 items-center gap-2 px-3 text-[13px] transition-colors",
+                    className={cx("relative flex h-12 shrink-0 items-center gap-2 px-2.5 text-[13px] transition-colors",
                       mode === item.id ? "font-medium text-ink" : "text-ink-2 hover:text-ink")}>
-                    <span className={mode === item.id ? "text-accent" : "text-ink-3"}>{KIND_ICON[item.id](15)}</span>
+                    <span className={cx("hidden @min-[1100px]:inline", mode === item.id ? "text-accent" : "text-ink-3")}>{KIND_ICON[item.id](15)}</span>
                     {item.label}
                     {mode === item.id && <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-[1px] bg-accent" aria-hidden />}
                   </button>
@@ -770,7 +770,7 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
 
   function trainingInputs() {
     return (
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_200px]">
+      <div className="grid gap-4 @min-[820px]:grid-cols-[minmax(0,1fr)_200px]">
         <div className="flex flex-col gap-1.5">
           <span className="text-xs font-medium text-ink">GPU computers <span className="font-normal text-ink-3">· 2 to 8; the first also combines updates</span></span>
           <div className="flex flex-col rounded-[6px] bg-surface-2 py-1">
@@ -788,7 +788,7 @@ export function JobComposer({ room, replay, subset, dataset, initialKind, initia
           </div>
         </div>
         <div className="flex flex-col gap-3">
-          <Field label="Rounds" hint="Each round saves one updated model.">
+          <Field label="Rounds" hint="In a round each computer trains on its share of the data, then their models are averaged and saved.">
             <input className={inputClass} type="number" min={1} max={32} value={rounds} onChange={e => setRounds(+e.target.value)} required />
           </Field>
           {dataset && scripts.length > 0 && <Field label="Training script">

@@ -1,12 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { CUDA_IMAGE, PYTHON_IMAGE, PYTORCH_CPU_IMAGE } from "./jobRuntimes";
-import { MODEL_PACKAGES, MODEL_PORT, modelOf, modelRequest, NOTEBOOK_PACKAGES, NOTEBOOK_PORT, notebookSpec, serviceKind,
+import { MODEL_PACKAGES, MODEL_PORT, modelOf, modelRequest, NOTEBOOK_PACKAGES, NOTEBOOK_PORT, notebookSpec, numberOr, serviceKind,
   serviceUrl, validModelId } from "./services";
 import type { JobSpec } from "./types";
 
 const where = { placement: { prefer_device: null, avoid_devices: [], pin_device: null } };
 
 describe("services", () => {
+  it("reads number fields: empty means the default, not zero", () => {
+    expect(numberOr("", 4, 1, 256)).toBe(4);
+    expect(numberOr("  ", 4, 1, 256)).toBe(4);
+    expect(numberOr("8 GB", 4, 1, 256)).toBe(4);
+    expect(numberOr("7.5", 4, 1, 256)).toBe(7.5);
+    expect([numberOr("0", 4, 1, 256), numberOr("900", 4, 1, 256)]).toEqual([1, 256]);
+  });
+
   it("starts a notebook for you only, with a token and its packages", () => {
     const spec = notebookSpec({ gpu: false, pytorch: false, cpu: 2, memoryGiB: 4, packages: ["pandas"], where });
     expect(spec.service).toEqual({ port: NOTEBOOK_PORT, share: "me" });
@@ -22,7 +30,7 @@ describe("services", () => {
   });
 
   it("downloads a model once, then serves it to the group", () => {
-    const o = { gpu: false, cpu: 2.5, memoryGiB: 4, share: "group" as const, where };
+    const o = { vramMiB: null, cpu: 2.5, memoryGiB: 4, share: "group" as const, where };
     const first = modelRequest("acme/chat", o, null);
     if (!("pipeline" in first)) throw new Error("a pipeline");
     const [download, serve] = first.pipeline.steps;
@@ -39,11 +47,11 @@ describe("services", () => {
     expect(serve.spec.command).toContain("--threads");
     expect(serve.spec.command.at(-1)).toBe("2");
 
-    const again = modelRequest("acme/chat", { ...o, gpu: true }, "job-1");
+    const again = modelRequest("acme/chat", { ...o, vramMiB: 3840 }, "job-1");
     if (!("job" in again)) throw new Error("one job");
     expect(again.job.objects).toEqual([{ scope: "job-1", name: "model" }]);
     expect(again.job.image).toBe(CUDA_IMAGE);
-    expect(again.job.resources.gpu).not.toBeNull();
+    expect(again.job.resources.gpu).toEqual({ vram_bytes: 3840 * 1024 ** 2 });
   });
 
   it("knows a service's kind and address", () => {

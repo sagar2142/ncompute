@@ -27,13 +27,16 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 pub const MIN_CHUNK: u32 = 256 * 1024;
 pub const AVG_CHUNK: u32 = 1024 * 1024;
 pub const MAX_CHUNK: u32 = 4 * 1024 * 1024;
+/// Chunks of one parallel batch while storing files: at most this many, and about this many bytes.
+const BATCH_CHUNKS: usize = 64;
+const BATCH_BYTES: usize = 16 * 1024 * 1024;
 const MAGIC: &[u8; 4] = b"NCO1";
 const HEADER: usize = 16;
 
@@ -174,7 +177,15 @@ pub struct Cas {
     /// Writers (and dedup touches) share it; the sweep takes it exclusively, so an object
     /// cannot be touched between the sweep's age check and its delete.
     gc_lock: RwLock<()>,
+    /// Stored bytes of all objects, or [`UNKNOWN`]. Counted once and then kept up to date:
+    /// counting opens every folder of the store (seconds of work for tens of thousands of
+    /// objects). Writers add to it under the shared lock, a sweep sets it.
+    used: AtomicU64,
+    /// Objects written since this store was opened.
+    written: AtomicU64,
 }
+
+const UNKNOWN: u64 = u64::MAX;
 
 impl Cas {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, CasError> {
@@ -186,6 +197,8 @@ impl Cas {
             root,
             tmp_seq: AtomicU64::new(0),
             gc_lock: RwLock::new(()),
+            used: AtomicU64::new(UNKNOWN),
+            written: AtomicU64::new(0),
         })
     }
 
@@ -251,7 +264,15 @@ impl Cas {
             fs::create_dir_all(parent)?;
         }
         match fs::rename(&tmp, &dest) {
-            Ok(()) => Ok((HEADER + payload.len()) as u64),
+            Ok(()) => {
+                let n = (HEADER + payload.len()) as u64;
+                self.written.fetch_add(1, Ordering::Relaxed);
+                // Two writers of one new object may both count it; the next sweep corrects that.
+                if self.used.load(Ordering::Relaxed) != UNKNOWN {
+                    self.used.fetch_add(n, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
             Err(_) if dest.is_file() => {
                 let _ = fs::remove_file(&tmp); // a concurrent writer won the race
                 Ok(0)
@@ -345,6 +366,63 @@ impl Cas {
         self.write_object(h, compression, raw_len, payload)
     }
 
+    /// Cut `src` into chunks as the next file of `i`. Files are read and cut in order here;
+    /// hashing, compressing and storing a batch of chunks (usually most of the time) uses
+    /// several cores.
+    fn ingest_file(&self, i: &mut Ingest, path: String, src: impl Read) -> Result<(), CasError> {
+        i.files.push(FileEntry {
+            path,
+            size: 0,
+            chunks: Vec::new(),
+        });
+        for c in fastcdc::v2020::StreamCDC::new(src, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
+            let c = c.map_err(|e| CasError::Chunking(e.to_string()))?;
+            i.batch_bytes += c.data.len();
+            i.batch.push((i.files.len() - 1, c.data));
+            if i.batch_bytes >= BATCH_BYTES || i.batch.len() >= BATCH_CHUNKS {
+                self.store_batch(i)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Store the chunks of the batch and append them to their files, in order.
+    fn store_batch(&self, i: &mut Ingest) -> Result<(), CasError> {
+        let stored = parallel(i.batch.as_slice(), |(_, data)| self.put_chunk_locked(data))?;
+        // Equal chunks of one batch may be written side by side; they count as new once.
+        let mut seen = HashSet::new();
+        for ((file, data), (h, written)) in i.batch.drain(..).zip(stored) {
+            let e = &mut i.files[file];
+            e.size += data.len() as u64;
+            e.chunks.push(h);
+            i.stats.chunks += 1;
+            if written > 0 && seen.insert(h) {
+                i.stats.new_chunks += 1;
+                i.stats.new_stored_bytes += written;
+            }
+        }
+        i.batch_bytes = 0;
+        Ok(())
+    }
+
+    fn ingest_done(
+        &self,
+        mut i: Ingest,
+        meta: serde_json::Value,
+    ) -> Result<(Manifest, IngestStats), CasError> {
+        self.store_batch(&mut i)?;
+        i.stats.files = i.files.len() as _;
+        i.stats.logical_bytes = i.files.iter().map(|e| e.size).sum();
+        Ok((
+            Manifest {
+                format: "nc-manifest/1".into(),
+                files: i.files,
+                meta,
+            },
+            i.stats,
+        ))
+    }
+
     /// Chunk every regular file under `dir` into the store and return the manifest.
     pub fn ingest_dir(
         &self,
@@ -364,39 +442,27 @@ impl Cas {
         collect_files(dir, "", &mut files)?;
         validate_paths(files.iter().map(String::as_str)).map_err(CasError::InvalidManifest)?;
         files.sort();
-        let mut stats = IngestStats::default();
-        let mut entries = Vec::with_capacity(files.len());
+        let mut i = Ingest::default();
         for rel in files {
             let f = files::open_regular(dir, &rel)?;
-            let mut chunks = Vec::new();
-            let mut size = 0u64;
-            for c in fastcdc::v2020::StreamCDC::new(f, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
-                let c = c.map_err(|e| CasError::Chunking(e.to_string()))?;
-                let (h, written) = self.put_chunk_locked(&c.data)?;
-                size += c.length as u64;
-                stats.chunks += 1;
-                if written > 0 {
-                    stats.new_chunks += 1;
-                    stats.new_stored_bytes += written;
-                }
-                chunks.push(h);
-            }
-            stats.files += 1;
-            stats.logical_bytes += size;
-            entries.push(FileEntry {
-                path: rel,
-                size,
-                chunks,
-            });
+            self.ingest_file(&mut i, rel, f)?;
         }
-        Ok((
-            Manifest {
-                format: "nc-manifest/1".into(),
-                files: entries,
-                meta,
-            },
-            stats,
-        ))
+        self.ingest_done(i, meta)
+    }
+
+    /// Store what `src` gives as the only file of a new tree, named `path`: no copy of it on
+    /// the disk is needed first. An error of `src` is an error here, never a shorter file.
+    pub fn ingest_reader(
+        &self,
+        path: &str,
+        src: impl Read,
+        meta: serde_json::Value,
+    ) -> Result<(Manifest, IngestStats), CasError> {
+        validate_paths([path]).map_err(CasError::InvalidManifest)?;
+        let _g = self.shared();
+        let mut i = Ingest::default();
+        self.ingest_file(&mut i, path.into(), src)?;
+        self.ingest_done(i, meta)
     }
 
     /// Store the manifest itself as an object; returns its hash (identity of the tree).
@@ -464,6 +530,8 @@ impl Cas {
     /// are markers of manifests that are no longer roots and leftover temporary files.
     pub fn gc(&self, keep: &HashSet<Hash32>, grace: Duration) -> Result<GcStats, CasError> {
         let _g = self.gc_lock.write().unwrap_or_else(|e| e.into_inner());
+        // Counted again if this pass ends early.
+        self.used.store(UNKNOWN, Ordering::Relaxed);
         let now = SystemTime::now();
         let old = |t: SystemTime| now.duration_since(t).is_ok_and(|age| age >= grace);
         let mut stats = GcStats::default();
@@ -486,14 +554,17 @@ impl Cas {
             }
         }
 
-        let mut stack = vec![self.root.join("objects")];
+        let objects = self.root.join("objects");
+        let mut stack = vec![objects.clone()];
         while let Some(dir) = stack.pop() {
+            let mut empty = true;
             for e in fs::read_dir(&dir)? {
                 let e = e?;
                 let p = e.path();
                 let md = e.metadata()?;
                 if md.is_dir() {
                     stack.push(p);
+                    empty = false;
                     continue;
                 }
                 let reachable = Hash32::from_hex(&e.file_name().to_string_lossy())
@@ -502,10 +573,15 @@ impl Cas {
                 if reachable || !old(md.modified()?) || fs::remove_file(&p).is_err() {
                     stats.objects_kept += 1;
                     stats.bytes_kept += md.len();
+                    empty = false;
                 } else {
                     stats.objects_deleted += 1;
                     stats.bytes_freed += md.len();
                 }
+            }
+            // Folders left empty would be opened again by every later pass.
+            if empty && dir != objects {
+                let _ = fs::remove_dir(&dir);
             }
         }
         for e in fs::read_dir(self.root.join("tmp"))? {
@@ -514,11 +590,25 @@ impl Cas {
                 stats.tmp_deleted += 1;
             }
         }
+        self.used.store(stats.bytes_kept, Ordering::Relaxed);
         Ok(stats)
+    }
+
+    /// Objects written since this store was opened (not those it already had).
+    pub fn written(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
     }
 
     /// Stored bytes of all objects (headers included).
     pub fn usage(&self) -> Result<u64, CasError> {
+        let known = || Some(self.used.load(Ordering::Relaxed)).filter(|n| *n != UNKNOWN);
+        if let Some(n) = known() {
+            return Ok(n);
+        }
+        let _g = self.gc_lock.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = known() {
+            return Ok(n); // counted while this call waited
+        }
         let mut total = 0;
         let mut stack = vec![self.root.join("objects")];
         while let Some(dir) = stack.pop() {
@@ -532,6 +622,7 @@ impl Cas {
                 }
             }
         }
+        self.used.store(total, Ordering::Relaxed);
         Ok(total)
     }
 
@@ -575,36 +666,139 @@ impl Cas {
         self.materialize_into(m, &files::open_root(dest)?)
     }
 
+    /// Files are written by several threads and not flushed to the disk one by one: the copy is
+    /// a job's working folder or a temporary file, rebuilt from the store after a power loss.
     pub fn materialize_into(&self, m: &Manifest, dest: &files::Dir) -> Result<(), CasError> {
         m.validate()?;
-        for f in &m.files {
-            let target = Path::new(&f.path);
-            if let Some(p) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-                dest.create_dir_all(p)?;
-            }
-            let mut out = files::create_regular(dest, target)?;
-            let mut remaining = f.size;
-            for h in &f.chunks {
-                let chunk = self.get_chunk(h)?;
-                remaining = remaining.checked_sub(chunk.len() as u64).ok_or_else(|| {
-                    CasError::InvalidManifest(format!("{}: file exceeds declared size", f.path))
-                })?;
-                out.write_all(&chunk)?;
-            }
-            if remaining != 0 {
-                return Err(CasError::InvalidManifest(format!(
-                    "{}: file is shorter than declared",
-                    f.path
-                )));
-            }
-            out.sync_all()?;
+        let parents: BTreeSet<&Path> = m
+            .files
+            .iter()
+            .filter_map(|f| Path::new(&f.path).parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        for p in parents {
+            dest.create_dir_all(p)?;
+        }
+        parallel(&m.files, |f| self.materialize_file(f, dest))?;
+        Ok(())
+    }
+
+    fn materialize_file(&self, f: &FileEntry, dest: &files::Dir) -> Result<(), CasError> {
+        let mut out = files::create_regular(dest, Path::new(&f.path))?;
+        let mut remaining = f.size;
+        for h in &f.chunks {
+            let chunk = self.get_chunk(h)?;
+            remaining = remaining.checked_sub(chunk.len() as u64).ok_or_else(|| {
+                CasError::InvalidManifest(format!("{}: file exceeds declared size", f.path))
+            })?;
+            out.write_all(&chunk)?;
+        }
+        if remaining != 0 {
+            return Err(CasError::InvalidManifest(format!(
+                "{}: file is shorter than declared",
+                f.path
+            )));
         }
         Ok(())
+    }
+
+    /// The content of one file as a stream: each chunk is read and verified as it is needed.
+    pub fn read_file(self: &Arc<Self>, f: &FileEntry) -> FileReader {
+        FileReader {
+            cas: self.clone(),
+            chunks: f.chunks.clone().into_iter(),
+            current: std::io::Cursor::new(Vec::new()),
+        }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
+}
+
+/// Files being stored, and the chunks read but not stored yet (file index, bytes).
+#[derive(Default)]
+struct Ingest {
+    files: Vec<FileEntry>,
+    batch: Vec<(usize, Vec<u8>)>,
+    batch_bytes: usize,
+    stats: IngestStats,
+}
+
+/// A file of a manifest read straight from the store ([`Cas::read_file`]).
+pub struct FileReader {
+    cas: Arc<Cas>,
+    chunks: std::vec::IntoIter<Hash32>,
+    current: std::io::Cursor<Vec<u8>>,
+}
+
+impl Read for FileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = self.current.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            let Some(h) = self.chunks.next() else {
+                return Ok(0);
+            };
+            let chunk = self.cas.get_chunk(&h).map_err(std::io::Error::other)?;
+            self.current = std::io::Cursor::new(chunk);
+        }
+    }
+}
+
+/// Threads for hashing, compressing and copying: half the processors, at most 4, so the owner's
+/// own programs keep room.
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4))
+}
+
+/// `f` of every item, on several threads, results in the items' order. The first error (in
+/// time) stops the rest.
+fn parallel<T: Sync, R: Send>(
+    items: &[T],
+    f: impl Fn(&T) -> Result<R, CasError> + Sync,
+) -> Result<Vec<R>, CasError> {
+    let n = threads().min(items.len());
+    if n <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let parts = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..n)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    while !failed.load(Ordering::Relaxed) {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        match f(item) {
+                            Ok(r) => done.push((i, r)),
+                            Err(e) => {
+                                failed.store(true, Ordering::Relaxed);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Ok(done)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| {
+                w.join()
+                    .unwrap_or_else(|_| Err(CasError::Chunking("a store thread panicked".into())))
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut all = Vec::with_capacity(items.len());
+    for p in parts {
+        all.extend(p?);
+    }
+    all.sort_unstable_by_key(|(i, _)| *i);
+    Ok(all.into_iter().map(|(_, r)| r).collect())
 }
 
 fn collect_files(dir: &files::Dir, base: &str, out: &mut Vec<String>) -> Result<(), CasError> {

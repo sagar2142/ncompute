@@ -6,6 +6,15 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 ## [Unreleased]
 
 ### Added
+- A computer stays awake while it runs a job for the group. Windows counts only the owner's
+  keyboard and mouse, so a laptop left alone used to go to sleep in the middle of a long job.
+  **This PC → Sharing → Stay awake while sharing** (off by default) keeps it awake between jobs
+  too, while it is plugged in. The screen still turns off.
+- A job says so while a computer copies its files, such as a model of several GB: how much is there,
+  with a progress bar in the app (**AI → Models**, **Workloads**) and the same line in `ncompute` and
+  VS Code. Before, it looked started, or "Loading the model into memory", for minutes.
+- The group sees why a computer holds work back: **Devices** shows the reason next to each part's
+  state, such as the graphics driver slowing the card down.
 - The `ncompute` command (installed with the Python SDK, or `python -m ncompute`): `ncompute run`
   sends a Python, JavaScript or Bash script, or a project folder, to your group and shows its log
   as it runs. Arguments after `--` go to the script, `--on` picks computers, `--gpu` uses PyTorch
@@ -66,25 +75,100 @@ versioning: SemVer (pre-1.0, minor bumps may break).
   JupyterLab on a computer of the group (GPU or PyTorch if you like, extra packages installed once
   for the group) and opens it in your browser, with a fresh token, for you only. Notebooks are
   saved in its folder; **Stop and keep files** gives them back.
-- Shared AI model: **Shared AI model** in the app or `ncompute model [NAME]` downloads a model from
+- A new section in the app's menu, **AI**, for your group's AI models (ADR-0034). **Run jobs** keeps
+  scripts, folders, batches, sweeps, notebooks, web apps, datasets and schedules.
+  - **Chat**: talk to a model that runs in your group, without writing a program or opening a
+    port. Answers appear as they are written, with code blocks to copy; you can stop an answer and
+    ask again. When others are asking too, you see your place in line. Conversations are stored
+    only on your computer.
+  - **Models**: which models run, where, how much memory they hold and how fast they answer; start
+    and stop them; the copies your group has downloaded, and removing them. If no computer allows
+    the download yet, **Let this PC download models** turns on what is missing (Hugging Face and
+    package installs only).
+  - **Train**: PyTorch on a processor or graphics card, training on several computers, comparing
+    settings, a model over many files, a PyTorch notebook, and the runs of all of them. Training
+    runs moved here from **Schedules & workflows**.
+- Shared AI model: **AI → Models** in the app or `ncompute model [NAME]` downloads a model from
   Hugging Face once for the group (on a computer that allows network access, at a pinned commit,
   each file checked by SHA-256) and serves it with an OpenAI-compatible API (`/v1/chat/completions`,
   `/v1/completions` with streaming, `/v1/models`) to everyone in the group, from a computer with a
-  GPU or on processors only. Starting it again uses the group's copy. The server records its
+  GPU or on processors only. The memory it asks for is worked out from the model's size. Starting
+  it again uses the group's copy, kept for 7 days after its last use. When someone stops an
+  answer or goes away, the model is free for the next question at once. The server records its
   speed (tokens per second) as a metric. The download carries on where a broken transfer
   stopped, and waits for a network that is not back yet (a computer just woken from sleep).
+- Python packages that come only as C or C++ source (`annoy`, `hnswlib`, `fasttext`) can be used in
+  jobs: the installing job fetches a compiler from PyPI (fixed version, checked by SHA-256), builds
+  them and shares only the result. Packages that need a system library, Fortran or Rust still fail,
+  and the message says so (ADR-0029).
+- Groups that mix Intel or AMD computers with ARM ones (a Raspberry Pi as a Linux worker): packages
+  are installed once per processor type, where jobs need them. Before, a job could get packages
+  that do not load on its computer. A job that lists packages says when a computer has none for its
+  processor.
+- A limit on graphics memory: a PyTorch job gets no more than the owner of the computer shares. It
+  stops with "out of memory" instead of taking the whole card (PyTorch 2.14 and later; ADR-0035).
 - VS Code extension (`apps/vscode`): **Run on My Group** for the open script, **Run Folder on My
   Group** for a project folder, a **Jobs** view with each job's log, result and output files, and
   commands to start a notebook or share an AI model and open services. It talks to the Ncompute
   app on the same computer, like the Python SDK.
 
 ### Changed
+- Packages for jobs install and load much faster (ADR-0033), above all on Windows. They are
+  installed on the engine's own disk, shared as one file, and unpacked once per computer instead
+  of copied file by file for every job. On the test laptop the first notebook of a group was
+  ready after 93 s (before: about 27 minutes), and starting a shared model again took 37 s
+  (before: 234 s). Packages no job used for a week are removed from the disk.
+- Large shared objects, such as an AI model, are read from the engine's own disk on Windows: one
+  copy per computer, used by every job that reads it (ADR-0035). On the test laptop a job read one
+  at over 3,000 MB/s (before: 8 MB/s when memory-mapped, as models are).
+- The example for training one model on several computers now trains 200 steps on each computer per
+  round and averages the models, instead of one step per round. It learns much more per round.
+- A model's download shows its progress inside large files too. Before, the bar stayed at 0% until
+  a whole file was there.
+- Storing and copying out job files, results and checkpoints uses several processor cores: 3,000
+  small files are copied out about five times as fast.
+- The app uses far less of your processor. Home with a running job went from about half a core
+  to 5% of one, and the app minimized or in the tray from 11% to almost nothing: it stops asking
+  and drawing while nobody can see it, and goes on at once when you open it. Job alerts still
+  arrive. It also starts with half the code and loads each page's part when needed.
+- The app works in small windows (down to 560 × 440, before 1024 × 640), such as half a laptop
+  screen, and uses wide screens better. On a narrow window an opened job takes the place of the
+  job list. Long names, paths and reasons are shown in full instead of cut off.
+- **This PC → Engine** shows the disk space the group's files and packages use, against your limit.
+- The agent no longer reads its whole file store over and over: it keeps the store's size in
+  memory, cleans up only when something changed (and at least every half hour), and removes
+  folders a cleanup left empty. On a computer with 20,000 stored files that was 1.5 seconds of
+  work for every look at the size and about 4 seconds every five minutes.
+- When the group's host moves to its backup computer, members look for it every 10 seconds at
+  first instead of every 45: in a test on one computer they followed after 18–28 s (before: 47 s).
 - Installing a group's packages tries again (up to three times, reusing what was downloaded) when
   a download is cut short on a slow or unreliable connection, instead of failing the jobs that
   wait for them. A package or version that does not exist still fails at once. Fetching npm for
   a Node.js install also tries again.
 
 ### Fixed
+- Two computers with the same name in a group: `ncompute run --on`, `@ncompute.remote(computers=...)`
+  and the VS Code extension now list both ids, and which one is online, so that one can be chosen.
+- A graphics card in trouble no longer keeps processor jobs away from its computer. The scheduler
+  used the worst part's state; it now follows the rule the computer itself reports.
+- An idle graphics card is no longer taken for an overheated one. Some laptop drivers (seen on an
+  RTX 4060 Laptop GPU, at 31 °C and at 62 °C right after a job) report a slowdown whenever the card
+  does nothing, which kept jobs away. The report now counts only while the card works, and then if
+  it is warm or its clock is cut to half or less.
+- A graphics card that fell asleep hot no longer stays blocked: some drivers repeat the last
+  temperature until the card wakes, so the app took old heat for real.
+- The processor temperature of some laptops was a constant (28 °C for hours, at any load). A reading
+  that has not moved for ten minutes while the load has is no longer shown or used.
+- **Home** says "Idle" and "asleep" for a graphics card whose driver gives no usage number at rest,
+  instead of "— busy", and shows how much of its memory is in use.
+- Closing a service's address (**Close**, `ncompute open` ended) also cuts connections that are
+  still open. Before, a program that kept its connection could go on using it.
+- A waiting job whose computers have sharing off, or share no memory or processor yet, says that,
+  and that the owner can change it. Before it listed every other thing in the way as well, or
+  "schedulable 0 B".
+- A stopped notebook, model or service kept showing a spinner on its page. The port field of the
+  job editor was pushed out of its card. The health line "Reconnecting to the group host" had no
+  warning colour or icon.
 - A job that a computer stopped because of its health (overheating, memory nearly full) or
   because its owner lowered the sharing limits could never run on that computer again. A job
   only that computer may run, such as a pinned job or the install of the group's packages on the
@@ -97,6 +181,32 @@ versioning: SemVer (pre-1.0, minor bumps may break).
   time), so `ncompute stop 01a2609c` could match a notebook and the install of its packages at
   once. `ncompute`, the notebook magic, the app and the VS Code extension now show the ID's last
   eight characters; `ncompute` finds a job by its start or its end.
+- An object a job published (such as a shared model's copy) was deleted an hour after that job
+  finished, even while another job that used it was still running or waiting for it; a waiting
+  job then never started. An object now stays while any job that takes it as an input is
+  unfinished, and for an hour after (a shared model's copy: 7 days).
+- A computer that sent a job environment to a new one wrote it to its disk twice and never looked
+  at the free space: the CUDA environment could fill the disk with 6 GB. It is now stored once,
+  and not at all without room for it plus 2 GB. The new computer says why it is waiting ("… cannot
+  send it: not enough free disk space"), and checks its own disk before a download too.
+- A computer that joined its group with the very first version and was away for more than two weeks
+  could not get back in: its session was over, that version kept no password, and the join code
+  ended in "this device key is registered to another account". It now gets back into its own
+  account with its key, by itself. Needs the new version on the group host too.
+- On a Windows without the Visual C++ runtime the app opened, but its agent and group host could
+  not start. The app now brings the file they need.
+- Checking a job or a model before it starts said "Fits" when its packages still had to be
+  installed and no computer of the group allows that. It now says so, with what to change.
+- The Ncompute engine could stay on "starting" forever, so a computer without Docker Desktop ran
+  no jobs: the agent crashed while it opened its encrypted connection to the engine.
+- On Windows, restoring a group from a backup file and taking over hosting on the backup host
+  failed with "Access is denied": the group's new files were still open when they were moved
+  into place.
+- On the PyTorch 2.14.1 CUDA runtime, some GPU operations failed with "Read-only file system:
+  '/nonexistent'": PyTorch 2.14 compiles them with Triton on first use, which the sandbox does
+  not allow (read-only root, no C compiler). Most chat models use one in every reply. The runtime
+  now uses PyTorch's built-in kernels for them (`TORCH_DISABLE_NATIVE_JIT=1`); the fix comes with
+  the rebuilt runtime image.
 
 ### Security
 - `serde_with` 3.21 (from 3.17), used by the Docker client, MongoDB driver and Tauri: a map

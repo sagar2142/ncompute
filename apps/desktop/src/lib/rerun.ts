@@ -2,30 +2,38 @@
  * Batches and sweeps whose items or trials did not all succeed: how they ended, and a copy of
  * the job that runs only the ones that did not succeed. Pure, for the job view and the alerts.
  */
-import type { BatchItem, JobPlan, JobState, JobView } from "./types";
+import { stoppedEarly } from "./metrics";
+import type { BatchItem, ChildJobView, JobPlan, JobState, JobView } from "./types";
 
-export type PieceCounts = { ok: number; failed: number; total: number; noun: "item" | "trial" };
+/** `stopped`: trials the group host stopped because they fell behind (absent when none). */
+export type PieceCounts = { ok: number; failed: number; stopped?: number; total: number; noun: "item" | "trial" };
 
 type PlanJob = Pick<JobView, "spec" | "children">;
 const NOT_OK: JobState[] = ["FAILED", "CANCELLED"];
+/** A trial stopped early did its work: the sweep asked for it, so it is not one to rerun. */
+const wasStopped = (c: ChildJobView) => c.state === "CANCELLED" && stoppedEarly(c.error);
+const notOk = (c: ChildJobView) => NOT_OK.includes(c.state) && !wasStopped(c);
 
 /** How the items or trials of a batch or sweep ended; null for other jobs or before they exist. */
 export function pieceCounts(job: PlanJob): PieceCounts | null {
   const plan = job.spec.plan;
   const pieces = (job.children ?? []).filter((c) => c.kind === "partition");
   if (!plan || !pieces.length) return null;
+  const stopped = pieces.filter(wasStopped).length;
   return {
     ok: pieces.filter((c) => c.state === "SUCCEEDED").length,
-    failed: pieces.filter((c) => NOT_OK.includes(c.state)).length,
+    failed: pieces.filter(notOk).length,
+    ...(stopped ? { stopped } : {}),
     total: pieces.length,
     noun: plan.kind === "sweep" ? "trial" : "item",
   };
 }
 
-/** Positions (in the job's plan) of the items or trials that failed or were cancelled. */
+/** Positions (in the job's plan) of the items or trials that failed or were cancelled (not the
+ *  ones stopped early). */
 export function failedPieces(job: PlanJob): number[] {
   return (job.children ?? [])
-    .filter((c) => c.kind === "partition" && NOT_OK.includes(c.state) && c.partition != null)
+    .filter((c) => c.kind === "partition" && notOk(c) && c.partition != null)
     .map((c) => c.partition!)
     .sort((a, b) => a - b);
 }

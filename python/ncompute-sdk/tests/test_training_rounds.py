@@ -68,6 +68,55 @@ class TrainingRounds(unittest.TestCase):
                     torch.testing.assert_close(state["model"][name], weight)
                 shutil.copytree(checkpoint, inputs / "objects" / "training-state", dirs_exist_ok=True)
 
+    def test_a_round_can_average_models_trained_for_many_steps(self):
+        """The pattern of the app's starter: each worker trains a copy, and the gradient it sends
+        is what the copy learned. An SGD step with learning rate 1 is then the average."""
+        import copy
+
+        from ncompute.training import run_round
+
+        x = torch.arange(20, dtype=torch.float32).view(10, 2) / 10
+        y = (x[:, :1] * 3) - x[:, 1:]
+        shards = [(x[:4], y[:4]), (x[4:], y[4:])]  # uneven: 4 and 6 samples
+
+        def initialize():
+            torch.manual_seed(5)
+            model = torch.nn.Sequential(torch.nn.Linear(2, 8), torch.nn.Tanh(), torch.nn.Linear(8, 1))
+            return model, torch.optim.SGD(model.parameters(), lr=1.0)
+
+        def train(model, rank):
+            local = copy.deepcopy(model)
+            steps = torch.optim.AdamW(local.parameters(), lr=0.01)
+            for _ in range(25):
+                loss = torch.nn.functional.mse_loss(local(shards[rank][0]), shards[rank][1])
+                steps.zero_grad()
+                loss.backward()
+                steps.step()
+            return local, loss.detach()
+
+        def train_shard(model, rank, workers):
+            local, loss = train(model, rank)
+            learned = sum((p * (p - q).detach()).sum() for p, q in zip(model.parameters(), local.parameters()))
+            return learned - learned.detach() + loss, len(shards[rank][0])
+
+        trained = [train(initialize()[0], rank) for rank in (0, 1)]
+        with tempfile.TemporaryDirectory() as dirname:
+            inputs, outputs = Path(dirname) / "in", Path(dirname) / "out"
+            with patch.dict(os.environ, {"NC_TRAINING_ROUND": "1", "NC_PARTITIONS": "2"}), \
+                 patch("ncompute.objects.IN_DIR", str(inputs)), \
+                 patch("ncompute.objects.OUT_DIR", str(outputs)), \
+                 patch("ncompute.training.result") as result:
+                for rank in (0, 1):
+                    with patch.dict(os.environ, {"NC_PARTITION": str(rank), "NC_REDUCE": "0"}):
+                        run_round(*initialize(), train_shard)
+                    self.assertAlmostEqual(result.call_args.args[0]["loss"], trained[rank][1].item(), places=5)
+                    shutil.copytree(outputs / "objects" / f"gradient-{rank}", inputs / "objects" / f"gradient-{rank}")
+                with patch.dict(os.environ, {"NC_REDUCE": "1"}):
+                    run_round(*initialize(), train_shard)
+            state = torch.load(outputs / "objects" / "training-state" / "state.pt", weights_only=True)
+        for (name, got), a, b in zip(state["model"].items(), trained[0][0].state_dict().values(), trained[1][0].state_dict().values()):
+            torch.testing.assert_close(got, 0.4 * a + 0.6 * b, msg=lambda m, name=name: f"{name}: {m}")
+
 
 if __name__ == "__main__":
     unittest.main()

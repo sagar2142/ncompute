@@ -45,6 +45,7 @@ impl Default for SharingPolicy {
             power: PowerShare {
                 allow_on_battery: false,
                 min_battery_pct: 40,
+                keep_awake: false,
             },
             availability: Availability {
                 windows: Vec::new(),
@@ -112,6 +113,10 @@ pub struct ThermalShare {
 pub struct PowerShare {
     pub allow_on_battery: bool,
     pub min_battery_pct: u8,
+    /// Keep the computer from sleeping by itself while sharing is on and it is plugged in.
+    /// While a job runs it stays awake either way.
+    #[serde(default)]
+    pub keep_awake: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

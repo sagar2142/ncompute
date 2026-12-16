@@ -10,9 +10,9 @@ export const NOTEBOOK_PORT = 8888;
 export const MODEL_PORT = 8000;
 export const DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct";
 export const MODELS = [
-  { id: "Qwen/Qwen2.5-0.5B-Instruct", detail: "1 GB · fast on a CPU" },
-  { id: "HuggingFaceTB/SmolLM2-1.7B-Instruct", detail: "3.4 GB · better answers; a GPU helps" },
-  { id: "Qwen/Qwen2.5-1.5B-Instruct", detail: "3.1 GB · good with code; a GPU helps" },
+  { id: "Qwen/Qwen2.5-0.5B-Instruct", detail: "1 GB · small and quick, also without a graphics card" },
+  { id: "Qwen/Qwen2.5-1.5B-Instruct", detail: "3.1 GB · better answers, good with code" },
+  { id: "HuggingFaceTB/SmolLM2-1.7B-Instruct", detail: "3.4 GB · better answers in English" },
 ];
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}\/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
 export const validModelId = (id: string) => MODEL_ID.test(id);
@@ -79,16 +79,39 @@ export function notebookSpec(l: Launchers, o: { gpu: boolean; cpu: number; memor
   });
 }
 
+/**
+ * The memory and graphics memory a model server needs, in bytes (the same sums as the app and
+ * `ncompute model`). A processor computes with 4 bytes per parameter, a graphics card with 2; the
+ * rest is PyTorch itself and room for the conversation. `sizeBytes`, the downloaded files (2
+ * bytes per parameter), stands in when the name does not tell the model's size.
+ */
+export function modelNeeds(id: string, gpu: boolean, sizeBytes?: number | null): { memory: number; vram: number | null } {
+  const m = /(?:^|[^a-z0-9.])(?:(\d+)x)?(\d+(?:\.\d+)?)([bm])(?![a-z0-9])/i.exec(id.slice(id.indexOf("/") + 1));
+  const parameters = m ? Number(m[1] ?? 1) * Number(m[2]) * (m[3]!.toLowerCase() === "b" ? 1e9 : 1e6) : sizeBytes ? sizeBytes / 2 : 0.6e9;
+  const GiB = 1024 ** 3;
+  const quarter = GiB / 4;
+  const halves = (bytes: number) => (Math.ceil((bytes / GiB) * 2) * GiB) / 2;
+  if (!gpu) return { memory: halves(parameters * 4 * 1.1 + GiB), vram: null };
+  return { memory: halves(parameters * 2 + 2 * GiB), vram: Math.ceil((parameters * 2 * 1.1 + 0.6 * GiB) / quarter) * quarter };
+}
+
 function serveSpec(l: Launchers, model: string, o: ModelOptions, objects: { scope: string; name: string }[]): JobSpec {
+  const needs = modelNeeds(model, o.gpu, o.sizeBytes);
   return serviceSpec({
     name: `Model: ${model}`, image: o.gpu ? GPU_IMAGE : PYTORCH_CPU_IMAGE, program: l.serveModel,
     args: ["--model", "/nc/in/objects/model", "--name", model, "--port", String(MODEL_PORT), "--threads", String(Math.max(1, Math.floor(o.cpu)))],
-    port: MODEL_PORT, share: "group", cpu: o.cpu, memory: o.memory, gpuBytes: o.gpu ? 2048 * 1024 ** 2 : null,
+    port: MODEL_PORT, share: "group", cpu: o.cpu, memory: needs.memory, gpuBytes: needs.vram,
     placement: o.placement, packages: [MODEL_PACKAGES], objects, outputs: false,
   });
 }
 
-export interface ModelOptions { gpu: boolean; cpu: number; memory: string; placement: Placement }
+export interface ModelOptions {
+  gpu: boolean;
+  cpu: number;
+  placement: Placement;
+  /** The size of the group's copy, when it has one. */
+  sizeBytes?: number | null;
+}
 
 /**
  * A shared model: downloaded once by a computer that allows network access (published as the

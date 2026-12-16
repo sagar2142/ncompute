@@ -87,6 +87,8 @@ pub struct AppState {
     pub upload: Arc<nc_transfer::UploadLimiter>,
     /// Checkpoint store housekeeping: retention list, drops to report, last pass.
     pub store: Mutex<crate::storage::StoreState>,
+    /// Package environments and large objects on the engine's disk (ADR-0033, ADR-0035).
+    pub environments: crate::environments::Environments,
     /// Pinned and verified peer keys (defence against a compromised control plane).
     pub trust: Mutex<crate::trust::Trust>,
     /// Runtime handle, so the telemetry thread can start async work (drains).

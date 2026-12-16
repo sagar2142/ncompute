@@ -1,5 +1,6 @@
-//! Tauri shell. The web frontend calls exactly one command, `agent_request`, which
-//! forwards to the local agent's loopback API with the per-install token (ADR-0003).
+//! Tauri shell. The web frontend reaches the agent through `agent_request`, which forwards to
+//! the local agent's loopback API with the per-install token (ADR-0003); only a chat with a
+//! shared model has a command of its own (`chat`), because its answer is streamed.
 //! The token never crosses into the web layer, and only `/v1/*` paths on 127.0.0.1 are
 //! reachable from the UI.
 //!
@@ -8,6 +9,7 @@
 //! pinned image list (ADR-0017), and asked to stop gracefully when the app quits. An agent
 //! that is already running (development) is used as it is.
 
+mod chat;
 mod files;
 mod invite;
 mod links;
@@ -317,6 +319,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(Http(http))
+        .manage(chat::Running::default())
         .manage(updates::Pending::default())
         .manage(OwnAgent(Mutex::new(None)))
         .manage(invite::Pending::default())
@@ -350,6 +353,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             agent_request,
+            chat::chat_send,
+            chat::chat_stop,
             tray::tray_preference,
             updates::update_check,
             updates::update_install,

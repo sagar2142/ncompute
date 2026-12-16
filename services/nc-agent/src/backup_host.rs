@@ -40,6 +40,10 @@ const COPY_EVERY: chrono::Duration = chrono::Duration::minutes(5);
 const CHECK_AT_MOST: usize = 4;
 /// Hosts and members look for a newer or moved host at most this often.
 const LOOK_EVERY: Duration = Duration::from_secs(45);
+/// A host that just went silent may have moved: members look for it this often at first, so they
+/// follow within seconds. A look listens to the local network for three seconds.
+const LOOK_SOON: Duration = Duration::from_secs(10);
+const SOON: Duration = Duration::from_secs(5 * 60);
 /// A member looks for its host elsewhere after this long without a heartbeat.
 const UNREACHABLE_AFTER: chrono::Duration = chrono::Duration::seconds(20);
 
@@ -394,12 +398,13 @@ async fn browse(s: &Shared, wait: Duration) -> Vec<Nearby> {
 /// Members follow a moved or newer host; hosts stand down for a newer one.
 pub async fn follow_loop(s: Shared, cancel: tokio_util::sync::CancellationToken) {
     let mut last_look: Option<Instant> = None;
+    let mut silent_since: Option<Instant> = None;
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
         }
-        if last_look.is_some_and(|t| t.elapsed() < LOOK_EVERY) {
+        if last_look.is_some_and(|t| t.elapsed() < look_every(silent_since.map(|t| t.elapsed()))) {
             continue;
         }
         if let Some(own) = s.host.running_pin().await {
@@ -424,9 +429,20 @@ pub async fn follow_loop(s: Shared, cancel: tokio_util::sync::CancellationToken)
             }
         };
         if let Some((current, pin)) = target {
-            last_look = Some(Instant::now());
+            silent_since.get_or_insert_with(Instant::now);
             follow(&s, current, &pin).await;
+            last_look = Some(Instant::now());
+        } else {
+            silent_since = None;
         }
+    }
+}
+
+/// The wait between two looks for a moved host, by how long the known one has been silent.
+fn look_every(silent_for: Option<Duration>) -> Duration {
+    match silent_for {
+        Some(t) if t < SOON => LOOK_SOON,
+        _ => LOOK_EVERY,
     }
 }
 
@@ -541,6 +557,16 @@ async fn stand_down(s: &Shared, url: String, generation: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_host_is_looked_for_often_at_first() {
+        let after = |s| look_every(Some(Duration::from_secs(s)));
+        assert_eq!(after(0), LOOK_SOON);
+        assert_eq!(after(299), LOOK_SOON);
+        assert_eq!(after(300), LOOK_EVERY);
+        // The host answers, or this computer is the host.
+        assert_eq!(look_every(None), LOOK_EVERY);
+    }
 
     fn n(addr: [u8; 4], port: u16, pin: &str, generation: i64) -> Nearby {
         Nearby {

@@ -177,7 +177,7 @@ export interface SharingPolicy {
   storage: { max_bytes: number };
   network: { max_upload_mbps: number | null; allow_relay: boolean; require_verified_peers?: boolean };
   thermal: { max_cpu_temp_c: number | null; max_gpu_temp_c: number | null };
-  power: { allow_on_battery: boolean; min_battery_pct: number };
+  power: { allow_on_battery: boolean; min_battery_pct: number; keep_awake?: boolean };
   availability: {
     windows: AvailabilityWindow[];
     /** Game mode: hold back shared work while a full-screen app runs. */
@@ -241,6 +241,8 @@ export interface SubsystemSummary {
   critical_c: number | null;
   seconds_to_critical: number | null;
   since: string;
+  /** Why it is in this state (computers on 0.6 or newer). */
+  reason?: string | null;
 }
 
 export interface LinkSummary {
@@ -515,7 +517,54 @@ export type JobHistoryItem = Pick<JobView, "id" | "name" | "state" | "epoch" | "
   device_name: string | null;
   partitions: number | null;
   plan_kind: JobPlan["kind"] | null;
+  /** Absent from a group host older than the app. */
+  image?: string;
 };
+
+/** `GET /v1/rooms/{id}/models`: the AI models of a group. */
+export interface GroupModels {
+  /** Running, waiting to start, or failed to start within the last hour; newest first. */
+  servers: ModelServer[];
+  copies: ModelCopy[];
+}
+
+export interface ModelServer {
+  /** The job that serves it. */
+  id: string;
+  model: string;
+  state: JobState;
+  stopping: boolean;
+  share: ServiceShare;
+  started_by: string;
+  mine: boolean;
+  can_use: boolean;
+  can_stop: boolean;
+  device_name: string | null;
+  created_at: string;
+  started_at: string | null;
+  waiting_reason: string | null;
+  error: string | null;
+  download: { id: string; state: JobState; progress: JobProgress | null; waiting_reason: string | null } | null;
+  cpu_millicores: number;
+  memory_bytes: number;
+  vram_bytes: number | null;
+  /** Speed of the last answer. */
+  tokens_per_second: number | null;
+  answers: number | null;
+}
+
+/** A downloaded model the group keeps. */
+export interface ModelCopy {
+  model: string;
+  download: string;
+  revision: string | null;
+  size_bytes: number;
+  computers: string[];
+  in_use: boolean;
+  last_used_at: string | null;
+  kept_until: string | null;
+  can_remove: boolean;
+}
 
 export type JobKind = "single" | "group" | "partition" | "reduce";
 
@@ -715,6 +764,8 @@ export interface ApiErrorBody {
 /** Checkpoint store on this device (`GET /v1/storage`). */
 export interface StoreStatus {
   usage_bytes: number;
+  /** Packages installed for jobs, kept on the engine's disk. Older agents: absent. */
+  environments_bytes?: number;
   quota_bytes: number | null;
   /** Checkpoints the control plane asked this device to keep; null before the first heartbeat. */
   retained: number | null;

@@ -2,7 +2,7 @@ import type { EstimateResponse } from "./estimate";
 import type { Nearby } from "../components/NearbyGroups";
 import type { AccountAuthRequest, AccountAuthResponse, AuditEntry, ConnectedAccount, DeviceView, EngineView, ImageView, JoinCodeResponse, HardwareInventory, JobMetrics, JobSpec, JobView, LocalTask, MigrationView, Notification, PeersResponse, PeerTrustResponse, RebalanceDecisionView, RoomView, SharingPolicy, StatusResponse, StoreStatus, TelemetryLatest, TelemetrySample } from "./types";
 import type { BackupHostStatus, HostView, JobFileKind, JobHistoryItem, WorkspaceFiles } from "./types";
-import type { PipelineRequest, PipelineView, ServiceForward, ServiceStatus } from "./types";
+import type { GroupModels, PipelineRequest, PipelineView, ServiceForward, ServiceStatus } from "./types";
 
 export class AgentError extends Error {
   constructor(
@@ -40,6 +40,9 @@ const previewToken = (() => {
   }
 })();
 
+/** What the development bridge asks for; nothing in the app. */
+export const previewHeaders = (): Record<string, string> => (previewToken ? { "x-ncompute-preview-token": previewToken } : {});
+
 /**
  * All calls go to the LOCAL agent. Inside Tauri, the Rust side adds the agent token
  * (ADR-0003); in a plain browser (vite dev) the dev-server bridge does.
@@ -54,8 +57,7 @@ async function call<T>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, 
       throw new AgentError(err.code ?? "ERROR", err.message ?? String(e), err.status);
     }
   }
-  const headers = new Headers();
-  if (previewToken) headers.set("x-ncompute-preview-token", previewToken);
+  const headers = new Headers(previewHeaders());
   if (body !== undefined) headers.set("content-type", "application/json");
   const r = await fetch(`/agent${path}`, {
     method,
@@ -139,6 +141,11 @@ export const api = {
     call<JobView>("POST", `/v1/rooms/${roomId}/workspace-jobs`, { spec, files, request_id }),
   jobHistory: (roomId: string, before?: string) =>
     call<JobHistoryItem[]>("GET", `/v1/rooms/${roomId}/job-history?limit=31${before ? `&before=${before}` : ""}`),
+  /** Jobs in the PyTorch environments, newest first (nothing from a group host that cannot tell). */
+  pytorchJobs: (roomId: string) =>
+    call<JobHistoryItem[]>("GET", `/v1/rooms/${roomId}/job-history?limit=12&pytorch=true`).then((jobs) => jobs.filter((j) => j.image?.includes("/worker-pytorch"))),
+  models: (roomId: string) => call<GroupModels>("GET", `/v1/rooms/${roomId}/models`),
+  removeModel: (roomId: string, download: string) => call<void>("DELETE", `/v1/rooms/${roomId}/models/${download}`),
   workspaceFiles: (jobId: string) => call<WorkspaceFiles>("GET", `/v1/jobs/${jobId}/files`),
   jobMetrics: (jobId: string) => call<JobMetrics>("GET", `/v1/jobs/${jobId}/metrics`),
   workspaceDownload: (jobId: string, kind: JobFileKind, index: number) =>

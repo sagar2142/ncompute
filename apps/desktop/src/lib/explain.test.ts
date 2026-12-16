@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { explainReason, explainWaiting } from "./explain";
+import { copying, explainReason, explainWaiting } from "./explain";
+
+describe("copying", () => {
+  it("reads what a computer says while it gets a job's files", () => {
+    expect(copying("Copying model: 1.2 GB of 3.1 GB (38%)")).toEqual({ what: "model", amount: "1.2 GB of 3.1 GB", fraction: 0.38 });
+    expect(copying("no eligible device among 1: desk (offline)")).toBeNull();
+    expect(copying(null)).toBeNull();
+  });
+});
 
 describe("explainWaiting", () => {
   it("splits devices and their reasons, including nested brackets", () => {
@@ -30,11 +38,36 @@ describe("explainWaiting", () => {
     expect(e.headline).toMatch(/change to the job/);
   });
 
+  it("names only the cause when a computer shares nothing", () => {
+    const e = explainWaiting("no eligible device among 1: desk (owner has sharing disabled; owner does not allow network access; cpu: requested 1000m > schedulable 0m)");
+    expect(e.devices[0]!.reasons.map((r) => r.text)).toEqual(["has sharing paused"]);
+    expect(e.headline).toBe("No computer can take this job right now. Their owners can change that.");
+  });
+
+  it("does not ask for a smaller job when nothing at all is left", () => {
+    const e = explainWaiting("no eligible device among 1: desk (cpu: requested 1000m > schedulable 0m; memory: requested 1073741824 B > schedulable 0 B)");
+    expect(e.devices[0]!.reasons.map((r) => r.text)).toEqual(["has no processor cores to give right now", "has no memory to give right now"]);
+    expect(e.headline).not.toMatch(/change to the job/);
+  });
+
   it("explains what a device's health admits", () => {
     expect(explainReason("health admits only checkpointable jobs right now")).toMatchObject({ who: "you", text: "cannot read its processor temperature, so it only takes checkpoint-capable jobs" });
     expect(explainReason("health admits only checkpointable or short (< 10 min) jobs right now")).toMatchObject({ who: "you", fix: "Enable checkpoints for the job, or give it an expected time under 10 minutes." });
   });
 
+  it("explains what the install of a job's packages waits for", () => {
+    const e = explainWaiting("Waiting for its Python packages (transformers) to be installed: no eligible device among 1: desk (owner does not allow package installs)");
+    expect(e.headline).toMatch(/^Waiting for its Python packages \(transformers\) to be installed\. /);
+    expect(e.devices[0]).toMatchObject({ name: "desk", reasons: [{ who: "owner", text: "does not install packages for the group" }] });
+    expect(explainWaiting("Waiting for “prepare” to finish").headline).toBe("Waiting for “prepare” to finish");
+  });
+
+  it("says which computers have no packages for their kind of processor", () => {
+    const e = explainWaiting("no eligible device among 2: pc (cpu: requested 4000m > schedulable 1000m); pi (its packages are not installed for an ARM processor)");
+    expect(e.devices[1]).toEqual({ name: "pi", reasons: [{ text: "has an ARM processor, and the job's packages are not installed for that kind yet", fix: expect.stringContaining("package installs"), who: "owner" }] });
+    expect(explainReason("needs an Intel or AMD processor").text).toBe("does not have an Intel or AMD processor, which this needs");
+    expect(explainReason("its packages could not be installed for an ARM processor").who).toBe("you");
+  });
   it("handles an empty group", () => {
     expect(explainWaiting("no eligible device among 0").headline).toMatch(/No computer in this group is shared/);
   });

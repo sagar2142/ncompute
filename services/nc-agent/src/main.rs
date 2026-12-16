@@ -2,13 +2,16 @@
 
 mod account;
 mod api;
+mod awake;
 mod backup;
 mod backup_host;
+mod chat;
 mod config;
 mod control;
 mod db;
 mod discovery;
 mod engine;
+mod environments;
 mod executor;
 mod host;
 mod images;
@@ -228,6 +231,7 @@ async fn main() -> anyhow::Result<()> {
         dataset_chunks: Default::default(),
         upload,
         store: parking_lot::Mutex::new(Default::default()),
+        environments: environments::Environments::new(&data_dir),
         trust: parking_lot::Mutex::new(trust::Trust::new(known_peers)),
         runtime: tokio::runtime::Handle::current(),
         force_relay: cli.force_relay,
@@ -274,6 +278,7 @@ async fn main() -> anyhow::Result<()> {
     let discovery_task = tokio::spawn(discovery::announce_loop(state.clone(), cancel.clone()));
     let backup_task = tokio::spawn(backup_host::sync_loop(state.clone(), cancel.clone()));
     let follow_task = tokio::spawn(backup_host::follow_loop(state.clone(), cancel.clone()));
+    let awake_task = tokio::spawn(awake::keep_loop(state.clone(), cancel.clone()));
     // The engine outlives the other loops on shutdown: workloads stop (with a checkpoint
     // where possible) before their engine does.
     let engine_cancel = tokio_util::sync::CancellationToken::new();
@@ -306,6 +311,7 @@ async fn main() -> anyhow::Result<()> {
     let _ = discovery_task.await;
     let _ = backup_task.await;
     let _ = follow_task.await;
+    let _ = awake_task.await;
     let stopped = state.executor.stop_all_local("agent shutting down");
     if stopped > 0 {
         tracing::warn!(stopped, "stopped running workloads on shutdown");

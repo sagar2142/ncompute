@@ -6,7 +6,10 @@ computer's Ncompute app, which forwards a local port to it, so tools that speak 
 API work with ``base_url=http://127.0.0.1:<port>/v1``.
 
 Endpoints: ``GET /v1/models``, ``POST /v1/chat/completions`` and ``POST /v1/completions``
-(both with ``stream``), ``GET /health``. One request generates at a time; others wait.
+(both with ``stream``), ``GET /health``. One request generates at a time; others wait their
+turn, in the order they came. A streamed request that waits is told its place with comment
+lines (``: waiting 2``, ignored by every client that does not look for them), and a client
+that goes away, while waiting or while its answer is generated, gives its turn to the next.
 Needs ``torch`` (the PyTorch environments) and ``transformers`` (installed as packages).
 
     python _serve_model.py --model DIR --name OWNER/MODEL --port 8000 [--threads N]
@@ -16,11 +19,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import select
 import signal
+import socket
 import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_BODY = 4 * 1024 * 1024
@@ -53,6 +59,37 @@ class BadRequest(Exception):
     pass
 
 
+class Turns:
+    """One at a time, in the order they came."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._line: list[object] = []
+
+    @contextmanager
+    def turn(self, waiting=None, every: float = 2.0):
+        """Wait for this turn and hold it. `waiting(n)` is called with the number of requests
+        ahead, at once and then every few seconds; what it raises ends the wait."""
+        me = object()
+        with self._cond:
+            self._line.append(me)
+        try:
+            while True:
+                with self._cond:
+                    ahead = self._line.index(me)
+                if ahead == 0:
+                    break
+                if waiting is not None:
+                    waiting(ahead)
+                with self._cond:
+                    self._cond.wait_for(lambda: self._line.index(me) != ahead, timeout=every)
+            yield
+        finally:
+            with self._cond:
+                self._line.remove(me)
+                self._cond.notify_all()
+
+
 class Model:
     def __init__(self, path: str, name: str, threads: int):
         import torch
@@ -68,7 +105,7 @@ class Model:
         self.tok = AutoTokenizer.from_pretrained(path)
         self.model = AutoModelForCausalLM.from_pretrained(path, torch_dtype=dtype).to(self.device).eval()
         self.context = int(getattr(self.model.config, "max_position_embeddings", 0) or 4096)
-        self.lock = threading.Lock()
+        self.turns = Turns()
         self.served = 0
         print(f"loaded {name} on {self.device} in {time.time() - t:.1f}s "
               f"(context {self.context} tokens, {torch.get_num_threads()} threads)", flush=True)
@@ -129,9 +166,9 @@ class Model:
             kwargs.update(stop_strings=stops, tokenizer=self.tok)
         return {"kwargs": kwargs, "limit": limit, "stops": stops, "seed": seed}
 
-    def generate(self, ids: list[int], params: dict):
+    def generate(self, ids: list[int], params: dict, waiting=None, gone=lambda: False):
         """Yields text pieces; returns (finish_reason, completion tokens) via StopIteration.
-        A client that goes away stops the generation."""
+        A client that goes away (`gone`, or a failed write) stops the generation."""
         from transformers import StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
 
         torch = self.torch
@@ -159,7 +196,9 @@ class Model:
                 out["error"] = e
                 streamer.end()
 
-        with self.lock:
+        with self.turns.turn(waiting):
+            if gone():
+                raise ConnectionResetError("the client went away")
             started = time.time()
             worker = threading.Thread(target=run, daemon=True)
             worker.start()
@@ -172,9 +211,13 @@ class Model:
                         yield piece[: max(0, len(piece) - (len(text) - cut))]
                         break
                     yield piece
+                    if gone():
+                        raise ConnectionResetError("the client went away")
             finally:
                 cancelled.set()  # a stop string was reached, or the client went away
                 worker.join()
+                if gone():
+                    print(f"a client went away after {len(text)} characters of its answer", flush=True)
             if "error" in out:
                 raise out["error"]
             tokens = out.get("tokens", 0)
@@ -215,6 +258,15 @@ def handler(model: Model):
         def _error(self, status: int, message: str, kind: str = "invalid_request_error") -> None:
             self._json(status, {"error": {"message": message, "type": kind, "param": None, "code": None}})
 
+        def _gone(self) -> bool:
+            """Whether the client closed its side. A program that forwards the connection (the
+            Ncompute agent's relay) passes that on, while writes to it still succeed."""
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            except (OSError, ValueError):
+                return True
+
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
             if path in ("/health", ""):
@@ -252,11 +304,11 @@ def handler(model: Model):
                 ids = model.encode_chat(body.get("messages")) if chat else model.encode_text(body.get("prompt", ""))
                 if body.get("n", 1) != 1:
                     raise BadRequest("n must be 1")
-                gen = model.generate(ids, model.params(ids, body))
+                params = model.params(ids, body)
                 if body.get("stream"):
-                    self._stream(gen, chat, len(ids), body)
+                    self._stream(model.generate(ids, params, self._waiting, self._gone), chat, len(ids), body)
                 else:
-                    self._whole(gen, chat, len(ids))
+                    self._whole(model.generate(ids, params, None, self._gone), chat, len(ids))
             except BadRequest as e:
                 self._error(400, str(e))
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
@@ -267,6 +319,13 @@ def handler(model: Model):
                     self.close_connection = True
                 else:
                     self._error(500, f"generation failed: {e}", "server_error")
+
+        def _waiting(self, ahead: int) -> None:
+            """Tell a streamed request that others are answered first."""
+            if self._gone():
+                raise ConnectionResetError("the client went away")
+            self.wfile.write(f": waiting {ahead}\n\n".encode())
+            self.wfile.flush()
 
         def _run(self, gen):
             pieces = []

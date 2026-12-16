@@ -43,6 +43,26 @@ the numbered parts to `release.ps1`, which uploads them with the installer:
 Users download the parts to one folder and select the first part under
 **This PC → Engine → Import PyTorch archive**.
 
+## Preview for your own test computers
+
+A preview is a ZIP on the same releases page, marked **pre-release**: no installer, and installed
+apps are not updated to it (they only take the latest release).
+
+```powershell
+.\scripts\preview.ps1 -Version 0.7.0-preview.1 -NoPublish                    # build the ZIP, try it
+.\scripts\preview.ps1 -Version 0.7.0-preview.1 -Built -Notes "What to try"   # publish that ZIP
+```
+
+Try it before publishing: unzip it to a new folder, then
+`NC_DESKTOP_TEST_INSTALL_DIR=<folder>\Ncompute`, `NC_DESKTOP_TEST_ADVANCED=1` and
+`node tests\e2e\desktop-first-job.mjs`. On the test computer: quit an installed Ncompute first (both
+use the same data folder), unzip, start `Ncompute\nc-desktop.exe`. A preview does not need the
+update key; it is not signed, so its notes carry the ZIP's SHA-256. `0.7.0` is newer than every
+`0.7.0-preview.N`: computers running a preview are offered that release.
+
+First one: `0.6.0-preview.1` (2026-12-15), made because Windows Defender on the GPU laptop removes
+a file the installer build needs.
+
 ## Release page protections
 
 `sagar2142/ncompute-releases` is set so that a published release cannot be tampered with, by

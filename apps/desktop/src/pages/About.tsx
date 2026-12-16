@@ -12,7 +12,7 @@ import { TraySettings } from "../components/Tray";
 export function About({ onUpdate }: { onUpdate: () => void }) {
   const { status } = useAgent();
   const u = useUpdates();
-  const engine = usePoll(() => api.engine(), 15000);
+  const engine = usePoll(() => api.engine(), 15000, [], "engine");
 
   return (
     <Page title="About & updates" subtitle="Which version runs here, and how new versions reach this computer.">

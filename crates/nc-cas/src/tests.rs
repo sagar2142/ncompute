@@ -216,6 +216,39 @@ fn gc_keeps_roots_and_sweeps_the_rest() {
     assert_eq!(cas.usage().unwrap(), 0);
 }
 
+/// The size kept in memory is what counting the files gives, after writes and sweeps, and a sweep
+/// leaves no empty folders behind.
+#[test]
+fn usage_stays_right_without_counting_again() {
+    let store = tempfile::tempdir().unwrap();
+    let cas = Cas::open(store.path()).unwrap();
+    let counted = || Cas::open(store.path()).unwrap().usage().unwrap();
+    let (a, _) = checkpoint(&cas, &pseudo_random(3 << 20, 31));
+    assert_eq!(cas.usage().unwrap(), counted());
+    let written = cas.written();
+    let (b, _) = checkpoint(&cas, &pseudo_random(3 << 20, 32));
+    assert_eq!(cas.usage().unwrap(), counted());
+    assert!(cas.written() > written);
+    // Stored again: nothing new.
+    let (written, used) = (cas.written(), cas.usage().unwrap());
+    assert_eq!(checkpoint(&cas, &pseudo_random(3 << 20, 32)).0, b);
+    assert_eq!((cas.written(), cas.usage().unwrap()), (written, used));
+    age_all(store.path(), 2 * HOUR);
+    cas.gc(&HashSet::from([a]), HOUR).unwrap();
+    assert_eq!(cas.usage().unwrap(), counted());
+    assert!(cas.holds(&a) && cas.usage().unwrap() < used);
+
+    cas.gc(&HashSet::new(), Duration::ZERO).unwrap();
+    cas.gc(&HashSet::new(), Duration::ZERO).unwrap();
+    assert_eq!(cas.usage().unwrap(), 0);
+    let left = fs::read_dir(store.path().join("objects")).unwrap().count();
+    assert_eq!(left, 0, "folders left behind");
+    // And it still stores.
+    let (c, _) = checkpoint(&cas, &pseudo_random(1 << 20, 33));
+    assert!(cas.holds(&c));
+    assert_eq!(cas.usage().unwrap(), counted());
+}
+
 #[test]
 fn gc_grace_protects_recent_unregistered_checkpoints() {
     let store = tempfile::tempdir().unwrap();
@@ -301,5 +334,112 @@ fn manifest_hash_is_independent_of_meta_key_order() {
     assert!(
         cas.put_manifest_bytes(&Hash32([0u8; 32]), raw).is_err(),
         "a wrong hash is refused"
+    );
+}
+
+/// Storing and copying use several threads: order, content and counts stay exact.
+#[test]
+fn many_files_keep_their_order_and_content() {
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("src");
+    let mut expected = std::collections::BTreeMap::new();
+    for i in 0..300u64 {
+        let rel = format!("pkg{}/mod{i}.py", i % 7);
+        // Every third file has the same content; some are empty, some take several chunks.
+        let data = match i % 50 {
+            0 => Vec::new(),
+            1 => pseudo_random(3 * 1024 * 1024, i),
+            n if n % 3 == 0 => b"same content".to_vec(),
+            _ => pseudo_random(500, i),
+        };
+        std::fs::create_dir_all(src.join(&rel).parent().unwrap()).unwrap();
+        std::fs::write(src.join(&rel), &data).unwrap();
+        expected.insert(rel, data);
+    }
+    let cas = std::sync::Arc::new(Cas::open(d.path().join("cas")).unwrap());
+    let (m, stats) = cas.ingest_dir(&src, serde_json::json!({})).unwrap();
+    assert_eq!(stats.files, 300);
+    assert_eq!(stats.new_chunks, m.chunk_set().len() as u64);
+    assert_eq!(
+        stats.logical_bytes,
+        expected.values().map(|v| v.len() as u64).sum::<u64>()
+    );
+    // The same tree stored again gives the same manifest and nothing new.
+    let (again, second) = cas.ingest_dir(&src, serde_json::json!({})).unwrap();
+    assert_eq!((again.hash(), second.new_chunks), (m.hash(), 0));
+    let out = d.path().join("out");
+    cas.materialize(&m, &out).unwrap();
+    for f in &m.files {
+        assert_eq!(std::fs::read(out.join(&f.path)).unwrap(), expected[&f.path]);
+        let mut streamed = Vec::new();
+        cas.read_file(f).read_to_end(&mut streamed).unwrap();
+        assert_eq!(streamed, expected[&f.path]);
+    }
+    // One missing chunk fails the copy and the stream.
+    let big = m.files.iter().find(|f| f.chunks.len() > 1).unwrap();
+    std::fs::remove_file(cas.path(&big.chunks[1])).unwrap();
+    assert!(matches!(
+        cas.materialize(&m, &d.path().join("out2")),
+        Err(CasError::Missing(_))
+    ));
+    assert!(cas.read_file(big).read_to_end(&mut Vec::new()).is_err());
+}
+
+/// `cargo test -p nc-cas --release -- --ignored --nocapture small_files_speed`
+#[test]
+#[ignore = "a measurement"]
+#[allow(clippy::print_stderr)]
+fn small_files_speed() {
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("src");
+    for i in 0..3000u64 {
+        let p = src.join(format!("p{}/f{i}", i % 100));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, pseudo_random(12_000, i)).unwrap();
+    }
+    std::fs::write(src.join("big"), pseudo_random(300 * 1024 * 1024, 1)).unwrap();
+    let cas = Cas::open(d.path().join("cas")).unwrap();
+    let t = std::time::Instant::now();
+    let (m, _) = cas.ingest_dir(&src, serde_json::json!({})).unwrap();
+    eprintln!("store 3000 small files + 300 MiB: {:?}", t.elapsed());
+    let t = std::time::Instant::now();
+    cas.materialize(&m, &d.path().join("out")).unwrap();
+    eprintln!("copy them out: {:?}", t.elapsed());
+}
+
+/// A stream becomes the same tree as the same bytes in a file, and a stream that breaks is an
+/// error: a shorter file would look complete.
+#[test]
+fn a_stream_is_stored_like_a_file() {
+    struct Breaks;
+    impl std::io::Read for Breaks {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("connection lost"))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cas = Cas::open(dir.path().join("cas")).unwrap();
+    // More than one batch of chunks, and not a multiple of anything.
+    let data = pseudo_random(70 * 1024 * 1024 + 3, 9);
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("image.tar"), &data).unwrap();
+    let meta = serde_json::json!({ "kind": "image" });
+    let (file, _) = cas.ingest_dir(&src, meta.clone()).unwrap();
+    let (stream, stats) = cas
+        .ingest_reader("image.tar", data.as_slice(), meta.clone())
+        .unwrap();
+    assert_eq!(stream.hash(), file.hash());
+    assert_eq!(stats.logical_bytes, data.len() as u64);
+
+    let broken = std::io::Read::chain(&data[..5_000_000], Breaks);
+    assert!(
+        cas.ingest_reader("image.tar", broken, meta.clone())
+            .is_err()
+    );
+    assert!(
+        cas.ingest_reader("../image.tar", data.as_slice(), meta)
+            .is_err()
     );
 }

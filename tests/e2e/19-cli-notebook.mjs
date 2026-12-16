@@ -13,12 +13,14 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { A_DIR, agent, B_DIR, B_NAME, REPO, shareForTest, sleep, waitSchedulable } from "./agent.mjs";
+import { A_DIR, agent, B_DIR, B_NAME, B_REMOTE, REPO, shareForTest, sleep, waitSchedulable } from "./agent.mjs";
 
 const A = agent(A_DIR);
 const B = agent(B_DIR);
 const room = (await A.get("/v1/rooms"))[0];
 const bId = room.devices.find((d) => d.name === B_NAME).id;
+// A group of real computers can hold two entries with one name (a laptop that joined again).
+const bRef = B_REMOTE ? bId : B_NAME;
 const aDev = room.devices.find((d) => d.name !== B_NAME && d.name !== "agent-c");
 
 for (const api of [A, B]) {
@@ -84,7 +86,7 @@ try {
     "ncompute.result({'double': a.n * 2, 'mean': mean(values)})",
   ].join("\n"));
   const saved = join(dir, "saved");
-  let r = run("run", project, "--on", B_NAME, "--cpu", "0.5", "--memory", "256 MiB", "--retries", "0", "-o", saved, "--", "12", "--label", "demo");
+  let r = run("run", project, "--on", bRef, "--cpu", "0.5", "--memory", "256 MiB", "--retries", "0", "-o", saved, "--", "12", "--label", "demo");
   show(r);
   let job = await A.get(`/v1/jobs/${(await lastJob()).id}`);
   check(r.code === 0, "ncompute run exited 0");
@@ -94,7 +96,7 @@ try {
   let summary = "";
   try { summary = readFileSync(join(saved, "report", "summary.txt"), "utf8"); } catch { /* checked below */ }
   check(summary === "demo 24", `the output file came back with -o (${JSON.stringify(summary)})`);
-  check(ranOn(job) === B_NAME && job.spec.placement.only_devices?.[0] === bId, `it ran on ${B_NAME}, chosen by name (${ranOn(job)})`);
+  check(ranOn(job) === B_NAME && job.spec.placement.only_devices?.[0] === bId, `it ran on ${B_NAME}, chosen by ${B_REMOTE ? "id" : "name"} (${ranOn(job)})`);
   check(job.spec.project?.entry === "main.py" && JSON.stringify(job.spec.command) === '["12","--label","demo"]', "main.py was the entry and the arguments were its command line");
 
   // ── b) Node.js and Bash scripts ─────────────────────────────────────────────────────
@@ -120,7 +122,9 @@ try {
   const newest = await lastJob();
   r = run("jobs", "-n", "3");
   show(r);
-  check(r.code === 0 && r.out.split("\n")[1]?.startsWith(newest.id.slice(0, 8)) && r.out.includes("job"), "ncompute jobs lists the newest job first");
+  // Listed by their short ID: the last 8 hex digits (UUIDv7 IDs start with the time, so their
+  // first characters are the same for jobs started in the same minute).
+  check(r.code === 0 && r.out.split("\n")[1]?.startsWith(newest.id.replaceAll("-", "").slice(-8)) && r.out.includes("job"), "ncompute jobs lists the newest job first");
   r = run("logs", "last");
   check(r.code === 0 && r.out.includes("bash got 3 arguments"), "ncompute logs last shows its log");
   r = run("result", newest.id.slice(0, 6));
@@ -143,7 +147,7 @@ from ncompute import cli
 cli.POLL_SECONDS = 0.5
 group = ${JSON.stringify(room.name)}
 cells = [
-    ("--in limit words --out answer --on ${B_NAME} --memory '256 MiB'",
+    ("--in limit words --out answer --on ${bRef} --memory '256 MiB'",
      "primes = [n for n in range(2, limit) if all(n % d for d in range(2, n))]\\nprint('found', len(primes))\\n{'primes': len(primes), 'longest': max(words, key=len)}"),
     ("--memory '256 MiB'", "x = 1\\ny = 0\\nx / y"),
 ]

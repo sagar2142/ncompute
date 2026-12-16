@@ -24,6 +24,7 @@ import argparse
 import base64
 import fnmatch
 import json
+import math
 import os
 import re
 import sys
@@ -255,9 +256,17 @@ def _computer(job: dict) -> str | None:
     return job.get("lease_holder_name") or (runs[-1].get("device_name") if runs else None)
 
 
+# What a computer says while it gets a job's files: "Copying model: 1.2 GB of 3.1 GB (38%)".
+_COPYING = re.compile(r"^Copying (.+): (.+) \((\d+)%\)$")
+
+
 def describe(job: dict, progress: bool = True) -> str:
     state = job["state"]
     where = _computer(job)
+    copying = _COPYING.match(job.get("waiting_reason") or "")
+    if state == "RUNNING" and copying:
+        what, amount, share = copying.groups()
+        return f"Copying {what} to {where or 'the computer'}" + (f": {amount} ({share}%)" if progress else "")
     if state in ("PENDING", "SCHEDULED") and job.get("waiting_reason"):
         return f"Waiting: {job['waiting_reason']}"
     if state == "RUNNING":
@@ -285,11 +294,11 @@ def follow(agent: Agent, job_id: str, *, out: TextIO | None = None, err: TextIO 
         fresh, seen = new_lines(seen, tail), tail
         done = job["state"] in TERMINAL
         # Progress changes alone are not news: say only when the state or the reason changes.
-        key = (job["state"], job.get("waiting_reason"), job.get("lease_holder_name"))
-        if not done and key != said:
-            status.write(describe(job, progress=False) + "\n")
+        line = describe(job, progress=False)
+        if not done and line != said:
+            status.write(line + "\n")
             status.flush()
-            said = key
+            said = line
         for line in fresh:
             show_line(line, out, err)
         out.flush()
@@ -795,18 +804,44 @@ def cmd_notebook(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
     return 0
 
 
-def _earlier_download(agent: Agent, group: dict, model: str) -> str | None:
-    """A model download of the group that succeeded and whose files are still held."""
+def model_needs(model: str, gpu: bool, size_bytes: int | None = None) -> tuple[int, int | None]:
+    """The memory and graphics memory a model server needs, in bytes (the same sums as the app and
+    the VS Code extension).
+
+    A processor computes with 4 bytes per parameter, a graphics card with 2; the rest is PyTorch
+    itself and room for the conversation. The number of parameters is read from the name ("1.5B",
+    "8x7B"); `size_bytes`, the downloaded files (2 bytes per parameter), stands in when it is not
+    there.
+    """
+    m = re.search(r"(?:^|[^a-z0-9.])(?:(\d+)x)?(\d+(?:\.\d+)?)([bm])(?![a-z0-9])", model.rsplit("/", 1)[-1], re.I)
+    if m:
+        parameters = int(m[1] or 1) * float(m[2]) * (1e9 if m[3].lower() == "b" else 1e6)
+    else:
+        parameters = size_bytes / 2 if size_bytes else 0.6e9
+    gib = 1024**3
+    quarter = 256 * 1024**2
+
+    def halves(n: float) -> int:
+        return math.ceil(n / gib * 2) * gib // 2
+
+    if not gpu:
+        return halves(parameters * 4 * 1.1 + gib), None
+    return halves(parameters * 2 + 2 * gib), math.ceil((parameters * 2 * 1.1 + 0.6 * gib) / quarter) * quarter
+
+
+def _earlier_download(agent: Agent, group: dict, model: str) -> tuple[str, int | None] | None:
+    """A model download of the group that succeeded and whose files are still held, and their size."""
     for job in _history(agent, [group], 100):
         if job.get("name") != f"Model download: {model}" or job.get("state") != "SUCCEEDED":
             continue
         full = agent.job(job["id"])
-        if any(o.get("name") == "model" and o.get("holders") for o in full.get("objects") or []):
-            return job["id"]
+        for o in full.get("objects") or []:
+            if o.get("name") == "model" and o.get("holders"):
+                return job["id"], o.get("size_bytes")
     return None
 
 
-def model_specs(model: str, *, cpu: float, memory: int | str, gpu: str | None, share: str,
+def model_specs(model: str, *, cpu: float, memory: int | str, gpu: int | str | None, share: str,
                 placement_: dict, objects: list[dict]) -> tuple[dict, dict]:
     """The download job and the serving job of a shared model."""
     image = GPU_IMAGE if gpu is not None else PYTORCH_CPU_IMAGE
@@ -837,14 +872,15 @@ def cmd_model(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
     where = placement(group, a.on or None)
     earlier = None if a.download else _earlier_download(agent, group, model)
     waiting_on = None
+    memory, vram = model_needs(model, a.gpu is not None, earlier[1] if earlier else None)
+    resources = {"cpu": a.cpu, "memory": a.memory or memory, "gpu": vram if a.gpu == "auto" else a.gpu}
     if earlier:
-        _, serve = model_specs(model, cpu=a.cpu, memory=a.memory, gpu=a.gpu, share=a.share, placement_=where,
-                               objects=[{"scope": earlier, "name": "model"}])
+        _, serve = model_specs(model, **resources, share=a.share, placement_=where,
+                               objects=[{"scope": earlier[0], "name": "model"}])
         job = agent.submit(group["id"], serve)
         sys.stderr.write(f"Starting {model} from the group's copy ({short_id(job['id'])})\n")
     else:
-        download, serve = model_specs(model, cpu=a.cpu, memory=a.memory, gpu=a.gpu, share=a.share,
-                                      placement_=where, objects=[])
+        download, serve = model_specs(model, **resources, share=a.share, placement_=where, objects=[])
         body = {"name": f"model {model}"[:120], "request_id": str(uuid.uuid4()), "steps": [
             {"key": "download", "spec": download, "after": [], "objects": []},
             {"key": "serve", "spec": serve, "after": [], "objects": [{"step": "download", "name": "model"}]},
@@ -959,16 +995,16 @@ def follow_pipeline(agent: Agent, steps: list[dict], out: TextIO, poll: float | 
     """Say when a step's state changes until every step has ended; the steps' jobs at the end."""
     poll = POLL_SECONDS if poll is None else poll
     width = max(len(s["key"]) for s in steps)
-    said: dict[str, tuple] = {}
+    said: dict[str, str] = {}
     while True:
         jobs = []
         for st in steps:
             job = agent.job(st["job"]["id"])
             jobs.append(job)
-            key = (job["state"], job.get("waiting_reason"), job.get("lease_holder_name"))
-            if said.get(st["key"]) != key:
-                said[st["key"]] = key
-                sys.stderr.write(f"{st['key']:<{width}}  {describe(job, progress=False)}\n")
+            line = describe(job, progress=False)
+            if said.get(st["key"]) != line:
+                said[st["key"]] = line
+                sys.stderr.write(f"{st['key']:<{width}}  {line}\n")
                 sys.stderr.flush()
         if all(j["state"] in TERMINAL for j in jobs):
             return jobs
@@ -1094,9 +1130,10 @@ def parser() -> argparse.ArgumentParser:
                                     "OpenAI-compatible API. It is downloaded once (by a computer that allows network "
                                     "access) and kept by the group's computers.")
     md.add_argument("model", nargs="?", default=DEFAULT_MODEL, help=f"Hugging Face model (default {DEFAULT_MODEL})")
-    md.add_argument("--gpu", nargs="?", const="2 GiB", metavar="MEMORY", help="run on a GPU with this much memory")
+    md.add_argument("--gpu", nargs="?", const="auto", metavar="MEMORY",
+                    help="run on a GPU; with this much memory, or as much as the model needs")
     md.add_argument("--cpu", type=float, default=2.0, help="CPU cores to reserve (default 2)")
-    md.add_argument("--memory", default="4 GiB", help='memory to reserve (default "4 GiB")')
+    md.add_argument("--memory", help='memory to reserve, like "8 GiB" (default: what the model needs)')
     md.add_argument("--on", action="append", metavar="COMPUTER", help="run only on this computer")
     md.add_argument("--share", choices=("group", "me"), default="group", help="who may use it (default: the group)")
     md.add_argument("--port", type=int, default=MODEL_PORT, help=f"the local port to use (default {MODEL_PORT})")

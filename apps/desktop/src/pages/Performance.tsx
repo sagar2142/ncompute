@@ -3,7 +3,7 @@ import { Button, Card, Empty, Grid, KV, Page, Stat } from "../components/ui";
 import { PeerTable } from "../components/PeerTable";
 import { AgentError, api, timedStatus } from "../lib/api";
 import { bytes } from "../lib/format";
-import { useAgent, usePoll } from "../lib/store";
+import { usePoll, useTelemetry } from "../lib/store";
 
 function quantile(xs: number[], q: number): number {
   if (!xs.length) return NaN;
@@ -12,7 +12,7 @@ function quantile(xs: number[], q: number): number {
 }
 
 function PeerLinks() {
-  const peers = usePoll(() => api.peers(), 3000);
+  const peers = usePoll(() => api.peers(), 3000, [], "peers");
   const [probe, setProbe] = useState<Record<string, string>>({});
   const run = async (id: string) => {
     const xs: number[] = [];
@@ -50,7 +50,7 @@ function PeerLinks() {
 
 /** Real measurements only. Every figure here is observed on this machine, now. */
 export function Performance() {
-  const { history } = useAgent();
+  const { history } = useTelemetry();
   const [lat, setLat] = useState<number[]>([]);
   const [running, setRunning] = useState(false);
   const stop = useRef(false);

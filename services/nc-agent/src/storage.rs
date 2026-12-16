@@ -7,6 +7,8 @@
 //!   an offline device never deletes data the room may still need.
 //! - **Owner cap.** With `storage.max_bytes` set, replicas are evicted oldest first until
 //!   the store fits. Checkpoints of jobs running (or held) on this device are never evicted.
+//! - **Only when it can matter.** A pass reads the whole store, so one that would find nothing
+//!   new is skipped: same retention list, nothing stored since, nothing left over ([`due`]).
 //! - **Reporting.** Retained checkpoints this device no longer holds completely (evicted, or
 //!   lost) go to the control plane with the next heartbeat, so it stops offering this device
 //!   as a restore source.
@@ -23,6 +25,8 @@ use tokio_util::sync::CancellationToken;
 pub const GC_EVERY: Duration = Duration::from_secs(300);
 /// Objects written, deduplicated or received within this window are never collected.
 pub const GRACE: Duration = Duration::from_secs(3600);
+/// Objects get older than [`GRACE`] without anything else changing: collect at least this often.
+pub const FULL_EVERY: Duration = Duration::from_secs(1800);
 /// A retention list older than this is not used for collection.
 pub const RETAIN_MAX_AGE: Duration = Duration::from_secs(600);
 
@@ -33,12 +37,47 @@ pub struct StoreState {
     /// Manifests (hex) to report as no longer held; cleared once a heartbeat carried them.
     pub dropped: HashSet<String>,
     pub last: Option<StoreReport>,
+    /// What the last pass worked from.
+    pub pass: Option<Pass>,
+}
+
+/// What a collection pass worked from, to tell whether another one could find anything new.
+#[derive(Debug)]
+pub struct Pass {
+    at: Instant,
+    keep: HashSet<Hash32>,
+    /// Room for the store under the owner's cap.
+    quota: Option<u64>,
+    /// [`Cas::written`] when the pass started.
+    written: u64,
+    /// It fitted the cap and held everything it should.
+    settled: bool,
+}
+
+/// Whether a pass with these inputs could do anything the last one did not.
+fn due(
+    last: Option<&Pass>,
+    now: Instant,
+    keep: &HashSet<Hash32>,
+    quota: Option<u64>,
+    written: u64,
+) -> bool {
+    last.is_none_or(|p| {
+        !p.settled
+            || now.duration_since(p.at) >= FULL_EVERY
+            || p.quota != quota
+            || p.written != written
+            || p.keep != *keep
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StoreReport {
     pub at: DateTime<Utc>,
     pub usage_bytes: u64,
+    /// Package environments unpacked on the engine's disk (they count towards the cap).
+    #[serde(default)]
+    pub environments_bytes: u64,
     /// Owner's cap (`storage.max_bytes`); `None` = no cap.
     pub quota_bytes: Option<u64>,
     pub retained: usize,
@@ -68,13 +107,31 @@ pub async fn gc_loop(s: Shared, cancel: CancellationToken) {
             _ = tokio::time::sleep(wait) => {}
         }
         wait = GC_EVERY;
+        crate::environments::collect(&s, environments_over_cap(&s).await).await;
         if let Err(e) = run_once(&s).await {
             tracing::warn!(error = %e, "checkpoint store collection failed");
         }
     }
 }
 
-/// One collection pass. `Ok(None)` when there is no recent retention list.
+/// Bytes above the owner's cap, when unpacked environments are part of the reason: they go
+/// before stored data does, because their archives refill them in seconds.
+async fn environments_over_cap(s: &Shared) -> u64 {
+    let quota = s.policy.read().storage.max_bytes;
+    let environments = s.environments.bytes();
+    if quota == 0 || environments == 0 {
+        return 0;
+    }
+    let cas = s.cas.clone();
+    let stored = tokio::task::spawn_blocking(move || cas.usage())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(0);
+    (stored + environments).saturating_sub(quota)
+}
+
+/// One collection pass. `Ok(None)` when there is no recent retention list or nothing new to do.
 pub async fn run_once(s: &Shared) -> anyhow::Result<Option<StoreReport>> {
     let mut keep = match &s.store.lock().retain {
         Some((at, set)) if at.elapsed() < RETAIN_MAX_AGE => set.clone(),
@@ -88,12 +145,37 @@ pub async fn run_once(s: &Shared) -> anyhow::Result<Option<StoreReport>> {
     let quota = Some(s.policy.read().storage.max_bytes).filter(|b| *b > 0);
     let protected: HashSet<JobId> = s.executor.local_jobs().into_iter().collect();
     let cas = s.cas.clone();
-    let report = tokio::task::spawn_blocking(move || collect(&cas, keep, quota, &protected, GRACE))
-        .await??;
+    // What the unpacked environments take is not available to the store.
+    let environments = s.environments.bytes();
+    let for_store = quota.map(|q| q.saturating_sub(environments));
+    let written = cas.written();
+    if !due(
+        s.store.lock().pass.as_ref(),
+        Instant::now(),
+        &keep,
+        for_store,
+        written,
+    ) {
+        return Ok(None);
+    }
+    let mut pass = Pass {
+        at: Instant::now(),
+        keep: keep.clone(),
+        quota: for_store,
+        written,
+        settled: false,
+    };
+    let mut report =
+        tokio::task::spawn_blocking(move || collect(&cas, keep, for_store, &protected, GRACE))
+            .await??;
+    report.0.quota_bytes = quota;
+    report.0.environments_bytes = environments;
     {
         let mut st = s.store.lock();
         st.dropped.extend(report.1.iter().cloned());
         st.last = Some(report.0.clone());
+        pass.settled = !report.0.over_quota && report.1.is_empty();
+        st.pass = Some(pass);
     }
     let r = &report.0;
     if r.gc.objects_deleted > 0 || !r.evicted.is_empty() {
@@ -182,6 +264,7 @@ pub fn collect(
     let report = StoreReport {
         at: Utc::now(),
         usage_bytes: gc.bytes_kept,
+        environments_bytes: 0,
         quota_bytes: quota,
         retained,
         over_quota: quota.is_some_and(|q| gc.bytes_kept > q),
@@ -209,6 +292,28 @@ mod tests {
         let meta = serde_json::json!({ "job": job, "created_at": created });
         let (m, _) = cas.ingest_dir(src.path(), meta).unwrap();
         cas.put_manifest(&m).unwrap()
+    }
+
+    #[test]
+    fn a_pass_that_could_find_nothing_new_is_skipped() {
+        let (now, keep) = (Instant::now(), HashSet::from([Hash32([1; 32])]));
+        let pass = |settled| Pass {
+            at: now,
+            keep: keep.clone(),
+            quota: Some(100),
+            written: 5,
+            settled,
+        };
+        let calm = pass(true);
+        assert!(due(None, now, &keep, Some(100), 5), "the first pass runs");
+        assert!(!due(Some(&calm), now, &keep, Some(100), 5));
+        assert!(due(Some(&calm), now, &HashSet::new(), Some(100), 5));
+        assert!(due(Some(&calm), now, &keep, Some(50), 5), "a lower cap");
+        assert!(due(Some(&calm), now, &keep, Some(100), 6), "stored more");
+        // Still over the cap, or something missing to report again.
+        assert!(due(Some(&pass(false)), now, &keep, Some(100), 5));
+        // Leftovers grow older than the grace period.
+        assert!(due(Some(&calm), now + FULL_EVERY, &keep, Some(100), 5));
     }
 
     #[test]

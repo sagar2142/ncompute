@@ -6,9 +6,14 @@
 // in the group, forwards a local port to it over the peer network and calls the API: the
 // model list, a chat completion, the same streamed, and a bad request. A sees the server's
 // tokens-per-second metric. Stopped, then started again: the second time it reuses the group's
-// copy (no second download). Needs Internet access from this computer's Docker (huggingface.co
+// copy (no second download). Between the two, the app's AI menu (ADR-0034): the group's list of
+// models while it downloads and once it runs; B chats through its own agent without opening a
+// port; an answer that is stopped frees the model for the next question; the copy cannot be
+// removed while a model uses it, and can be afterwards. A allows the network to the model hub
+// only, as the app's "Let this PC download models" does. Needs Internet access from this computer's Docker (huggingface.co
 // and PyPI); a small model by default (NC_E2E_MODEL), but the first run downloads ~300 MB.
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { A_DIR, agent, B_DIR, B_NAME, follow, REPO, shareForTest, sleep } from "./agent.mjs";
 
@@ -22,7 +27,8 @@ const aName = room.devices.find((d) => d.name !== B_NAME && d.name !== "agent-c"
 await shareForTest(A, 4, 4);
 await shareForTest(B);
 const p = await A.get("/v1/sharing");
-await A.put("/v1/sharing", { ...p, workloads: { ...p.workloads, allowed_images: IMAGES, allow_network: true, allow_package_installs: true } });
+await A.put("/v1/sharing", { ...p, workloads: { ...p.workloads, allowed_images: IMAGES, allow_network: true, allow_package_installs: true,
+  egress_allow: ["huggingface.co", "*.huggingface.co", "*.hf.co"] } });
 await sleep(5000);
 
 let ok = true;
@@ -38,6 +44,33 @@ const cli = (...args) => {
   return { code: r.status, out: (r.stdout ?? "").trim(), err: r.stderr ?? "" };
 };
 const downloads = async () => (await A.get(`/v1/rooms/${room.id}/job-history?limit=100`)).filter((j) => j.name === `Model download: ${MODEL}`);
+
+/** The group's models as `who` sees them, and the one a job serves. */
+const groupModels = (who) => who.get(`/v1/rooms/${room.id}/models`);
+const serverOf = async (who, id) => (await groupModels(who)).servers.find((x) => x.id === id);
+
+/** Chat as the app does, through B's own agent. `leaveAfter`: stop reading after this many pieces. */
+async function appChat(id, content, maxTokens, leaveAfter = Infinity) {
+  const ep = JSON.parse(readFileSync(join(B_DIR, "agent.json"), "utf8"));
+  const stop = new AbortController();
+  const t0 = Date.now();
+  const r = await fetch(`http://127.0.0.1:${ep.port}/v1/jobs/${id}/service/chat`, {
+    method: "POST", headers: { authorization: `Bearer ${ep.token}`, "content-type": "application/json" }, signal: stop.signal,
+    body: JSON.stringify({ messages: [{ role: "user", content }], temperature: 0, max_tokens: maxTokens }),
+  });
+  if (!r.ok) return { status: r.status, error: await r.json() };
+  let raw = "";
+  let pieces = 0;
+  let text = "";
+  for await (const part of r.body.pipeThrough(new TextDecoderStream())) {
+    raw += part;
+    const lines = raw.split("\n").filter((l) => l.startsWith("data: ") && l !== "data: [DONE]" && l.endsWith("}"));
+    pieces = lines.length;
+    text = lines.map((l) => JSON.parse(l.slice(6)).choices?.[0]?.delta?.content ?? "").join("");
+    if (pieces >= leaveAfter) { stop.abort(); break; }
+  }
+  return { status: r.status, text, pieces, raw, ms: Date.now() - t0 };
+}
 
 /** Wait until B sees the service ready, describing the download and the install meanwhile. */
 async function ready(id, timeoutMs) {
@@ -62,10 +95,14 @@ async function ready(id, timeoutMs) {
   }
 }
 
-// 1. Start it: download, install, serve.
-const first = cli("model", MODEL, "--group", room.name, "--on", aName, "--cpu", "2", "--memory", "1536 MiB", "--detach");
+// 1. Start it: download, install, serve. `--download` even if an earlier run left a copy in the
+// group, so a rerun on the same group checks the download too.
+const first = cli("model", MODEL, "--download", "--group", room.name, "--on", aName, "--cpu", "2", "--memory", "1536 MiB", "--detach");
 check(first.code === 0 && /Downloading .* once for the group/.test(first.err), "the first start downloads the model for the group");
 const serveId = first.out.split("\n").at(-1);
+const starting = await serverOf(B, serveId);
+console.log(`  in B's list while it starts: ${JSON.stringify(starting)}`);
+check(starting?.model === MODEL && starting.state === "PENDING" && starting.download && !starting.mine && starting.can_use, "the group's models list shows it with its download");
 const t0 = Date.now();
 const st = await ready(serveId, 120 * 60000);
 console.log(`  ready after ${Math.round((Date.now() - t0) / 1000)}s on ${st.holder_name}`);
@@ -114,23 +151,54 @@ console.log(`  tokens/s points: ${tps.map((x) => x[1].toFixed(1)).join(", ")}`);
 check(tps.length >= 2, "the server records its speed (tokens per second) for each request");
 
 await B.del(`/v1/jobs/${serveId}/service/open`);
+
+// 2b. The app's AI menu: the list of models, and Chat without a port.
+const listed = await groupModels(B);
+const running = listed.servers.find((x) => x.id === serveId);
+console.log(`  in B's list now: ${JSON.stringify(running)}`);
+check(running?.state === "RUNNING" && running.device_name === aName && running.share === "group" && running.tokens_per_second > 0 && running.answers >= 2,
+  "the list says where it runs, what it holds and how fast it answers");
+const copy = listed.copies.find((c) => c.model === MODEL);
+console.log(`  the group's copy: ${JSON.stringify(copy)}`);
+check(copy?.download === download.id && copy.size_bytes > 1e6 && copy.computers.includes(aName) && copy.in_use, "and that the group keeps a copy, in use");
+const refused = await A.del(`/v1/rooms/${room.id}/models/${copy.download}`).then(() => null, (e) => String(e));
+check(/409|use/i.test(refused ?? ""), `a copy in use is not removed (${(refused ?? "it was").slice(0, 160)})`);
+
+const said = await appChat(serveId, chatBody.messages[0].content, 16);
+console.log(`  chat through B's agent: ${JSON.stringify(said.text)} in ${said.ms} ms`);
+check(said.status === 200 && said.text.trim() === answer.trim(), "B chats through its own agent and gets the same answer");
+check((await B.get(`/v1/jobs/${serveId}/service`)).forward === null, "no port was opened on B for it");
+const long = "Write a long story about a lighthouse keeper, with many chapters.";
+const left = await appChat(serveId, long, 2000, 8);
+const next = await appChat(serveId, chatBody.messages[0].content, 16);
+console.log(`  stopped after ${left.pieces} pieces; the next answer took ${next.ms} ms (alone: ${said.ms} ms)`);
+check(left.pieces >= 8 && next.text.trim() === answer.trim() && next.ms < said.ms + 15000, "stopping an answer frees the model for the next question");
+const [one, two] = await Promise.all([appChat(serveId, long, 60), sleep(300).then(() => appChat(serveId, chatBody.messages[0].content, 16))]);
+check(one.pieces > 8 && two.text.trim() === answer.trim() && /^: waiting 1$/m.test(two.raw), "two questions at once: the second is told its place in line, then answered");
+
 await A.post(`/v1/jobs/${serveId}/stop`, {});
 const stopped = await follow(A, serveId, { timeoutMs: 180000 });
 check(stopped.state === "SUCCEEDED", "Stop ends the model server");
 
-// 3. Started again: the group's copy is reused.
+// 3. Started again: the group's copy is reused. (Count before: a rerun on the same group has
+// the downloads of earlier runs in its history.)
+const downloadsBefore = (await downloads()).length;
 const again = cli("model", MODEL, "--group", room.name, "--on", aName, "--cpu", "2", "--memory", "1536 MiB", "--detach");
 check(again.code === 0 && /from the group's copy/.test(again.err), "the second start reuses the group's copy");
 const secondId = again.out.split("\n").at(-1);
 const t1 = Date.now();
 await ready(secondId, 15 * 60000);
 console.log(`  ready again after ${Math.round((Date.now() - t1) / 1000)}s`);
-check((await downloads()).length === 1, "it was not downloaded a second time");
+check((await downloads()).length === downloadsBefore, "it was not downloaded a second time");
 const fwd2 = await A.post(`/v1/jobs/${secondId}/service/open`, { port: 0 });
 const chat2 = await (await fetch(`${fwd2.url}v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(chatBody) })).json();
 check((chat2.choices?.[0]?.message?.content ?? "").trim() === answer.trim(), "it gives the same answer");
 await A.post(`/v1/jobs/${secondId}/stop`, {});
 check((await follow(A, secondId, { timeoutMs: 180000 })).state === "SUCCEEDED", "stopped again");
+
+// 4. Its copies are removed to free the disks.
+for (const c of (await groupModels(A)).copies.filter((x) => x.model === MODEL)) await A.del(`/v1/rooms/${room.id}/models/${c.download}`);
+check(!(await groupModels(B)).copies.some((c) => c.model === MODEL), "its copies are removed when someone asks for it");
 
 await A.put("/v1/sharing", { ...(await A.get("/v1/sharing")), workloads: { ...p.workloads } });
 if (!ok) process.exit(1);

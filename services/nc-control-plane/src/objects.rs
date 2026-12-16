@@ -291,7 +291,7 @@ pub async fn inputs(
     };
     // The job's packages (ADR-0029), mounted where the job looks for them.
     if spec.packages.is_some() {
-        match crate::environments::ready(&s, room, &spec).await? {
+        match crate::environments::for_device(&s, room, &spec, dev.device_id).await? {
             Some(env) => objects.push(env),
             None => {
                 return Err(AppError::conflict(

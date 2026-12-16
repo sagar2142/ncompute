@@ -78,17 +78,30 @@ function agentDevBridge(): Plugin {
             fail(503, "AGENT_OFFLINE", "Invalid local agent endpoint.");
             return;
           }
+          const chat = path.endsWith("/service/chat");
+          const left = new AbortController();
+          res.on("close", () => left.abort());
           const r = await fetch(`http://127.0.0.1:${ep.port}${route}`, {
             method: req.method,
             headers: { authorization: `Bearer ${ep.token}`, "content-type": "application/json" },
             body: length ? Buffer.concat(chunks, length) : undefined,
             redirect: "error",
-            signal: AbortSignal.timeout(path === "/v1/onboard/host" ? 90_000 : 30_000),
+            signal: chat ? left.signal : AbortSignal.timeout(path === "/v1/onboard/host" ? 90_000 : 30_000),
           });
           res.statusCode = r.status;
           res.setHeader("content-type", r.headers.get("content-type") ?? "application/json");
+          if (chat && r.body) {
+            // A model's answer, passed on while it is generated; a page that leaves ends it.
+            for await (const part of r.body) res.write(part);
+            res.end();
+            return;
+          }
           res.end(Buffer.from(await r.arrayBuffer()));
         } catch {
+          if (res.headersSent || res.destroyed) {
+            res.destroy();
+            return;
+          }
           fail(503, "AGENT_OFFLINE", "Could not reach the local agent.");
         }
       });

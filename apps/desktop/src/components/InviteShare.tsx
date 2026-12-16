@@ -11,7 +11,7 @@ import { QrCode } from "./QrCode";
 export function InviteShare({ code, group, expiresAt, children }: { code: string; group?: string | null; expiresAt?: string | null; children?: ReactNode }) {
   const link = inviteLink(code);
   return (
-    <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
+    <div className="flex flex-col gap-4 @min-[520px]:flex-row @min-[520px]:items-start">
       <QrCode value={link} size={148} label="QR code of the invite link" />
       <div className="flex min-w-0 flex-1 flex-col gap-2.5">
         <CopyField label="Join code" value={code} />

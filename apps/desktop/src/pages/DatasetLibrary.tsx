@@ -12,7 +12,7 @@ const CHUNK = 2 * 1024 * 1024;
 const LIMIT = 2 * 1024 * 1024 * 1024;
 
 export function DatasetLibrary({ room, onUse }: { room: RoomView; onUse: (dataset: Dataset) => void }) {
-  const library = usePoll(() => api.datasets(room.id), 5000);
+  const library = usePoll(() => api.datasets(room.id), 5000, [room.id], "datasets");
   const [files, setFiles] = useState<DraftFile[]>([]);
   const [skipped, setSkipped] = useState(0);
   const [name, setName] = useState("");
@@ -108,7 +108,7 @@ export function DatasetLibrary({ room, onUse }: { room: RoomView; onUse: (datase
   );
 
   return (
-    <div className="grid items-stretch gap-5 lg:grid-cols-[minmax(0,1fr)_400px]">
+    <div className="grid items-stretch gap-5 @min-[820px]:grid-cols-[minmax(0,1fr)_400px]">
       <Card title="Datasets" aside={library.data && <span className="num">{library.data.length}</span>} pad={false}>
         {library.error ? <div className="p-5"><Notice tone="error">{library.error.status === 404 ? "Update the group host to use datasets." : library.error.message}</Notice></div>
           : !library.data ? <p className="p-5 text-xs text-ink-3">Loading…</p>

@@ -322,11 +322,16 @@ def placement(group: dict, computers: Iterable[str] | None) -> dict:
     members = [d for d in group.get("devices", []) if not d.get("revoked")]
     chosen: list[str] = []
     for want in computers:
-        match = [d["id"] for d in members if want == d["id"] or want.casefold() == str(d.get("name", "")).casefold()]
-        if len(match) != 1:
+        same = [d for d in members if want == d["id"] or want.casefold() == str(d.get("name", "")).casefold()]
+        match = [d["id"] for d in same]
+        if not match:
             names = ", ".join(d.get("name", d["id"]) for d in members) or "none"
-            problem = "No computer" if not match else "More than one computer"
-            raise RemoteError(f"{problem} named {want!r} in {group['name']}. Its computers: {names}")
+            raise RemoteError(f"No computer named {want!r} in {group['name']}. Its computers: {names}")
+        if len(match) > 1:
+            # Never guess: the computers can belong to different people.
+            ids = ", ".join(f"{d['id']} ({'online' if d.get('online') else 'offline'})" for d in same)
+            raise RemoteError(f"More than one computer named {want!r} in {group['name']}. "
+                              f"Use the id of the one you mean: {ids}")
         if match[0] not in chosen:
             chosen.append(match[0])
     if not chosen:

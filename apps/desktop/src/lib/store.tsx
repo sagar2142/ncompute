@@ -1,107 +1,86 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { AgentError, api } from "./api";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { api } from "./api";
+import { forgetPolls, usePoll } from "./poll";
 import type { HardwareInventory, StatusResponse, TelemetryLatest, TelemetrySample } from "./types";
+
+export { usePoll } from "./poll";
 
 interface AgentStore {
   status: StatusResponse | null;
   inventory: HardwareInventory | null;
-  latest: TelemetryLatest | null;
-  history: TelemetrySample[];
   offline: string | null;
   refreshStatus: () => Promise<void>;
 }
 
-const Ctx = createContext<AgentStore | null>(null);
+interface Telemetry {
+  latest: TelemetryLatest | null;
+  history: TelemetrySample[];
+}
+
+const AgentCtx = createContext<AgentStore | null>(null);
+const TelemetryCtx = createContext<Telemetry>({ latest: null, history: [] });
 const HISTORY_SECONDS = 900;
+const SAMPLE_MS = 2000;
 
-/** Single poller shared by all pages: real telemetry from the local agent, nothing synthesized. */
+/**
+ * The local agent, shared by all pages: real readings, nothing synthesized. Readings change every
+ * two seconds, so they have their own context: only what shows them is drawn again.
+ */
 export function AgentProvider({ children }: { children: ReactNode }) {
-  const [status, setStatus] = useState<StatusResponse | null>(null);
+  // Job alerts need to know who is signed in, also when the app starts into the background.
+  const status = usePoll(() => api.status(), 5000, [], "status", 30000);
   const [inventory, setInventory] = useState<HardwareInventory | null>(null);
-  const [latest, setLatest] = useState<TelemetryLatest | null>(null);
-  const [history, setHistory] = useState<TelemetrySample[]>([]);
-  const [offline, setOffline] = useState<string | null>(null);
-  const seeded = useRef(false);
-
-  const refreshStatus = useCallback(async () => {
+  const past = useRef<{ history: TelemetrySample[]; at: number }>({ history: [], at: 0 });
+  const readings = usePoll(async (): Promise<Telemetry> => {
+    const kept = past.current;
+    let history = kept.history;
     try {
-      setStatus(await api.status());
-      setOffline(null);
-    } catch (e) {
-      setOffline(e instanceof AgentError ? e.message : String(e));
-    }
-  }, []);
-
-  useEffect(() => {
-    let alive = true;
-    const tick = async () => {
-      try {
-        if (!seeded.current) {
-          const [inv, hist] = await Promise.all([api.hardware(), api.history(HISTORY_SECONDS)]);
-          if (!alive) return;
-          setInventory(inv);
-          setHistory(hist);
-          seeded.current = true;
-        }
-        const l = await api.latest();
-        if (!alive) return;
-        setLatest(l);
-        setOffline(null);
-        setHistory((h) => {
-          if (h.length && h[h.length - 1]!.seq >= l.sample.seq) return h;
-          const cutoff = Date.now() - HISTORY_SECONDS * 1000;
-          const next = [...h, l.sample].filter((s) => new Date(s.at).getTime() >= cutoff);
-          return next;
-        });
-      } catch (e) {
-        if (!alive) return;
-        seeded.current = false;
-        setOffline(e instanceof AgentError ? e.message : String(e));
+      // The first reading, and the first one after a pause: the agent has the samples in between.
+      if (Date.now() - kept.at > 4 * SAMPLE_MS) {
+        const [inv, seen] = await Promise.all([api.hardware(), api.history(HISTORY_SECONDS)]);
+        setInventory((old) => (JSON.stringify(old) === JSON.stringify(inv) ? old : inv));
+        history = seen;
       }
-    };
-    tick();
-    const t = setInterval(tick, 2000);
-    refreshStatus();
-    const s = setInterval(refreshStatus, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-      clearInterval(s);
-    };
-  }, [refreshStatus]);
+      const latest = await api.latest();
+      if ((history.at(-1)?.seq ?? -1) < latest.sample.seq) {
+        const cutoff = Date.now() - HISTORY_SECONDS * 1000;
+        const from = history.findIndex((s) => new Date(s.at).getTime() >= cutoff);
+        history = [...(from < 0 ? [] : history.slice(from)), latest.sample];
+      }
+      past.current = { history, at: Date.now() };
+      return { latest, history };
+    } catch (e) {
+      past.current = { history, at: 0 };
+      throw e;
+    }
+  }, SAMPLE_MS);
 
-  return <Ctx.Provider value={{ status, inventory, latest, history, offline, refreshStatus }}>{children}</Ctx.Provider>;
+  // Another account, or another group host: what closed pages remember is not theirs.
+  const who = status.data && `${status.data.control_plane.url} ${status.data.control_plane.signed_in_as}`;
+  const was = useRef(who);
+  useEffect(() => {
+    if (was.current && who !== was.current) forgetPolls();
+    was.current = who;
+  }, [who]);
+
+  const offline = readings.error?.message ?? status.error?.message ?? null;
+  const refreshStatus = status.refresh;
+  const agent = useMemo(() => ({ status: status.data, inventory, offline, refreshStatus }), [status.data, inventory, offline, refreshStatus]);
+  const telemetry = useMemo(() => readings.data ?? { latest: null, history: [] }, [readings.data]);
+  return (
+    <AgentCtx.Provider value={agent}>
+      <TelemetryCtx.Provider value={telemetry}>{children}</TelemetryCtx.Provider>
+    </AgentCtx.Provider>
+  );
 }
 
 export function useAgent(): AgentStore {
-  const c = useContext(Ctx);
+  const c = useContext(AgentCtx);
   if (!c) throw new Error("useAgent outside AgentProvider");
   return c;
 }
 
-/** Poll an arbitrary endpoint. Errors are surfaced, never hidden behind fake data. */
-export function usePoll<T>(fn: () => Promise<T>, ms: number, deps: unknown[] = []) {
-  const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState<AgentError | null>(null);
-  const [loading, setLoading] = useState(true);
-  const fnRef = useRef(fn);
-  fnRef.current = fn;
-  const run = useCallback(async () => {
-    try {
-      setData(await fnRef.current());
-      setError(null);
-    } catch (e) {
-      setError(e instanceof AgentError ? e : new AgentError("ERROR", String(e)));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-  useEffect(() => {
-    run();
-    if (ms <= 0) return;
-    const t = setInterval(run, ms);
-    return () => clearInterval(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ms, run, ...deps]);
-  return { data, error, loading, refresh: run };
+/** Live readings of this computer (every two seconds). Use it only where they are shown. */
+export function useTelemetry(): Telemetry {
+  return useContext(TelemetryCtx);
 }

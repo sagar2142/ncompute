@@ -171,7 +171,7 @@ export function AuthFrame({ title, subtitle, children }: { title: string; subtit
         <div className="mx-auto flex min-h-full w-full max-w-[440px] flex-col justify-center px-6 py-10">
           <h1 className="text-[24px] font-semibold leading-tight tracking-[-0.02em] text-ink">{title}</h1>
           {subtitle && <p className="mt-2 text-[13px] leading-relaxed text-ink-2">{subtitle}</p>}
-          <div className="mt-7">{children}</div>
+          <div className="@container mt-7">{children}</div>
         </div>
       </main>
     </div>

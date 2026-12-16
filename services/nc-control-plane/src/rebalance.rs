@@ -416,6 +416,12 @@ async fn consider_inner(
     }
     let mut candidates =
         crate::placement::load_candidates(&mut tx, s, j.room, &j.spec, Some(&data)).await?;
+    if let Some(p) = crate::environments::installed(s, j.room, &j.spec)
+        .await
+        .map_err(|e| anyhow::anyhow!("{:?}", e.body))?
+    {
+        p.mark(&mut candidates);
+    }
     tx.commit().await?;
     if !safety || det.trigger == Trigger::MemoryPressure {
         // Moving for speed onto a device that is itself warming would invite ping-pong. The

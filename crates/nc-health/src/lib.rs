@@ -7,7 +7,7 @@
 pub mod thresholds;
 
 use chrono::{DateTime, Utc};
-use nc_core::hardware::{GpuInfo, HardwareInventory, TelemetrySample};
+use nc_core::hardware::{GpuInfo, GpuSample, HardwareInventory, TelemetrySample};
 use nc_core::health::{
     AdmissionPolicy, Confidence, HealthAction, HealthReport, HealthState, Severity, Subsystem,
     SubsystemHealth, Urgency,
@@ -26,6 +26,9 @@ pub struct HealthConfig {
     pub k_down: u32,
     /// Hysteresis margin applied when evaluating de-escalation, °C.
     pub margin_c: f32,
+    /// A GPU this far below its warm threshold is cool: the driver's protective flags then
+    /// count only if the card is really held back.
+    pub cool_gpu_margin_c: f32,
     /// Minimum time in a state before de-escalating.
     pub min_dwell_s: i64,
     /// Samples with missing required data before a subsystem becomes UNAVAILABLE.
@@ -49,6 +52,7 @@ impl Default for HealthConfig {
             k_up: 3,
             k_down: 10,
             margin_c: 3.0,
+            cool_gpu_margin_c: 10.0,
             min_dwell_s: 30,
             stale_after_samples: 3,
             trend_window: 60,
@@ -230,6 +234,37 @@ pub struct HealthEngine {
     gpus: Vec<GpuInfo>,
     trackers: BTreeMap<String, Tracker>,
     last_throttle_events: Option<u64>,
+    sleep: BTreeMap<String, SleepWatch>,
+}
+
+/// Tells a temperature that a sleeping card's driver only repeats from a measured one.
+///
+/// Seen on an RTX 4060 Laptop GPU: without work the utilization reading disappears and the
+/// temperature stays at exactly the last value (69 °C for six minutes; 63 °C on waking). Taken
+/// as a measurement, a card that fell asleep hot would stay blocked until something woke it.
+#[derive(Debug)]
+struct SleepWatch {
+    /// The card gave utilization readings before, so a missing one means something.
+    reports_use: bool,
+    temperature_c: Option<f32>,
+    since: DateTime<Utc>,
+}
+
+/// How long the temperature must stand still without a utilization reading.
+const ASLEEP_AFTER_S: i64 = 60;
+
+impl SleepWatch {
+    fn asleep(&mut self, g: &GpuSample, at: DateTime<Utc>) -> bool {
+        let drawing =
+            matches!((g.power_w, g.power_limit_w), (Some(w), Some(max)) if w >= max * 0.25);
+        if g.utilization_pct.is_some() || drawing || g.temperature_c != self.temperature_c {
+            self.reports_use |= g.utilization_pct.is_some();
+            self.temperature_c = g.temperature_c;
+            self.since = at;
+            return false;
+        }
+        self.reports_use && (at - self.since).num_seconds() >= ASLEEP_AFTER_S
+    }
 }
 
 impl HealthEngine {
@@ -239,6 +274,7 @@ impl HealthEngine {
             gpus: inventory.gpus.clone(),
             trackers: BTreeMap::new(),
             last_throttle_events: None,
+            sleep: BTreeMap::new(),
         }
     }
 
@@ -251,7 +287,26 @@ impl HealthEngine {
         let mut evals = Vec::with_capacity(4 + s.gpus.len());
         evals.push(self.eval_cpu(s, policy));
         for gpu in &self.gpus {
-            evals.push(self.eval_gpu(gpu, s, policy));
+            let mut ev = self.eval_gpu(gpu, s, policy);
+            if let Some(g) = s.gpus.iter().find(|g| g.uuid == gpu.uuid)
+                && self
+                    .sleep
+                    .entry(g.uuid.clone())
+                    .or_insert_with(|| SleepWatch {
+                        reports_use: false,
+                        temperature_c: None,
+                        since: s.at,
+                    })
+                    .asleep(g, s.at)
+                && let Some(t) = g.temperature_c
+                && ev.raw.is_some_and(|level| level > Healthy)
+            {
+                (ev.raw, ev.shifted, ev.metric) = (Some(Healthy), Some(Healthy), None);
+                ev.reasons = vec![format!(
+                    "the card is asleep; its driver repeats the last temperature ({t:.0} °C)"
+                )];
+            }
+            evals.push(ev);
         }
         evals.push(self.eval_memory(s));
         evals.push(eval_power(s, policy));
@@ -473,9 +528,15 @@ impl HealthEngine {
             .filter(|r| r.is_protective())
             .collect();
         if !protective.is_empty() {
-            level = level.max(Throttling);
-            shifted = shifted.max(Throttling);
-            reasons.push(format!("NVML clock-event reasons: {protective:?}"));
+            if !held_back(info, g, t >= th.warm - self.cfg.cool_gpu_margin_c) {
+                reasons.push(format!(
+                    "the driver reports {protective:?}, but the card is not held back"
+                ));
+            } else {
+                level = level.max(Throttling);
+                shifted = shifted.max(Throttling);
+                reasons.push(format!("the driver slows the card down: {protective:?}"));
+            }
         }
         if let (Some(p), Some(cap)) = (g.power_w, share.and_then(|x| x.max_power_w))
             && p > cap
@@ -533,6 +594,26 @@ impl HealthEngine {
             thresholds: None,
         }
     }
+}
+
+/// Whether a protective clock-event reason means anything for work.
+///
+/// Laptop drivers raise these flags on a card that has nothing to slow down: an RTX 4060 Laptop
+/// GPU reported `SwThermalSlowdown` without a break whenever it was idle, at 31 °C and also at
+/// 62 °C right after a job, with no utilization reading. So a flag counts only while the card is
+/// known to be working, and then if it is `warm` or its clock is cut to half of its maximum or
+/// less (what the hardware slowdown does). The temperature itself is judged in any case.
+fn held_back(info: &GpuInfo, g: &GpuSample, warm: bool) -> bool {
+    let busy = match (g.utilization_pct, g.power_w, g.power_limit_w) {
+        (Some(u), _, _) => u >= 10,
+        (None, Some(w), Some(max)) => w >= max * 0.25,
+        _ => false,
+    };
+    let full_clock = match (g.graphics_clock_mhz, info.max_graphics_clock_mhz) {
+        (Some(now), Some(max)) => now * 2 > max,
+        _ => false,
+    };
+    busy && (warm || !full_clock)
 }
 
 fn eval_power(s: &TelemetrySample, policy: &SharingPolicy) -> Evaluation {

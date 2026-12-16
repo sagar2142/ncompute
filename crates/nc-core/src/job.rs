@@ -241,6 +241,11 @@ pub struct PlacementHints {
     /// (still subject to every safety filter). Empty: any device.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub only_devices: Vec<DeviceId>,
+    /// Hard constraint: run only on computers with this processor type, as they report it
+    /// ("x86_64", "aarch64"). The job that installs packages uses it: what it installs works
+    /// only on computers of its own type (ADR-0029).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
 }
 
 /// Most devices a job may be limited to (`PlacementHints::only_devices`).
@@ -418,6 +423,13 @@ impl JobSpec {
         }
         if self.resources.cpu_millicores == 0 || self.resources.memory_bytes < 32 * 1024 * 1024 {
             return Err("requests must include cpu > 0 and memory ≥ 32 MiB".into());
+        }
+        if let Some(arch) = &self.placement.arch
+            && !matches!(arch.as_str(), "x86_64" | "aarch64")
+        {
+            return Err(
+                "The processor type must be \"x86_64\" (Intel, AMD) or \"aarch64\" (ARM).".into(),
+            );
         }
         let only = &self.placement.only_devices;
         if only.len() > MAX_ONLY_DEVICES {

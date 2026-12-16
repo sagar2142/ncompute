@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   commandFor, CUDA_IMAGE, datasetStarter, defaultEntry, entryScripts, isStarter, KINDS, NODE_IMAGE, PYTHON_IMAGE, PYTORCH_CPU_IMAGE,
-  runtime, runtimeOf, starter,
+  runtime, runtimeOf, starter, sweepStart,
 } from "./jobRuntimes";
 
 const res = (gpu: boolean) => ({ cpu_millicores: 1000, memory_bytes: 1, storage_bytes: 0, gpu: gpu ? { vram_bytes: 1 } : null });
@@ -51,6 +51,8 @@ describe("job runtimes", () => {
       }
     }
     expect(isStarter("print('mine')")).toBe(false);
+    // A sweep's code reads the parameter the new sweep starts with.
+    for (const r of ["python", "node", "bash", "pytorch", "cuda"] as const) expect(starter("sweep", r)).toContain(sweepStart(r).name);
   });
 
   it("bash starters report the way the agent reads it", () => {
@@ -64,5 +66,7 @@ describe("job runtimes", () => {
 
   it("multi-PC training is CUDA only", () => {
     expect(KINDS.find((k) => k.id === "training")!.runtimes).toEqual(["cuda"]);
+    // Only what the shipped job images already have.
+    expect(starter("training", "cuda")).toContain("from ncompute.training import run_round\n");
   });
 });

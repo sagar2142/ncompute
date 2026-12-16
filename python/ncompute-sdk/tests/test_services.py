@@ -6,8 +6,11 @@ local port to it, so these tests talk HTTP through the forward like a user would
 
 import io
 import json
+import os
 import socket
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -126,6 +129,44 @@ def test_the_launchers_are_shipped_with_the_package():
         assert len(source.encode()) < 64 * 1024, "sent with the job as its main.py"
 
 
+def test_the_notebook_replaces_a_home_it_cannot_write(tmp_path, monkeypatch):
+    # In the sandbox HOME is /nonexistent (the image's /etc/passwd) on a read-only root:
+    # creating it fails, which crashed every notebook start.
+    from ncompute import _serve_notebook as nb
+
+    blocker = tmp_path / "a-file"
+    blocker.write_text("not a directory")
+    kept = tmp_path / "chosen-runtime"
+    monkeypatch.setenv("HOME", str(blocker / "nonexistent"))
+    monkeypatch.setenv("JUPYTER_RUNTIME_DIR", str(kept))
+    monkeypatch.delenv("IPYTHONDIR", raising=False)
+    dirs = {
+        "HOME": str(tmp_path / "home"),
+        "JUPYTER_RUNTIME_DIR": str(tmp_path / "runtime"),
+        "IPYTHONDIR": str(tmp_path / "ipython"),
+    }
+    nb.prepare_dirs(dirs)
+    assert os.environ["HOME"] == dirs["HOME"] and os.path.isdir(dirs["HOME"])
+    assert os.environ["JUPYTER_RUNTIME_DIR"] == str(kept) and kept.is_dir()
+    assert os.environ["IPYTHONDIR"] == dirs["IPYTHONDIR"] and os.path.isdir(dirs["IPYTHONDIR"])
+
+
+def test_the_notebook_finds_jupyter_files_of_a_target_install(tmp_path, monkeypatch):
+    # pip --target puts the files that switch server extensions on (terminals) under
+    # etc/jupyter; without JUPYTER_CONFIG_PATH the terminal API answered 404.
+    from ncompute import _serve_notebook as nb
+
+    (tmp_path / "share" / "jupyter" / "lab").mkdir(parents=True)
+    (tmp_path / "etc" / "jupyter" / "jupyter_server_config.d").mkdir(parents=True)
+    monkeypatch.setenv("JUPYTER_CONFIG_PATH", "/already/there")
+    monkeypatch.delenv("JUPYTER_PATH", raising=False)
+    monkeypatch.delenv("JUPYTERLAB_DIR", raising=False)
+    nb.use_env_paths(str(tmp_path))
+    assert os.environ["JUPYTER_CONFIG_PATH"] == str(tmp_path / "etc" / "jupyter") + os.pathsep + "/already/there"
+    assert os.environ["JUPYTER_PATH"] == str(tmp_path / "share" / "jupyter")
+    assert os.environ["JUPYTERLAB_DIR"] == str(tmp_path / "share" / "jupyter" / "lab")
+
+
 def test_the_model_server_checks_generation_settings():
     from ncompute import _serve_model as sm
 
@@ -147,6 +188,111 @@ def test_the_model_server_checks_generation_settings():
         m.params(list(range(100)), {})
 
 
+class SlowModel:
+    """Stands in for torch and transformers: says "w0 w1 ..." until it is stopped."""
+
+    def __init__(self, monkeypatch):
+        import contextlib
+        import queue
+        import types
+
+        from ncompute import _serve_model as sm
+
+        class Streamer:
+            def __init__(self, tok, **_):
+                self.q = queue.Queue()
+
+            def put(self, text):
+                self.q.put(text)
+
+            def end(self):
+                self.q.put(None)
+
+            def __iter__(self):
+                return iter(self.q.get, None)
+
+        fake = types.SimpleNamespace(StoppingCriteria=object, StoppingCriteriaList=list, TextIteratorStreamer=Streamer)
+        monkeypatch.setitem(sys.modules, "transformers", fake)
+        self.made = []
+
+        def generate(input_ids, streamer, stopping_criteria, max_new_tokens, **_):
+            words = 0
+            while words < max_new_tokens and not stopping_criteria[0](None, None):
+                streamer.put(f"w{words} ")
+                words += 1
+                time.sleep(0.01)
+            self.made.append(words)
+            streamer.end()
+            return types.SimpleNamespace(shape=(1, input_ids.shape[1] + words))
+
+        m = object.__new__(sm.Model)
+        m.torch = types.SimpleNamespace(
+            inference_mode=contextlib.nullcontext, manual_seed=lambda _: None, ones_like=lambda x: x,
+            tensor=lambda ids, device: types.SimpleNamespace(shape=(1, len(ids[0]))))
+        m.tok = Tokenizer()
+        m.model = types.SimpleNamespace(generate=generate)
+        m.name, m.device, m.context, m.served, m.turns = "acme/slow", "cpu", 10_000, 0, sm.Turns()
+        self.server = sm.ThreadingHTTPServer(("127.0.0.1", 0), sm.handler(m))
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def ask(self, tokens):
+        """A streamed chat request on its own connection: the socket, and its lines."""
+        body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "stream": True, "max_tokens": tokens,
+                           "stream_options": {"include_usage": True}}).encode()
+        s = socket.create_connection(self.server.server_address, timeout=20)
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        return s, s.makefile("r", encoding="utf-8")
+
+
+class Tokenizer:
+    pad_token_id, eos_token_id, chat_template = 0, 0, None
+
+    def __call__(self, text, **_):
+        return {"input_ids": [1, 2, 3]}
+
+
+def until(lines, text):
+    seen = []
+    for line in lines:
+        seen.append(line.strip())
+        if text in line:
+            return seen
+    raise AssertionError(f"{text!r} did not come: {seen[-5:]}")
+
+
+def test_the_model_server_answers_in_turn_and_tells_who_waits(monkeypatch):
+    m = SlowModel(monkeypatch)
+    _, first = m.ask(60)
+    until(first, "w0")
+    _, second = m.ask(2)
+    until(second, ": waiting 1")
+    _, third = m.ask(3)
+    until(third, ": waiting 2")
+    rest = until(first, "[DONE]")
+    assert any('"completion_tokens": 60' in line for line in rest)
+    assert not any(line.startswith(": ") for line in rest), "nobody was ahead of the first"
+    until(second, "[DONE]")
+    until(third, ": waiting 1")  # moved up at once, when the first was done
+    until(third, "[DONE]")
+    assert m.made == [60, 2, 3], "in the order they came"
+
+
+def test_a_client_that_goes_away_gives_its_turn_to_the_next(monkeypatch):
+    m = SlowModel(monkeypatch)
+    # Like the agent's relay when Stop is pressed: the sending side closes, writes still succeed.
+    first, lines = m.ask(5000)
+    until(lines, "w0")
+    waits, waiting = m.ask(5000)
+    until(waiting, ": waiting 1")
+    waits.shutdown(socket.SHUT_WR)
+    _, last = m.ask(2)
+    until(last, ": waiting 2")
+    first.shutdown(socket.SHUT_WR)
+    until(last, "[DONE]")
+    assert len(m.made) == 2 and m.made[0] < 2000 and m.made[1] == 2, "the second never started"
+
+
 def test_model_downloads_stay_in_the_model_folder_and_keep_the_token_on_the_hub(monkeypatch):
     from ncompute import _fetch_model as fm
 
@@ -162,6 +308,31 @@ def test_model_downloads_stay_in_the_model_folder_and_keep_the_token_on_the_hub(
     req = seen["req"]
     assert req.unredirected_hdrs.get("Authorization") == "Bearer hf_secret"
     assert "Authorization" not in req.headers, "a redirect would carry it to another host"
+
+
+def test_model_downloads_report_progress_inside_a_large_file(monkeypatch, tmp_path):
+    from ncompute import _fetch_model as fm
+
+    MiB = 2**20
+    files = {"config.json": b"{}", "model.safetensors": b"w" * (8 * MiB)}
+    info = {"sha": "abc", "siblings": [{"rfilename": n, "size": len(b)} for n, b in files.items()]}
+
+    class Answer(io.BytesIO):
+        status = 200
+
+    monkeypatch.setattr(fm, "OUT", str(tmp_path))
+    monkeypatch.setattr(fm, "model_info", lambda url: info)
+    monkeypatch.setattr(fm, "get", lambda url, timeout=60, start=0: Answer(files[url.rsplit("/", 1)[1]]))
+    clock = iter(range(0, 10_000))  # one second passes between looks at the clock
+    monkeypatch.setattr(fm.time, "monotonic", lambda: next(clock))
+    said = []
+    monkeypatch.setattr(fm.ncompute, "progress", lambda f, step=None, message=None: said.append((round(f, 2), message)))
+    monkeypatch.setattr(fm.ncompute, "result", lambda v: None)
+    assert fm.main(["x/y"]) == 0
+    inside = [f for f, m in said if m.startswith("model.safetensors") and f < 1]
+    assert len(inside) >= 3 and inside == sorted(inside), said
+    assert said[-1] == (1.0, "model.safetensors (8 of 8 MiB)")
+    assert (tmp_path / "model.safetensors").stat().st_size == 8 * MiB
 
 
 def test_model_downloads_wait_for_the_network_but_not_for_a_missing_model(monkeypatch):
@@ -195,6 +366,16 @@ def test_model_downloads_wait_for_the_network_but_not_for_a_missing_model(monkey
     monkeypatch.setattr(fm.urllib.request, "urlopen", lambda req, timeout: (_ for _ in ()).throw(OSError("down")))
     with pytest.raises(SystemExit, match="could not reach"):
         fm.model_info("https://huggingface.co/api/models/x/y", attempts=3)
+
+
+def test_a_model_gets_the_memory_it_needs():
+    gib = 1024**3
+    assert cli.model_needs("Qwen/Qwen2.5-0.5B-Instruct", False) == (7 * gib // 2, None)
+    memory, vram = cli.model_needs("Qwen/Qwen2.5-1.5B-Instruct", True)
+    assert memory < 6 * gib and 3.1e9 < vram < 4 * gib, "the card must hold all of its files"
+    assert cli.model_needs("Qwen/Qwen2.5-1.5B-Instruct", False)[0] > 7 * gib
+    assert cli.model_needs("acme/unnamed", False, 3_000_000_000) == cli.model_needs("acme/x-1.5B", False)
+    assert cli.model_needs("acme/unnamed", False) == cli.model_needs("acme/x-600M", False)
 
 
 FETCH = """
@@ -240,6 +421,7 @@ def test_model_downloads_once_for_the_group_then_serves_an_openai_api(agent, mon
     assert serve["service"] == {"port": port, "share": "group"}
     assert serve["packages"]["manifest"].strip() == cli.MODEL_PACKAGES
     assert serve["image"] == cli.PYTORCH_CPU_IMAGE
+    assert serve["resources"]["memory_bytes"] == cli.model_needs("acme/tiny-chat", False)[0]
     assert body["steps"][1]["objects"] == [{"step": "download", "name": "model"}]
 
     # The second time, the group's copy is used: nothing is downloaded.
@@ -251,6 +433,16 @@ def test_model_downloads_once_for_the_group_then_serves_an_openai_api(agent, mon
     assert kind == "jobs"
     first_download = next(j for j in agent.jobs.values() if j["name"] == "Model download: acme/tiny-chat")
     assert spec["objects"] == [{"scope": first_download["id"], "name": "model"}]
+
+    # Memory and graphics memory as asked; `--gpu` alone takes what the model needs.
+    assert cli.main(["model", "acme/chat-1.5B", "--detach", "--gpu"]) == 0
+    serve = agent.requests[-1][1]["steps"][1]["spec"]
+    assert serve["image"] == cli.GPU_IMAGE
+    assert serve["resources"]["gpu"]["vram_bytes"] == cli.model_needs("acme/chat-1.5B", True)[1]
+    assert cli.main(["model", "acme/chat-1.5B", "--download", "--detach", "--gpu", "6 GiB", "--memory", "3 GiB"]) == 0
+    resources = agent.requests[-1][1]["steps"][1]["spec"]["resources"]
+    assert (resources["gpu"]["vram_bytes"], resources["memory_bytes"]) == (6 * 1024**3, 3 * 1024**3)
+    capsys.readouterr()
 
 
 def test_model_names_are_checked(agent, capsys):
