@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { BrandMark } from "../components/BrandMark";
 import { Icon } from "../components/icons";
 import { Button, cx, imageLabel, Notice, Progress } from "../components/ui";
 import { bytes } from "../lib/format";
@@ -29,10 +30,7 @@ export function Onboarding({ onDone, initial = "welcome", joinCode }: { onDone: 
     <div className="grid h-full grid-cols-1 overflow-hidden md:grid-cols-[minmax(240px,300px)_minmax(0,1fr)]">
       <aside className="hidden min-h-0 flex-col overflow-y-auto bg-side px-7 py-8 text-side-ink md:flex">
         <div className="flex items-center gap-2.5">
-          <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden>
-            <rect width="32" height="32" rx="7" fill="var(--accent)" />
-            <path d="M9 23V9l14 14V9" stroke="#fff" strokeWidth="3" fill="none" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
+          <BrandMark size={30} />
           <div className="text-[16px] font-semibold tracking-[-0.01em]">Ncompute</div>
         </div>
         <ol className="mt-12 flex flex-col gap-1">
@@ -106,7 +104,7 @@ function Heading({ kicker, title, children }: { kicker: string; title: string; c
 function Welcome({ next }: { next: () => void }) {
   const promises: { icon: ReactNode; title: string; body: string }[] = [
     { icon: <Icon.Box size={18} />, title: "Jobs run in a locked box", body: "A private engine keeps every job away from your files, your apps and your network." },
-    { icon: <Icon.Sliders size={18} />, title: "You set the limits", body: "Choose how many cores, how much memory and whether the graphics card is shared. Nothing runs on battery or when the laptop is hot." },
+    { icon: <Icon.Sliders size={18} />, title: "You set the limits", body: "Choose how many cores, how much memory and whether the graphics card is shared. Nothing runs while the laptop is hot, or on battery unless you allow it." },
     { icon: <Icon.Pause size={18} />, title: "Stop any time", body: "Pause sharing with one click, or close the app. Running jobs move to another computer in your group." },
   ];
   return (
@@ -282,6 +280,16 @@ function AccountStep({ back, joined, hosted, joinCode }: { back: () => void; joi
 
 export function ImageList({ images, flush }: { images: ImageView[]; flush?: boolean }) {
   const shown = images.filter((i) => i.state !== "not_needed");
+  // What the last press of Download came to, until the list tells it (the agent's answer is polled).
+  const [asked, setAsked] = useState<{ reference: string; error: string | null } | null>(null);
+  const download = async (reference: string) => {
+    setAsked({ reference, error: null });
+    try {
+      await api.getEnvironment(reference);
+    } catch (e) {
+      setAsked({ reference, error: e instanceof Error ? e.message : String(e) });
+    }
+  };
   return (
     <div className={cx("divide-y divide-line/40", !flush && "panel")}>
       {shown.map((i) => {
@@ -313,6 +321,10 @@ export function ImageList({ images, flush }: { images: ImageView[]; flush?: bool
           default:
             detail = "";
         }
+        // No computer of the group sends it (or that failed): its owner can get it from the release page.
+        const stuck = i.state === "waiting" || i.state === "failed";
+        const mine = asked?.reference === i.reference ? asked : null;
+        if (stuck && mine?.error) detail = <span className="text-critical">{mine.error}</span>;
         return (
           <div key={i.reference} className="flex items-center gap-4 px-5 py-3">
             <span className={cx("flex size-9 shrink-0 items-center justify-center rounded-[6px]", i.state === "ready" ? "bg-ok-soft text-ok" : "bg-surface-2 text-ink-2")}>
@@ -324,9 +336,14 @@ export function ImageList({ images, flush }: { images: ImageView[]; flush?: bool
                   {l.name} <span className="font-normal text-ink-3">· {l.detail}</span>
                 </span>
               </div>
-              <div className="mt-0.5 truncate text-xs text-ink-2">{detail}</div>
+              <div className="mt-0.5 text-xs text-ink-2">{detail}</div>
               {bar && <div className="mt-2">{bar}</div>}
             </div>
+            {stuck && i.download && (
+              <Button onClick={() => void download(i.reference)} title="Download it from the Ncompute release page">
+                <Icon.Download size={15} /> Download ({bytes(i.size)})
+              </Button>
+            )}
           </div>
         );
       })}

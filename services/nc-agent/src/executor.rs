@@ -22,7 +22,7 @@ use nc_api::control::{
 };
 use nc_cas::files::{DirExt, open_root};
 use nc_core::health::Severity;
-use nc_core::job::{JobSpec, NODE_IMAGE, PYTORCH_CUDA_IMAGE};
+use nc_core::job::{JobSpec, PYTORCH_CUDA_IMAGE, STANDARD_IMAGES};
 use nc_core::{Epoch, JobId};
 use nc_executor::{EngineInfo, Sandbox, SandboxSpec, TaskEvent, WorkloadEvent};
 use nc_resources::CapacityInputs;
@@ -43,15 +43,6 @@ const HOLD_LIMIT: Duration = Duration::from_secs(240);
 /// Keep retrying a command acknowledgement this long (control-plane outage or restart).
 const ACK_RETRY_FOR: Duration = Duration::from_secs(300);
 const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(180);
-/// Images probed at startup for the "cached images" heartbeat field.
-const STANDARD_IMAGES: &[&str] = &[
-    "ncompute/worker-python:3.12-cpu",
-    "ncompute/worker-pytorch:2.5-cpu",
-    NODE_IMAGE,
-    "ncompute/worker-pytorch:2.5-cu121",
-    PYTORCH_CUDA_IMAGE,
-    nc_executor::EGRESS_IMAGE,
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StopReason {
@@ -116,6 +107,17 @@ struct Task {
     /// its files (its exit then counts as a success).
     service_port: Option<u16>,
     stopping: bool,
+    /// A training that takes helpers: the port it listens on for them.
+    team_port: Option<u16>,
+}
+
+impl Task {
+    /// The host did not take this renewal: what it carried goes with the next one. (If only its
+    /// answer was lost, some log lines appear twice; a metric's step is stored once.)
+    fn unsent(&mut self, r: RenewRequest) {
+        put_back(&mut self.pending_logs, r.log_lines, MAX_PENDING_LOGS);
+        put_back(&mut self.pending_metrics, r.metrics, MAX_PENDING_METRICS);
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -183,12 +185,6 @@ impl Executor {
                 return;
             }
         };
-        let mut known = HashSet::new();
-        for img in STANDARD_IMAGES {
-            if s.has_image(img).await {
-                known.insert((*img).to_string());
-            }
-        }
         // Crash recovery: after a restart we cannot prove any old lease is still ours,
         // so every container we previously created is removed. Their jobs are re-placed
         // after lease expiry (from their latest checkpoint); nothing from them commits.
@@ -211,11 +207,25 @@ impl Executor {
             clear_dir(&self.work_root);
         }
         let _ = std::fs::create_dir_all(&self.work_root);
-        tracing::info!(version = ?info.version, os = ?info.os_type, gpu_capable = info.gpu_capable, images = known.len(), "sandbox engine ready");
-        self.known_images.lock().extend(known);
+        *self.sandbox.write() = Some(s);
+        self.look_for_images().await;
+        tracing::info!(version = ?info.version, os = ?info.os_type, gpu_capable = info.gpu_capable, images = self.known_images.lock().len(), "sandbox engine ready");
         *self.engine.write() = Some(info);
         *self.unavailable_reason.write() = None;
-        *self.sandbox.write() = Some(s);
+    }
+
+    /// Which job environments the engine holds, for the host: it gives a job only to a computer
+    /// that has the job's environment.
+    pub async fn look_for_images(&self) {
+        let Some(s) = self.sandbox() else { return };
+        match s.images_named(STANDARD_IMAGES).await {
+            Ok(found) => {
+                let mut known = self.known_images.lock();
+                known.retain(|i| !i.starts_with(STANDARD_IMAGES));
+                known.extend(found);
+            }
+            Err(e) => tracing::debug!(error = %e, "could not list the engine's images"),
+        }
     }
 
     /// The engine is gone (or not there yet): reject work, with this reason.
@@ -835,6 +845,7 @@ async fn run(
             fail_cmd: prepared_cmd,
             service_port: spec.service.map(|svc| svc.port),
             stopping: false,
+            team_port: spec.team.filter(|t| t.helps.is_none()).map(|t| t.port),
         },
     );
     s.executor.starting.lock().remove(&job);
@@ -992,16 +1003,9 @@ async fn execute(
         let ttl = Duration::from_millis(lease.lease_ttl_ms);
         *deadline.lock() = Instant::now() + ttl.saturating_sub(LEASE_MARGIN);
         write_lease_file(ws, *deadline.lock(), epoch);
-        renewal = Some(AbortOnDropHandle::new(spawn_renewals(
-            s,
-            http,
-            job,
-            epoch,
-            ws,
-            stop.clone(),
-            deadline.clone(),
-            ttl,
-        )));
+        renewal = Some(Renewals::start(&stop, |ending| {
+            spawn_renewals(s, http, job, epoch, ws, ending, deadline.clone(), ttl)
+        }));
     } else {
         write_lease_file(ws, *deadline.lock(), epoch);
     }
@@ -1057,6 +1061,10 @@ async fn execute(
     if spec.project.is_some() {
         prepend_path(&mut env, "PYTHONPATH", "/nc/in/project");
     }
+    if spec.team.as_ref().is_some_and(|t| t.helps.is_some()) {
+        // The training says who works with it.
+        env.insert("NC_DEVICE_NAME".into(), s.config.device_name.clone());
+    }
     if let Some(src) = &restore {
         let t = Instant::now();
         let st = tokio::select! {
@@ -1105,6 +1113,12 @@ async fn execute(
             ));
         }
     } else if !sandbox.has_image(&spec.image).await {
+        if spec.image.starts_with(STANDARD_IMAGES) {
+            return Err(format!(
+                "This computer does not have the {} environment.",
+                spec.image
+            ));
+        }
         tracing::info!(image = %spec.image, "pulling allow-listed image");
         tokio::select! {
             _ = stop.cancelled() => return Err("stopped while pulling image".into()),
@@ -1391,17 +1405,11 @@ async fn execute(
     }
 
     // 6. Lease renewals + local-deadline watchdog.
-    let _renewal = renewal.unwrap_or_else(|| {
-        AbortOnDropHandle::new(spawn_renewals(
-            s,
-            http,
-            job,
-            epoch,
-            ws,
-            stop.clone(),
-            deadline.clone(),
-            Duration::from_secs(6),
-        ))
+    let renewal = renewal.unwrap_or_else(|| {
+        Renewals::start(&stop, |ending| {
+            let ttl = Duration::from_secs(6);
+            spawn_renewals(s, http, job, epoch, ws, ending, deadline.clone(), ttl)
+        })
     });
     // 7. Periodic checkpoints.
     let periodic = spec.checkpoint.interval_seconds.filter(|_| spec.checkpoint.adapter.is_migratable()).map(|secs| {
@@ -1415,6 +1423,16 @@ async fn execute(
                 }
             }
         })
+    });
+
+    // A helper: connected to its training for as long as it runs.
+    let _link = spec.team.filter(|t| t.helps.is_some()).map(|team| {
+        AbortOnDropHandle::new(tokio::spawn(crate::teams::link(
+            s.clone(),
+            job,
+            cid.clone(),
+            team.port,
+        )))
     });
 
     // 8. Run until exit or stop.
@@ -1472,6 +1490,8 @@ async fn execute(
     } else {
         Default::default()
     };
+    // Nothing more is recorded: what the last renewal carried is with the host or waits here.
+    renewal.finish().await;
     let (pending, metrics): (Vec<String>, Vec<MetricPoint>) = s
         .executor
         .tasks
@@ -1479,7 +1499,7 @@ async fn execute(
         .get_mut(&job)
         .map(|t| {
             (
-                t.pending_logs.drain(..).collect(),
+                newest_lines(&mut t.pending_logs),
                 t.pending_metrics.drain(..).collect(),
             )
         })
@@ -1489,7 +1509,7 @@ async fn execute(
         oom_killed: exit.oom_killed,
         error: exit.error,
         result,
-        log_lines: pending.into_iter().rev().take(100).rev().collect(),
+        log_lines: pending,
         duration_ms: t_launch.elapsed().as_millis() as u64,
         outputs,
         output_warning,
@@ -1524,19 +1544,73 @@ fn stop_service(s: &Shared, job: JobId) {
     });
 }
 
-/// The container and port of a service job this device runs, if it serves one.
+/// The container and port of a job this device runs that others connect to: a service, or a
+/// training that takes helpers.
 pub fn service_target(s: &Shared, job: JobId) -> Option<(String, u16)> {
     let tasks = s.executor.tasks.lock();
     let t = tasks.get(&job)?;
     if t.stopping || t.stop_reason.is_some() || t.held {
         return None;
     }
-    Some((t.container_id.clone()?, t.service_port?))
+    Some((t.container_id.clone()?, t.service_port.or(t.team_port)?))
+}
+
+/// Whether the job is a training that takes helpers.
+pub fn is_team(s: &Shared, job: JobId) -> bool {
+    let tasks = s.executor.tasks.lock();
+    tasks.get(&job).is_some_and(|t| t.team_port.is_some())
+}
+
+/// Log lines kept for the next renewal, and the most one sends (the host keeps the last 100).
+const MAX_PENDING_LOGS: usize = 500;
+const LOGS_PER_RENEWAL: usize = 100;
+
+/// Take the waiting log lines; of more than one renewal sends, the newest.
+fn newest_lines(pending: &mut VecDeque<String>) -> Vec<String> {
+    let old = pending.len().saturating_sub(LOGS_PER_RENEWAL);
+    pending.drain(..).skip(old).collect()
+}
+
+/// Put back, in front, what a renewal could not deliver; of more than `max`, the newest stay.
+fn put_back<T>(pending: &mut VecDeque<T>, unsent: Vec<T>, max: usize) {
+    for item in unsent.into_iter().rev() {
+        if pending.len() >= max {
+            break;
+        }
+        pending.push_front(item);
+    }
 }
 
 /// Metrics kept for the next renewal, and the most one renewal sends.
 const MAX_PENDING_METRICS: usize = 5_000;
 const METRICS_PER_RENEWAL: usize = 1_000;
+
+/// The lease renewals of one execution. Dropped, they end at once.
+struct Renewals {
+    ending: CancellationToken,
+    task: AbortOnDropHandle<()>,
+}
+
+impl Renewals {
+    /// `spawn` gets the token that ends the loop between two renewals.
+    fn start(
+        stop: &CancellationToken,
+        spawn: impl FnOnce(CancellationToken) -> tokio::task::JoinHandle<()>,
+    ) -> Self {
+        let ending = stop.child_token();
+        Self {
+            task: AbortOnDropHandle::new(spawn(ending.clone())),
+            ending,
+        }
+    }
+
+    /// Stop renewing, but let a renewal on its way arrive (its request has a time limit): cut
+    /// off, the log lines and metrics it carries would be lost with it.
+    async fn finish(self) {
+        self.ending.cancel();
+        let _ = self.task.await;
+    }
+}
 
 /// How soon a failed lease renewal is tried again.
 const RENEW_RETRY: Duration = Duration::from_secs(1);
@@ -1593,7 +1667,7 @@ fn spawn_renewals(
                         let n = task.pending_metrics.len().min(METRICS_PER_RENEWAL);
                         (
                             task.progress.clone(),
-                            task.pending_logs.drain(..).take(100).collect::<Vec<_>>(),
+                            newest_lines(&mut task.pending_logs),
                             task.pending_metrics.drain(..n).collect::<Vec<_>>(),
                             task.preparing.clone(),
                         )
@@ -1601,17 +1675,18 @@ fn spawn_renewals(
                     None => break,
                 }
             };
+            let request = RenewRequest {
+                progress,
+                log_lines: logs,
+                metrics,
+                preparing,
+            };
             let sent = Instant::now();
             match post_json::<_, RenewResponse>(
                 &s,
                 &http,
                 &format!("/v1/executions/{job}/{}/renew", epoch.0),
-                &RenewRequest {
-                    progress,
-                    log_lines: logs,
-                    metrics,
-                    preparing,
-                },
+                &request,
             )
             .await
             {
@@ -1637,6 +1712,9 @@ fn spawn_renewals(
                 Err(e) => {
                     failing = true;
                     tracing::debug!(%job, error = %e, "lease renewal failed; retrying");
+                    if let Some(task) = s.executor.tasks.lock().get_mut(&job) {
+                        task.unsent(request);
+                    }
                 }
             }
         }
@@ -1729,7 +1807,7 @@ fn record(s: &Shared, job: JobId, epoch: Epoch, ev: TaskEvent) {
         };
         if let Some(l) = line {
             t.pending_logs.push_back(l);
-            while t.pending_logs.len() > 500 {
+            while t.pending_logs.len() > MAX_PENDING_LOGS {
                 t.pending_logs.pop_front();
             }
         }
@@ -2452,6 +2530,55 @@ mod tests {
             "Copying packages: 55 MB of 222 MB (24%)"
         );
         assert_eq!(copying("empty", (0, 0)), "Copying empty: 0 MB of 0 MB (0%)");
+    }
+
+    /// A host that restarts (an update, its computer asleep) leaves no hole in a job's log and
+    /// charts: what a failed renewal carried is sent again, in order, the newest first to stay.
+    #[test]
+    fn what_a_failed_renewal_carried_is_kept() {
+        let line = |i: usize| i.to_string();
+        let mut logs: VecDeque<String> = (0..130).map(line).collect();
+        let sent = newest_lines(&mut logs);
+        assert_eq!(sent.len(), LOGS_PER_RENEWAL);
+        assert_eq!((sent[0].as_str(), sent[99].as_str()), ("30", "129"));
+        assert!(logs.is_empty());
+
+        logs.extend((130..133).map(line));
+        put_back(&mut logs, sent, MAX_PENDING_LOGS);
+        assert!(
+            logs.iter()
+                .eq((30..133).map(line).collect::<Vec<_>>().iter())
+        );
+
+        let mut few: VecDeque<u32> = (5..9).collect();
+        put_back(&mut few, (0..5).collect(), 6);
+        assert_eq!(few, [3, 4, 5, 6, 7, 8]);
+    }
+
+    /// A job that ends while a renewal is on its way keeps the last points of its charts.
+    #[tokio::test]
+    async fn a_renewal_on_its_way_arrives_before_the_job_reports_its_end() {
+        let arrived = Arc::new(Mutex::new(Vec::new()));
+        let on_its_way = Arc::new(tokio::sync::Notify::new());
+        let stop = CancellationToken::new();
+        let renewals = Renewals::start(&stop, |ending| {
+            let (arrived, on_its_way) = (arrived.clone(), on_its_way.clone());
+            tokio::spawn(async move {
+                for n in 0.. {
+                    if ending.is_cancelled() {
+                        break;
+                    }
+                    // The request: what it carries is in nobody's queue meanwhile.
+                    on_its_way.notify_one();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    arrived.lock().push(n);
+                }
+            })
+        });
+        on_its_way.notified().await;
+        renewals.finish().await;
+        assert_eq!(*arrived.lock(), [0], "the one on its way, and no other");
+        assert!(!stop.is_cancelled(), "the job itself was not stopped");
     }
 
     /// A grant seen by two polls before its admission finished starts once: the second poll

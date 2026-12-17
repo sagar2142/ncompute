@@ -34,7 +34,7 @@ async function share(api, enabled) {
 }
 const trainSpec = (name, interval) =>
   spec(name, script, {
-    image: "ncompute/worker-pytorch:2.5-cpu",
+    image: "ncompute/worker-pytorch:2.14.1-cpu",
     env: { TRAIN_STEP_SLEEP_S: "0.25" },
     resources: { cpu_millicores: 1000, memory_bytes: 1024 * 2 ** 20, storage_bytes: 0, gpu: null },
     checkpoint: { adapter: "pytorch", interval_seconds: interval, replicas: 2 },

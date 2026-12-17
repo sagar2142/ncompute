@@ -10,11 +10,14 @@ fn file_error(error: impl std::fmt::Display) -> UiError {
 }
 
 #[tauri::command]
-pub async fn import_cuda_runtime(app: AppHandle, http: State<'_, Http>) -> Result<bool, UiError> {
+pub async fn import_environment(app: AppHandle, http: State<'_, Http>) -> Result<bool, UiError> {
     let Some(archive) = app
         .dialog()
         .file()
-        .add_filter("Ncompute runtime archive or first part", &["tar", "001"])
+        .add_filter(
+            "Ncompute job environment or its first part",
+            &["tar", "001"],
+        )
         .blocking_pick_file()
     else {
         return Ok(false);
@@ -23,7 +26,7 @@ pub async fn import_cuda_runtime(app: AppHandle, http: State<'_, Http>) -> Resul
     agent_request(
         http,
         "POST".into(),
-        "/v1/images/import-cuda".into(),
+        "/v1/images/import".into(),
         Some(serde_json::json!({ "path": path })),
     )
     .await?;

@@ -9,6 +9,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -96,5 +99,7 @@ jobs:
       - run: pip install -e "python/ncompute-sdk[test]"
       - name: Install PyTorch CPU for training tests
         run: pip install "torch==2.14.1+cpu" --index-url https://download.pytorch.org/whl/cpu
+      - name: The packages AI jobs get (MODEL_PACKAGES)
+        run: pip install "$(sed -n 's/^MODEL_PACKAGES = "\(.*\)"$/\1/p' python/ncompute-sdk/src/ncompute/cli.py)"
       - run: pytest python/ncompute-sdk -q
       - run: pytest deploy/docker/egress-proxy -q

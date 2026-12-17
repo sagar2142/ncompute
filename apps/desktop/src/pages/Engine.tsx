@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Icon } from "../components/icons";
 import { Button, Card, Columns, KV, Meter, Modal, Notice, Page, Stack } from "../components/ui";
-import { AgentError, api, isDesktop, PYTORCH_CUDA_IMAGE } from "../lib/api";
+import { AgentError, api, isDesktop } from "../lib/api";
 import { bytes } from "../lib/format";
 import { usePoll } from "../lib/store";
 import { EngineChecklist, ImageList } from "./Onboarding";
@@ -14,7 +14,7 @@ export function Engine() {
   const [msg, setMsg] = useState<{ tone: "info" | "error"; text: string } | null>(null);
   const [importing, setImporting] = useState(false);
   const managed = e?.kind === "ncompute";
-  const cuda = e?.images.find(image => image.reference === PYTORCH_CUDA_IMAGE);
+  const missing = e?.images.some((i) => i.state === "waiting" || i.state === "failed");
 
   const run = async (f: () => Promise<unknown>, ok: string) => {
     setMsg(null);
@@ -24,6 +24,21 @@ export function Engine() {
       await engine.refresh();
     } catch (err) {
       setMsg({ tone: "error", text: err instanceof AgentError ? err.message : String(err) });
+    }
+  };
+
+  const importFile = async () => {
+    setImporting(true);
+    setMsg(null);
+    try {
+      if (await api.importEnvironment()) {
+        setMsg({ tone: "info", text: "The engine is checking the file and installing the job environment." });
+        await engine.refresh();
+      }
+    } catch (err) {
+      setMsg({ tone: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -49,17 +64,15 @@ export function Engine() {
       <Columns>
         <Stack>
           <EngineChecklist engine={e} />
-          <Card title="Job environments" aside={isDesktop && cuda && cuda.state !== "ready" ? <Button disabled={importing || !e?.available || cuda.state === "loading"} onClick={async () => {
-            setImporting(true); setMsg(null);
-            try {
-              if (await api.importCuda()) {
-                setMsg({ tone: "info", text: "The engine is verifying and importing the PyTorch archive." });
-                await engine.refresh();
-              }
-            } catch (error) {
-              setMsg({ tone: "error", text: error instanceof Error ? error.message : String(error) });
-            } finally { setImporting(false); }
-          }} title="Select the .tar file or the .tar.001 part">Import PyTorch archive</Button> : undefined} pad={!(e && e.images.length > 0)}>
+          <Card
+            title="Job environments"
+            aside={isDesktop && missing && (
+              <Button disabled={importing || !e?.available} onClick={importFile} title="A .tar or .tar.001 file from the Ncompute release page">
+                Import from a file
+              </Button>
+            )}
+            pad={!(e && e.images.length > 0)}
+          >
             {e && e.images.length > 0 ? (
               <ImageList images={e.images} flush />
             ) : (
@@ -94,7 +107,7 @@ export function Engine() {
                 Only this app's agent can command the engine: mutual TLS with keys made fresh at every start.
               </Point>
               <Point icon={<Icon.Box size={15} />} title="Verified software">
-                Job environments come from your group's computers and are checked against fingerprints built into this app.
+                Job environments come with the app, from your group's computers or from the Ncompute release page, and are checked against fingerprints built into this app.
               </Point>
             </ul>
           </Card>

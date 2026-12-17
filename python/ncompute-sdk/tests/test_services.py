@@ -4,6 +4,9 @@ The fake agent runs a service as a real process on this computer's loopback and 
 local port to it, so these tests talk HTTP through the forward like a user would.
 """
 
+import errno
+import hashlib
+import http.client
 import io
 import json
 import os
@@ -188,6 +191,26 @@ def test_the_model_server_checks_generation_settings():
         m.params(list(range(100)), {})
 
 
+def test_the_model_server_gives_a_chat_to_the_model_as_numbers():
+    """Newer tokenizers answer with a mapping (not a dict) unless told otherwise."""
+    from collections import UserDict
+
+    from ncompute import _serve_model as sm
+
+    class Tok:
+        chat_template = "yes"
+
+        def apply_chat_template(self, messages, add_generation_prompt, tokenize, return_dict=True):
+            assert add_generation_prompt and tokenize
+            self.read = messages
+            return UserDict(input_ids=[1, 2], attention_mask=[1, 1]) if return_dict else [1, 2]
+
+    m = object.__new__(sm.Model)
+    m.tok = Tok()
+    assert m.encode_chat([{"role": "developer", "content": [{"type": "text", "text": "Be kind."}]}]) == [1, 2]
+    assert m.tok.read == [{"role": "system", "content": "Be kind."}]
+
+
 class SlowModel:
     """Stands in for torch and transformers: says "w0 w1 ..." until it is stopped."""
 
@@ -241,7 +264,7 @@ class SlowModel:
         body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "stream": True, "max_tokens": tokens,
                            "stream_options": {"include_usage": True}}).encode()
         s = socket.create_connection(self.server.server_address, timeout=20)
-        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
         return s, s.makefile("r", encoding="utf-8")
 
 
@@ -259,6 +282,34 @@ def until(lines, text):
         if text in line:
             return seen
     raise AssertionError(f"{text!r} did not come: {seen[-5:]}")
+
+
+def test_websites_cannot_use_the_model(monkeypatch):
+    m = SlowModel(monkeypatch)
+    port = m.server.server_address[1]
+
+    def ask(method="POST", **headers):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+        body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1})
+        c.request(method, "/v1/chat/completions" if method == "POST" else "/v1/models",
+                  body if method == "POST" else None, headers)
+        r = c.getresponse()
+        r.read()
+        c.close()
+        return r.status
+
+    for host in (f"127.0.0.1:{port}", f"localhost:{port}", "localhost", "nb.localhost:1", f"[::1]:{port}",
+                 "host.docker.internal:8000"):
+        assert ask(Host=host) == 200, host
+    for origin in ("http://localhost:3000", "http://127.0.0.1:5173", "app://notes", "vscode-webview://x"):
+        assert ask(Origin=origin) == 200, origin
+    made = len(m.made)
+    for host in ("evil.example", f"evil.example:{port}", "127.0.0.1.evil.example", "localhost.evil.example", "[x"):
+        assert ask(Host=host) == 403, host
+        assert ask("GET", Host=host) == 403, host
+    for origin in ("https://evil.example", "http://localhost.evil.example:80", "null", "http://[x"):
+        assert ask(Origin=origin) == 403, origin
+    assert len(m.made) == made, "refused before anything was generated"
 
 
 def test_the_model_server_answers_in_turn_and_tells_who_waits(monkeypatch):
@@ -333,6 +384,93 @@ def test_model_downloads_report_progress_inside_a_large_file(monkeypatch, tmp_pa
     assert len(inside) >= 3 and inside == sorted(inside), said
     assert said[-1] == (1.0, "model.safetensors (8 of 8 MiB)")
     assert (tmp_path / "model.safetensors").stat().st_size == 8 * MiB
+
+
+def test_a_models_own_programs_are_not_downloaded(monkeypatch, tmp_path):
+    from ncompute import _fetch_model as fm
+
+    names = ["config.json", "modeling_evil.py", "sub/x.PY", "run.sh", "lib.so", "weights.bin", "m.safetensors", "py.txt"]
+    info = {"sha": "abc", "siblings": [{"rfilename": n, "size": 2} for n in names]}
+
+    class Answer(io.BytesIO):
+        status = 200
+
+    monkeypatch.setattr(fm, "OUT", str(tmp_path))
+    monkeypatch.setattr(fm, "model_info", lambda url: info)
+    monkeypatch.setattr(fm, "get", lambda url, timeout=60, start=0: Answer(b"{}"))
+    monkeypatch.setattr(fm.ncompute, "progress", lambda *a, **k: None)
+    monkeypatch.setattr(fm.ncompute, "result", lambda v: None)
+    assert fm.main(["x/y"]) == 0
+    assert sorted(p.name for p in tmp_path.rglob("*")) == ["config.json", "m.safetensors", "ncompute-model.json", "py.txt"]
+
+
+class Hub:
+    """Answers downloads of one file: each entry is an error to raise, or how many bytes to send
+    (from where the download asks to continue) before the connection ends."""
+
+    def __init__(self, monkeypatch, body: bytes, answers):
+        from ncompute import _fetch_model as fm
+
+        self.body, self.answers, self.starts, self.waits = body, iter(answers), [], []
+        monkeypatch.setattr(fm, "get", self.get)
+        monkeypatch.setattr(fm.time, "sleep", self.waits.append)
+
+    def get(self, url, timeout=60, start=0):
+        self.starts.append(start)
+        a = next(self.answers)
+        if isinstance(a, Exception):
+            raise a
+        r = io.BytesIO(self.body[start:start + a])
+        r.status = 206 if start else 200
+        return r
+
+
+def http_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://huggingface.co/f", code, "Bad Gateway", None, None)
+
+
+def test_a_download_waits_out_a_server_that_is_out_of_order(monkeypatch, tmp_path):
+    from ncompute import _fetch_model as fm
+
+    body = os.urandom(1000)
+    sha = hashlib.sha256(body).hexdigest()
+    dest = str(tmp_path / "model.safetensors")
+    # 2026-12-16: 99% was here, then the hub answered 502 for five minutes.
+    hub = Hub(monkeypatch, body, [990, *[http_error(502)] * 10, http.client.IncompleteRead(b""), 10])
+    assert fm.fetch("https://huggingface.co/f", dest, 1000, sha) == 1000
+    assert open(dest, "rb").read() == body
+    assert hub.starts == [0] + [990] * 12, "continued, not started over"
+    assert 300 < sum(hub.waits) and max(hub.waits) <= 60
+
+    # Losing the connection again and again is fine as long as something arrives each time.
+    hub = Hub(monkeypatch, body, [40] * 25)
+    assert fm.fetch("https://huggingface.co/f", dest, 1000, sha) == 1000
+
+    # It does end, with the reason.
+    hub = Hub(monkeypatch, body, [http_error(502)] * 100)
+    with pytest.raises(SystemExit, match="502"):
+        fm.fetch("https://huggingface.co/f", dest, 1000, sha)
+    assert len(hub.starts) == fm.TRIES and 500 < sum(hub.waits) < 900
+
+
+def test_a_download_that_cannot_work_ends_at_once(monkeypatch, tmp_path):
+    from ncompute import _fetch_model as fm
+
+    body = os.urandom(1000)
+    dest = str(tmp_path / "model.safetensors")
+    for error in (http_error(404), http_error(403), OSError(errno.ENOSPC, "No space left on device")):
+        hub = Hub(monkeypatch, body, [100, error])
+        with pytest.raises(SystemExit, match="could not download"):
+            fm.fetch("https://huggingface.co/f", dest, 1000, None)
+        assert hub.starts == [0, 100]
+        os.remove(dest + ".part")
+
+    # Wrong content, or more than announced, is fetched anew but not for ever.
+    for size, sha in ((1000, "0" * 64), (900, None)):
+        hub = Hub(monkeypatch, body, [1000] * 100)
+        with pytest.raises(SystemExit, match="checksum mismatch|got 1000 bytes"):
+            fm.fetch("https://huggingface.co/f", dest, size, sha)
+        assert hub.starts == [0, 0, 0]
 
 
 def test_model_downloads_wait_for_the_network_but_not_for_a_missing_model(monkeypatch):

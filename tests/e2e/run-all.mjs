@@ -51,6 +51,9 @@ const SCENARIOS = [
   { file: "27-health-stop-comes-back.mjs" },
   { file: "28-training-rounds.mjs", needs: () => process.env.NC_E2E_GPU === "1" || "set NC_E2E_GPU=1 (needs an NVIDIA GPU and the CUDA image)" },
   { file: "29-images-from-a-peer.mjs", needs: () => (process.platform === "win32" && existsSync(ENGINE)) || "needs Windows and the app's engine (scripts/build-engine.ps1)" },
+  { file: "30-images-from-the-release-page.mjs", needs: () => (process.platform === "win32" && existsSync(ENGINE)) || "needs Windows and the app's engine (scripts/build-engine.ps1)" },
+  { file: "31-teach-a-model.mjs", timeoutS: 2400 },
+  { file: "32-teach-on-two-computers.mjs", timeoutS: 2400, needs: () => !B_REMOTE || "needs B's local API (B is another computer; see the two-device runbook)" },
 ];
 const FAILURE = /MISMATCH|unexpected outcome|did not resume|dead device was re-granted|NOT VERIFIED|NOT EXERCISED|NOT automatic|^FAILED/m;
 

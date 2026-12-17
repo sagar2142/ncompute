@@ -1,5 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBundleCommand": "powershell -NoProfile -ExecutionPolicy Bypass -File ../../scripts/blank-user-name.ps1 ../../target/release/nc-desktop.exe"
+  },
   "bundle": {
     "targets": [
       "nsis"
@@ -20,6 +23,9 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "sidebarImage": "nsis/sidebar.bmp",
         "installerHooks": "nsis/hooks.nsh",
         "displayLanguageSelector": false
       }

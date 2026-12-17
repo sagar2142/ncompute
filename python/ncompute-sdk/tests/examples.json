@@ -1,0 +1,48 @@
+[
+  {"why": "questions and answers, one JSON object per line", "file": "a.jsonl",
+   "text": "{\"question\": \"Open?\", \"answer\": \"At 8.\"}\n\n{\"Prompt\": \" Hi \", \"completion\": \"Hello\\nthere\"}\r\n{broken\n{\"question\": \"no answer\"}\n",
+   "examples": [
+     {"messages": [{"role": "user", "content": "Open?"}, {"role": "assistant", "content": "At 8."}]},
+     {"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello\nthere"}]}],
+   "problems": ["a.jsonl, line 4: not valid JSON", "a.jsonl, line 5: no question and answer in it"]},
+  {"why": "conversations as chat tools write them", "file": "chat.jsonl",
+   "text": "{\"messages\": [{\"role\": \"system\", \"content\": \"Be brief.\"}, {\"role\": \"user\", \"content\": \"1+1?\"}, {\"role\": \"assistant\", \"content\": \"2\"}]}\n{\"conversations\": [{\"from\": \"human\", \"value\": \"Hey\"}, {\"from\": \"gpt\", \"value\": \"Hi\"}]}\n{\"messages\": [{\"role\": \"assistant\", \"content\": \"first\"}, {\"role\": \"user\", \"content\": \"then\"}]}\n{\"messages\": [{\"role\": \"tool\", \"content\": \"x\"}]}\n",
+   "examples": [
+     {"messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "1+1?"}, {"role": "assistant", "content": "2"}]},
+     {"messages": [{"role": "user", "content": "Hey"}, {"role": "assistant", "content": "Hi"}]}],
+   "problems": ["chat.jsonl, line 3: no question and answer in it", "chat.jsonl, line 4: no question and answer in it"]},
+  {"why": "a list in a JSON file, with instruction and input", "file": "alpaca.json",
+   "text": "[{\"instruction\": \"Translate.\", \"input\": \"Haus\", \"output\": \"house\"}, {\"instruction\": \"Say hi.\", \"input\": \"\", \"output\": \"Hi.\", \"system\": \"Polite.\"}, {\"text\": \" Once upon a time. \"}, 7, null]",
+   "examples": [
+     {"messages": [{"role": "user", "content": "Translate.\n\nHaus"}, {"role": "assistant", "content": "house"}]},
+     {"messages": [{"role": "system", "content": "Polite."}, {"role": "user", "content": "Say hi."}, {"role": "assistant", "content": "Hi."}]},
+     {"text": "Once upon a time."}],
+   "problems": ["alpaca.json, example 4: no question and answer in it", "alpaca.json, example 5: no question and answer in it"]},
+  {"why": "the list inside an object", "file": "wrapped.json",
+   "text": "{\"version\": 1, \"tags\": [\"x\"], \"data\": [{\"q\": \"A?\", \"a\": \"B\"}]}",
+   "examples": [{"messages": [{"role": "user", "content": "A?"}, {"role": "assistant", "content": "B"}]}], "problems": []},
+  {"why": "one conversation in a JSON file", "file": "one.json",
+   "text": "{\"messages\": [{\"role\": \"user\", \"content\": \"A?\"}, {\"role\": \"assistant\", \"content\": \"B\"}]}",
+   "examples": [{"messages": [{"role": "user", "content": "A?"}, {"role": "assistant", "content": "B"}]}], "problems": []},
+  {"why": "not JSON at all", "file": "bad.json", "text": "hello", "examples": [], "problems": ["bad.json: not valid JSON"]},
+  {"why": "a table with quoted fields, an empty line and a short row", "file": "t.csv",
+   "text": "\ufeffQuestion,Notes,Answer\r\n\"Say \"\"hi\"\", please\",x,\"Hi,\nyou\"\r\n\r\nHow many?,,42\r\nNo answer\r\n",
+   "examples": [
+     {"messages": [{"role": "user", "content": "Say \"hi\", please"}, {"role": "assistant", "content": "Hi,\nyou"}]},
+     {"messages": [{"role": "user", "content": "How many?"}, {"role": "assistant", "content": "42"}]}],
+   "problems": ["t.csv, row 4: no question and answer in it"]},
+  {"why": "two columns with names of their own", "file": "frage.CSV",
+   "text": "Frage,Antwort\nWann?,Um acht.\n",
+   "examples": [{"messages": [{"role": "user", "content": "Wann?"}, {"role": "assistant", "content": "Um acht."}]}], "problems": []},
+  {"why": "tabs instead of commas", "file": "t.tsv", "text": "prompt\tresponse\na, b\tc\n",
+   "examples": [{"messages": [{"role": "user", "content": "a, b"}, {"role": "assistant", "content": "c"}]}], "problems": []},
+  {"why": "questions and answers typed as text", "file": "typed.txt",
+   "text": "\nQ: When are you open?\nA: From 8 to 5,\nnot on Sundays.\n\nquestion : And A: what is this?\nAnswer:\nAn example.\nQ: Nobody answers\n",
+   "examples": [
+     {"messages": [{"role": "user", "content": "When are you open?"}, {"role": "assistant", "content": "From 8 to 5,\nnot on Sundays."}]},
+     {"messages": [{"role": "user", "content": "And A: what is this?"}, {"role": "assistant", "content": "An example."}]}],
+   "problems": ["typed.txt, example 3: no question and answer in it"]},
+  {"why": "plain text, to learn how something is written", "file": "story.md", "text": "# The sea\n\nIt was blue.\nQ: not a question list\n",
+   "examples": [{"text": "# The sea\n\nIt was blue.\nQ: not a question list"}], "problems": []},
+  {"why": "an empty file", "file": "empty.txt", "text": " \n", "examples": [], "problems": []}
+]

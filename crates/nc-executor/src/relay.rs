@@ -187,13 +187,24 @@ impl Sandbox {
     }
 }
 
-/// Copy bytes between a client (`reader`/`writer`) and a relay until the server's side
-/// ends. The client's end of input is passed on (half-close); bytes the relay writes to
-/// stderr are dropped. Returns the bytes sent each way.
+/// When a [`bridge`] ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Until {
+    /// The server's side ends. The client may end its direction first and still read the answer.
+    ServerEnds,
+    /// Either side ends: it is of no use any more. The end of one direction alone does not reach
+    /// the sandbox everywhere (Docker's named pipe on Windows has no half-close).
+    EitherEnds,
+}
+
+/// Copy bytes between a client (`reader`/`writer`) and a relay. The client's end of input is
+/// passed on (half-close); bytes the relay writes to stderr are dropped. Returns the bytes sent
+/// each way.
 pub async fn bridge<R, W>(
     mut reader: R,
     mut writer: W,
     conn: PortConnection,
+    until: Until,
 ) -> std::io::Result<(u64, u64)>
 where
     R: AsyncRead + Unpin + Send,
@@ -225,11 +236,15 @@ where
     };
     tokio::pin!(up);
     tokio::pin!(down);
-    // The server's side ending ends the connection; the client's only ends its direction.
     let mut sent = None;
     loop {
         tokio::select! {
-            r = &mut up, if sent.is_none() => sent = Some(r.unwrap_or(0)),
+            r = &mut up, if sent.is_none() => {
+                sent = Some(r.unwrap_or(0));
+                if until == Until::EitherEnds {
+                    return Ok((sent.unwrap_or(0), 0));
+                }
+            }
             r = &mut down => return Ok((sent.unwrap_or(0), r?)),
         }
     }

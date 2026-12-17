@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// The names of Ncompute's own job environments. They come with the app, from the group's
+/// computers or from the release page, never from a registry: the name is not ours there.
+pub const STANDARD_IMAGES: &str = "ncompute/";
 pub const PYTORCH_CUDA_IMAGE: &str = "ncompute/worker-pytorch:2.14.1-cu130";
 /// JavaScript jobs: Node.js LTS with the Python supervisor (deploy/docker/worker-node).
 pub const NODE_IMAGE: &str = "ncompute/worker-node:26";
@@ -376,6 +379,24 @@ pub struct JobSpec {
     /// forwards a local port over the peer fabric to the sandbox (it has no network).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<ServiceSpec>,
+    /// Several computers on one training (ADR-0037): the job others may help, or a job that
+    /// helps one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<TeamSpec>,
+}
+
+/// A job that several computers work on. It runs on one of them and needs none of the others.
+/// Helper jobs of the same member run on other computers, each with its own copy of the inputs,
+/// and may come and go: the agent that runs one connects its workload to the helped job's, over
+/// the peer fabric, wherever that runs. Neither sandbox gets a network for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamSpec {
+    /// The port the workload listens on inside its sandbox, on 127.0.0.1 (1024–65535). Both
+    /// sides listen; the helper's agent connects them.
+    pub port: u16,
+    /// The job this one helps. `None`: this is the job that is helped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helps: Option<crate::ids::JobId>,
 }
 
 /// What a service job serves, and to whom.
@@ -560,6 +581,22 @@ impl JobSpec {
                 return Err("A job that installs packages is not a service.".into());
             }
         }
+        if let Some(team) = &self.team {
+            if team.port < 1024 {
+                return Err("A team's jobs listen on a port from 1024 to 65535.".into());
+            }
+            if self.partitions.is_some()
+                || self.max_partitions.is_some()
+                || self.plan.is_some()
+                || self.service.is_some()
+                || self.installs.is_some()
+            {
+                return Err(
+                    "A job with helpers runs as one job: it is not split, batched, swept or a service."
+                        .into(),
+                );
+            }
+        }
         if let Some(p) = &self.packages {
             p.validate()?;
             if p.kind == crate::environment::EnvironmentKind::Node && self.image != NODE_IMAGE {
@@ -659,6 +696,7 @@ mod tests {
             installs: None,
             after: vec![],
             service: None,
+            team: None,
         };
         assert!(spec.validate().is_ok());
         for bad in [
@@ -731,6 +769,38 @@ mod tests {
         spec.partitions = Some(2);
         spec.mode = ExecutionMode::Distributed;
         assert!(spec.validate().is_err(), "split");
+    }
+
+    #[test]
+    fn a_training_is_one_job_and_its_helpers_are_others() {
+        let mut spec: JobSpec = serde_json::from_value(serde_json::json!({
+            "name": "t", "image": "img", "command": [], "env": {},
+            "resources": { "cpu_millicores": 1000, "memory_bytes": 67108864u64, "storage_bytes": 0, "gpu": null },
+            "checkpoint": { "adapter": "none", "interval_seconds": null, "replicas": 1 }, "inputs": [],
+            "mode": "AUTO", "placement": { "prefer_device": null, "avoid_devices": [], "pin_device": null },
+            "estimate": { "class": "c", "reference_runtime_s": null, "work_units": null, "long_running": false },
+            "max_retries": 1, "network": false, "partitions": null, "inline_files": {}
+        }))
+        .unwrap();
+        assert!(spec.team.is_none(), "older clients omit it");
+        assert!(!serde_json::to_string(&spec).unwrap().contains("team"));
+        let team = |port| Some(TeamSpec { port, helps: None });
+        spec.team = team(8790);
+        assert!(spec.validate().is_ok());
+        assert!(!serde_json::to_string(&spec).unwrap().contains("helps"));
+        spec.team = team(80);
+        assert!(spec.validate().is_err(), "privileged port");
+        spec.team = team(8790);
+        spec.partitions = Some(2);
+        spec.mode = ExecutionMode::Distributed;
+        assert!(spec.validate().is_err(), "split");
+        spec.partitions = None;
+        spec.mode = ExecutionMode::Auto;
+        spec.service = Some(ServiceSpec {
+            port: 8888,
+            share: ServiceShare::Me,
+        });
+        assert!(spec.validate().is_err(), "a service");
     }
 
     #[test]

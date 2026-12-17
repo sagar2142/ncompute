@@ -56,7 +56,7 @@ export function AiModels({ go }: { go: (p: string) => void }) {
               </Card>
             )}
           </Stack>
-          {room && canStart && <ModelStart key={room.id} room={room} copies={data?.copies ?? []} onStarted={() => void models.refresh()} />}
+          {room && canStart && <ModelStart key={room.id} room={room} copies={data?.copies ?? []} taught={data?.taught ?? []} onStarted={() => void models.refresh()} />}
         </Columns>
       )}
     </Page>

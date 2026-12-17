@@ -359,7 +359,7 @@ pub fn run() {
             updates::update_check,
             updates::update_install,
             updates::app_version,
-            files::import_cuda_runtime,
+            files::import_environment,
             files::save_job_file,
             invite::take_invite,
             links::open_local_url

@@ -6,9 +6,9 @@
 // finishes on A under a new epoch; B rejoins after the partition heals.
 import { execSync } from "node:child_process";
 import net from "node:net";
-import { A_DIR, agent, B_DIR, B_NAME, follow, shareForTest, sleep, spec } from "./agent.mjs";
+import { A_DIR, agent, B_DIR, B_NAME, CP_URL, follow, shareForTest, sleep, spec } from "./agent.mjs";
 
-const CP_PORT = 47700;
+const CP_PORT = Number(new URL(CP_URL).port);
 const PROXY_PORT = 47790;
 const PASSWORD = "e2e-correct-horse-battery";
 

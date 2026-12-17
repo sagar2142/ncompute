@@ -9,9 +9,8 @@
 // Then the release CUDA runtime (ncompute/worker-pytorch:2.14.1-cu130) runs the outer product
 // that rotary embeddings use, which PyTorch 2.14 would otherwise compile with Triton: the
 // sandbox cannot (read-only root, noexec /tmp), so chat models failed on the GPU.
-// Needs an NVIDIA GPU, ncompute/worker-pytorch:2.5-cu121 and, from
-// scripts/build-ai-runtime.ps1, ncompute/worker-pytorch:2.14.1-cu130. With B on another
-// computer (NC_E2E_B_REMOTE=1) all of it uses the release runtime, the one the app installs.
+// Needs an NVIDIA GPU and, from scripts/build-ai-runtime.ps1,
+// ncompute/worker-pytorch:2.14.1-cu130, the runtime the app installs.
 import { readFileSync } from "node:fs";
 import { A_DIR, agent, B_DIR, B_NAME, B_REMOTE, follow, sleep, spec, sharedCores } from "./agent.mjs";
 
@@ -44,7 +43,7 @@ await sleep(7000);
 const script = readFileSync(new URL("./train.py", import.meta.url), "utf8");
 const gpuSpec = (name, pin) =>
   spec(name, script, {
-    image: B_REMOTE ? "ncompute/worker-pytorch:2.14.1-cu130" : "ncompute/worker-pytorch:2.5-cu121",
+    image: "ncompute/worker-pytorch:2.14.1-cu130",
     // Pacing (no effect on computed values): a CUDA destination needs time to warm up.
     env: { TRAIN_DEVICE: "cuda", TRAIN_STEP_SLEEP_S: "0.3" },
     resources: {

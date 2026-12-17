@@ -5,12 +5,11 @@
 //   b) a Node.js job pinned to the new computer runs there;
 //   c) the senders exported the images straight into their stores: no temporary copy is left.
 // The engine is a WSL system of this scenario's own, removed at the end.
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
-import { A_DIR, agent, E2E_ROOT, follow, freePorts, REPO, sharedCores, signIn, sleep, spec, startAgent } from "./agent.mjs";
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { A_DIR, agent, E2E_ROOT, follow, sleep, spec } from "./agent.mjs";
+import { followImages, freshAgent, lockOf, shareIn } from "./fresh-engine.mjs";
 
-const resources = join(REPO, "apps/desktop/src-tauri/resources");
 const WANTED = ["ncompute/worker-python:3.12-cpu", "ncompute/egress-proxy:1", "ncompute/worker-node:26"];
 const check = (ok, what) => {
   console.log(`${ok ? "VERIFIED" : "MISMATCH"}: ${what}`);
@@ -19,54 +18,18 @@ const check = (ok, what) => {
 
 const A = agent(A_DIR);
 const room = (await A.get("/v1/rooms"))[0];
-mkdirSync(E2E_ROOT, { recursive: true });
-const dir = mkdtempSync(join(E2E_ROOT, "ncompute-peer-test-"));
-const distro = basename(dir);
-const lock = JSON.parse(readFileSync(join(resources, "images.lock.json"), "utf8"));
-lock.images = lock.images.filter((i) => WANTED.includes(i.reference));
-const lockPath = join(dir, "images.lock.json");
-writeFileSync(lockPath, JSON.stringify(lock));
-
-let D, id;
+let id;
+const fresh = await freshAgent({ name: "agent-d", lock: lockOf(WANTED) });
+const D = fresh.api;
 try {
-  const ports = await freePorts();
-  await startAgent({
-    dir, name: "agent-d", apiPort: ports.api, quicPort: ports.quic,
-    more: ["--engine", "ncompute", "--engine-distro", distro, "--engine-bundle", join(resources, "engine/engine-rootfs.tar.gz"), "--image-lock", lockPath],
-  });
-  D = agent(dir);
-  await signIn(D, "owner-d@e2e.test");
   if (!(await D.get("/v1/rooms")).some((r) => r.id === room.id)) {
     const { code } = await A.post(`/v1/rooms/${room.id}/invites`);
     await D.post("/v1/rooms/join", { invite_code: code });
   }
-  const p = await D.get("/v1/sharing");
-  await D.put("/v1/sharing", {
-    ...p, enabled: true,
-    cpu: { max_cores: await sharedCores(D), max_utilization_pct: 100 },
-    memory: { max_bytes: 2 * 2 ** 30 }, storage: { max_bytes: 4 * 2 ** 30 },
-    power: { allow_on_battery: true, min_battery_pct: 40 },
-    workloads: { ...p.workloads, allowed_images: ["ncompute/worker-python:*", "ncompute/worker-node:*"] },
-  });
-  await D.post(`/v1/rooms/${room.id}/share-this-device`);
+  await shareIn(D, room.id);
 
   // a)
-  const seen = new Map();
-  const t0 = Date.now();
-  for (;;) {
-    const { images, status } = await D.get("/v1/engine");
-    for (const i of images) {
-      const now = i.state === "waiting" || i.state === "failed" ? `${i.state}: ${i.detail}` : i.state;
-      const list = seen.get(i.reference) ?? [];
-      if (list.at(-1) !== now) {
-        seen.set(i.reference, [...list, now]);
-        console.log(`  +${((Date.now() - t0) / 1000).toFixed(0)}s ${i.reference}: ${now}${i.from ? ` (${[i.from].flat().join(", ")})` : ""}`);
-      }
-    }
-    if (images.length === WANTED.length && images.every((i) => i.state === "ready")) break;
-    if (Date.now() - t0 > 300000) throw new Error(`images not ready: ${JSON.stringify({ status, images })}`);
-    await sleep(500);
-  }
+  const seen = await followImages(D, (images) => images.length === WANTED.length && images.every((i) => i.state === "ready"));
   check(WANTED.every((w) => seen.get(w)?.some((s) => s === "preparing" || s === "downloading")), "all three images came from computers in the group");
 
   // b)
@@ -92,10 +55,5 @@ try {
   check(left.length === 0, `no temporary image files left on the senders (${left.length})`);
 } finally {
   if (id) await A.del(`/v1/rooms/${room.id}/devices/${id}`).catch((e) => console.log(`  could not remove agent-d from the room: ${e.message}`));
-  if (D) await D.post("/v1/agent/shutdown").catch(() => {});
-  await sleep(4000);
-  if (!/^ncompute-peer-test-[a-z0-9]{6}$/i.test(distro)) throw new Error(`unexpected name ${distro}`);
-  const gone = spawnSync("wsl.exe", ["--unregister", distro], { windowsHide: true, stdio: "ignore" });
-  console.log(`its engine was removed (${gone.status})`);
-  rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+  await fresh.remove();
 }

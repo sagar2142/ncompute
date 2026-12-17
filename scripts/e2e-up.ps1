@@ -11,6 +11,9 @@ param(
     [string]$Database = "nc_e2e",
     [string[]]$ControlPlaneArgs = @("--lease-ttl-s", "15", "--lease-grace-s", "5"),
     [switch]$NoFaultInjection,
+    # Other ports, to run beside a group hosted on this computer (lan-host.ps1 uses these two).
+    [int]$CpPort = 47700,
+    [int]$AgentAPort = 47612,
     [switch]$Down
 )
 # Native tools write progress to stderr; check exit codes instead of $ErrorActionPreference.
@@ -18,7 +21,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 
 function Stop-E2e {
     Get-Process nc-control-plane, nc-agent -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -like "$repo\target\*" } |
+        Where-Object { $_.Path -like "$repo\target\debug\*" } |
         Stop-Process -Force -ErrorAction SilentlyContinue
 }
 
@@ -34,13 +37,14 @@ if (Test-Path $Root) { Remove-Item -Recurse -Force $Root }
 New-Item -ItemType Directory -Force "$Root\logs" | Out-Null
 
 $env:NC_DATABASE_URL = "postgres://ncompute:ncompute@127.0.0.1:55432/$Database"
-$cpArgs = @("--bind", "127.0.0.1:47700") + $ControlPlaneArgs
+$env:NC_E2E_CP_URL = "http://127.0.0.1:$CpPort"
+$cpArgs = @("--bind", "127.0.0.1:$CpPort") + $ControlPlaneArgs
 Start-Process -FilePath "$repo\target\debug\nc-control-plane.exe" -ArgumentList $cpArgs -WindowStyle Hidden `
     -RedirectStandardOutput "$Root\logs\cp.log" -RedirectStandardError "$Root\logs\cp.err.log"
 
 $fi = @()
 if (-not $NoFaultInjection) { $fi = @("--enable-fault-injection") }
-foreach ($a in @(@{ n = "a"; port = 47612; quic = 47622 }, @{ n = "b"; port = 47613; quic = 47623 })) {
+foreach ($a in @(@{ n = "a"; port = $AgentAPort; quic = 47622 }, @{ n = "b"; port = 47613; quic = 47623 })) {
     $args = @("--data-dir", "$Root\agent-$($a.n)", "--api-port", "$($a.port)", "--quic-bind", "127.0.0.1:$($a.quic)",
               "--device-name", "agent-$($a.n)") + $fi
     Start-Process -FilePath "$repo\target\debug\nc-agent.exe" -ArgumentList $args -WindowStyle Hidden `
@@ -57,5 +61,5 @@ $env:NC_E2E_ROOT = $Root
 node "$repo\tests\e2e\00-setup.mjs"
 if ($LASTEXITCODE -ne 0) { throw "setup failed" }
 Write-Host ""
-Write-Host "Ready. In this shell (NC_E2E_ROOT and NC_DATABASE_URL are set):"
+Write-Host "Ready. In this shell (NC_E2E_ROOT, NC_DATABASE_URL and NC_E2E_CP_URL are set):"
 Write-Host "  node tests\e2e\run-all.mjs        (or one scenario, e.g. node tests\e2e\05-migration.mjs)"

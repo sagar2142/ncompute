@@ -221,6 +221,11 @@ pub(crate) async fn submit_with_workers(
         ));
     }
     req.spec.validate().map_err(AppError::invalid)?;
+    if let Some((name, _)) = req.spec.env.iter().find(|(_, v)| *v == HIDDEN) {
+        return Err(AppError::invalid(format!(
+            "{name} of that job is hidden from you: give your own value, or ask who started the job to run it again."
+        )));
+    }
     if req.spec.installs.is_some() {
         return Err(AppError::invalid(
             "List the job's packages in `packages`; the group installs them.",
@@ -248,6 +253,7 @@ pub(crate) async fn submit_with_workers(
     let mut tx = s.pool.begin().await?;
     crate::objects::validate_scopes(&mut tx, room, &req.spec).await?;
     crate::pipelines::validate(&mut tx, room, &req.spec).await?;
+    crate::teams::validate(&mut tx, room, owner, &req.spec).await?;
     crate::workspaces::prepare(&mut tx, room, id, &mut req.spec, &req.files).await?;
     // An automatic split is decided now; the stored job carries the chosen `partitions`.
     let split = choose_split(&mut tx, s, room, &req.spec, req.submitter_device).await?;
@@ -419,19 +425,21 @@ pub async fn list(
     Path(room): Path<uuid::Uuid>,
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Vec<JobView>> {
-    room_role(&s, room, &user).await?;
-    let ids: Vec<uuid::Uuid> =
-        sqlx::query("SELECT id FROM jobs WHERE room_id = $1 ORDER BY created_at DESC LIMIT $2")
-            .bind(room)
-            .bind(q.limit.unwrap_or(50).clamp(1, 200))
-            .fetch_all(&s.pool)
-            .await?
-            .into_iter()
-            .map(|r| r.get(0))
-            .collect();
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        out.push(view(&s, id).await?);
+    let role = room_role(&s, room, &user).await?;
+    let jobs: Vec<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(
+        "SELECT id, submitter_id FROM jobs WHERE room_id = $1 ORDER BY created_at DESC LIMIT $2",
+    )
+    .bind(room)
+    .bind(q.limit.unwrap_or(50).clamp(1, 200))
+    .fetch_all(&s.pool)
+    .await?;
+    let mut out = Vec::with_capacity(jobs.len());
+    for (id, submitter) in jobs {
+        let mut v = view(&s, id).await?;
+        if submitter != user.account_id.0 {
+            hide_secrets(&mut v.spec, role);
+        }
+        out.push(v);
     }
     Ok(Json(out))
 }
@@ -441,14 +449,7 @@ pub async fn get(
     user: UserAuth,
     Path(id): Path<uuid::Uuid>,
 ) -> ApiResult<JobView> {
-    let room: uuid::Uuid = sqlx::query("SELECT room_id FROM jobs WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&s.pool)
-        .await?
-        .map(|r| r.get(0))
-        .ok_or_else(|| AppError::not_found("job not found"))?;
-    room_role(&s, room, &user).await?;
-    view(&s, id).await.map(Json)
+    view_as(&s, id, user.account_id).await.map(Json)
 }
 
 pub async fn cancel(
@@ -464,6 +465,16 @@ pub(crate) async fn cancel_for(
     s: &AppState,
     account: AccountId,
     id: uuid::Uuid,
+) -> Result<JobView, AppError> {
+    cancel_because(s, account, id, None).await
+}
+
+/// Cancel a job and say why, where it was not a person who did.
+pub(crate) async fn cancel_because(
+    s: &AppState,
+    account: AccountId,
+    id: uuid::Uuid,
+    why: Option<&str>,
 ) -> Result<JobView, AppError> {
     let row = sqlx::query(
         "SELECT room_id, submitter_id, lease_holder, current_epoch FROM jobs WHERE id = $1",
@@ -484,10 +495,11 @@ pub(crate) async fn cancel_for(
     let mut tx = s.pool.begin().await?;
     let n = sqlx::query(
         "UPDATE jobs SET state = 'CANCELLED', lease_holder = NULL, lease_expires_at = NULL,
-                finished_at = now(), updated_at = now()
+                finished_at = now(), updated_at = now(), error = COALESCE($2, error)
          WHERE id = $1 AND state NOT IN ('SUCCEEDED','FAILED','CANCELLED')",
     )
     .bind(id)
+    .bind(why)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -520,7 +532,7 @@ pub(crate) async fn cancel_for(
     for d in wake.into_iter().chain(holders) {
         s.notifier.wake(d);
     }
-    view(s, id).await
+    view_as(s, id, account).await
 }
 
 // ---------------------------------------------------------------- device side
@@ -737,9 +749,24 @@ pub async fn complete(
                 .unwrap_or_else(|| format!("exited with code {}", req.exit_code))
         }
     });
+    // Out of memory is not tried again on the same device. Without another one that the job may
+    // use, it would wait for ever.
+    let elsewhere = !req.oom_killed
+        || sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM jobs j JOIN room_devices rd ON rd.room_id = j.room_id
+               WHERE j.id = $1 AND rd.device_id <> $2 AND rd.device_id <> ALL(j.excluded_devices)
+                 AND j.spec->>'mode' IS DISTINCT FROM 'LOCAL'
+                 AND COALESCE(j.spec->'placement'->>'pin_device', rd.device_id::text) = rd.device_id::text
+                 AND (jsonb_array_length(COALESCE(j.spec->'placement'->'only_devices', '[]'::jsonb)) = 0
+                      OR j.spec->'placement'->'only_devices' ? rd.device_id::text))",
+        )
+        .bind(p.job)
+        .bind(dev.device_id.0)
+        .fetch_one(&mut *tx)
+        .await?;
     let (state, retry) = if ok {
         (JobState::Succeeded, false)
-    } else if attempts <= max_retries {
+    } else if attempts <= max_retries && elsewhere {
         (JobState::Pending, true)
     } else {
         (JobState::Failed, false)
@@ -861,6 +888,74 @@ pub async fn reject(
 
 // ---------------------------------------------------------------- views
 
+/// What members see in place of a secret of somebody else's job.
+pub(crate) const HIDDEN: &str = "(hidden)";
+
+/// Whether an environment variable looks like a secret: one of the words of its name says so
+/// (`HF_TOKEN`, `DB_PASSWORD`, `WANDB_API_KEY`), or its value is an address with a password.
+pub(crate) fn is_secret(name: &str, value: &str) -> bool {
+    const WORDS: [&str; 14] = [
+        "TOKEN",
+        "TOKENS",
+        "SECRET",
+        "SECRETS",
+        "PASSWORD",
+        "PASSWD",
+        "PASSPHRASE",
+        "PASS",
+        "PWD",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "KEY",
+        "KEYS",
+        "AUTH",
+    ];
+    name.to_ascii_uppercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| WORDS.iter().any(|w| part.ends_with(w)))
+        || value
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+            .and_then(|authority| authority.rsplit_once('@'))
+            .is_some_and(|(user, _)| user.contains(':'))
+}
+
+/// Hide the secrets of a job from a member who did not start it. The address of a notebook
+/// shared with the group carries its token: who may open it sees that one.
+pub(crate) fn hide_secrets(spec: &mut JobSpec, role: RoomRole) {
+    let opens = role.can_submit()
+        && spec
+            .service
+            .as_ref()
+            .is_some_and(|s| s.share == nc_core::job::ServiceShare::Group);
+    for (name, value) in &mut spec.env {
+        if is_secret(name, value) && !(opens && name == "NC_NOTEBOOK_TOKEN") {
+            *value = HIDDEN.into();
+        }
+    }
+}
+
+/// The job as a member of its group may see it.
+pub(crate) async fn view_as(
+    s: &AppState,
+    id: uuid::Uuid,
+    viewer: AccountId,
+) -> Result<JobView, AppError> {
+    let (room, submitter): (uuid::Uuid, uuid::Uuid) =
+        sqlx::query_as("SELECT room_id, submitter_id FROM jobs WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&s.pool)
+            .await?
+            .ok_or_else(|| AppError::not_found("job not found"))?;
+    let role = room_role_for(s, room, viewer).await?;
+    let mut v = view(s, id).await?;
+    if submitter != viewer.0 {
+        hide_secrets(&mut v.spec, role);
+    }
+    Ok(v)
+}
+
+/// The whole job, secrets included: for the account that started it and the device running it.
 pub(crate) async fn view(s: &AppState, id: uuid::Uuid) -> Result<JobView, AppError> {
     let r = sqlx::query(
         "SELECT j.room_id, a.email, j.name, j.state, j.current_epoch, j.lease_holder, d.name, j.attempts,

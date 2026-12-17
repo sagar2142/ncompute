@@ -1,6 +1,9 @@
-# ncompute/worker-pytorch:2.5-cpu — sandbox image for PyTorch workloads (CPU build).
-# GPU variant (CUDA) arrives with Phase 6. Build from the repository root:
-#   docker build -f deploy/docker/worker-pytorch/Dockerfile -t ncompute/worker-pytorch:2.5-cpu .
+# ncompute/worker-pytorch:2.14.1-cpu — sandbox image for PyTorch workloads (CPU build).
+# The same PyTorch version as the GPU image (../worker-pytorch-cuda), so a checkpoint or a model
+# moves between them. Not below 2.6: until then torch.load could run code from a checkpoint even
+# with weights_only=True (CVE-2025-32434), and transformers refuses .bin weights.
+# Build from the repository root:
+#   docker build -f deploy/docker/worker-pytorch/Dockerfile -t ncompute/worker-pytorch:2.14.1-cpu .
 FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -9,8 +12,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     OMP_NUM_THREADS=1
 
-RUN pip install "torch==2.5.1" "numpy==2.1.3" --index-url https://download.pytorch.org/whl/cpu \
-      --extra-index-url https://pypi.org/simple
+RUN pip install --timeout 120 --retries 10 "torch==2.14.1+cpu" "numpy==2.1.3" \
+      --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+# As in the GPU image: no code compiled on first use, which the sandbox does not allow.
+ENV TORCH_DISABLE_NATIVE_JIT=1
 # The SDK is pure Python with no dependencies: copied in directly, so rebuilding after an SDK
 # change needs no network (no build backend to download).
 COPY python/ncompute-sdk/src/ncompute /usr/local/lib/python3.12/site-packages/ncompute

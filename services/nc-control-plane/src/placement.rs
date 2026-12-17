@@ -39,6 +39,9 @@ pub async fn background(s: Arc<AppState>) {
         if let Err(e) = crate::pipelines::sweep(&s).await {
             tracing::error!(error = %e, "pipeline sweep failed");
         }
+        if let Err(e) = crate::teams::sweep(&s).await {
+            tracing::error!(error = %e, "helper sweep failed");
+        }
         // Comparing trials reads their metrics: a few times a minute is enough.
         if last_early_stop.is_none_or(|t| t.elapsed() >= EARLY_STOP_EVERY.min(s.config.tick * 5)) {
             last_early_stop = Some(std::time::Instant::now());
@@ -53,6 +56,9 @@ pub async fn background(s: Arc<AppState>) {
             last_retention = Some(std::time::Instant::now());
             if let Err(e) = crate::routes::migration::retention_sweep(&s).await {
                 tracing::error!(error = ?e.body, "retention sweep failed");
+            }
+            if let Err(e) = crate::models::keep_second_copies(&s).await {
+                tracing::error!(error = ?e.body, "copying taught models failed");
             }
         }
         placement_pass(&s).await;
@@ -280,6 +286,37 @@ async fn attempt(s: &AppState, job: JobId) -> anyhow::Result<Attempt> {
     };
     lock_capacity(&mut tx).await?;
     let mut candidates = load_candidates(&mut tx, s, room, &spec, data.as_ref()).await?;
+    // A helper starts once its training runs, on a computer that does not work on it yet.
+    if let Some(helped) = spec.team.and_then(|t| t.helps) {
+        match crate::teams::busy(&mut tx, job, helped)
+            .await
+            .map_err(|e| anyhow::anyhow!("{:?}", e.body))?
+        {
+            Ok(busy) => {
+                for c in &mut candidates {
+                    if busy.contains(&c.device_id) {
+                        c.declined = Some("works on this training already".into());
+                    } else if !c.teams {
+                        c.declined =
+                            Some("needs a newer version of the app to help a training".into());
+                    }
+                }
+            }
+            Err(why) => {
+                if prev_reason.as_deref() != Some(why.as_str()) {
+                    sqlx::query(
+                        "UPDATE jobs SET waiting_reason = $2, updated_at = now() WHERE id = $1",
+                    )
+                    .bind(job.0)
+                    .bind(&why)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await?;
+                return Ok(Attempt::Waiting);
+            }
+        }
+    }
     if let Some(p) = &packages {
         p.mark(&mut candidates);
     }
@@ -670,6 +707,7 @@ pub(crate) async fn load_candidates(
             capacity,
             sandbox_available: summary.sandbox_available,
             job_workspaces: summary.job_workspaces && (!large_dataset || summary.dataset_streaming),
+            teams: summary.teams,
             image_cached: Some(summary.cached_images.iter().any(|i| i == &spec.image)),
             on_battery: summary.on_ac == Some(false),
             // Fixed text only: never echo a device's string to other members.

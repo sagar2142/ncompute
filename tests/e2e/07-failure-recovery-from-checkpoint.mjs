@@ -14,7 +14,7 @@ const script = readFileSync(new URL("./train.py", import.meta.url), "utf8");
 let job = await A.post(
   `/v1/rooms/${room.id}/jobs`,
   spec("train-failover", script, {
-    image: "ncompute/worker-pytorch:2.5-cpu",
+    image: "ncompute/worker-pytorch:2.14.1-cpu",
     resources: { cpu_millicores: 1000, memory_bytes: 1024 * 2 ** 20, storage_bytes: 0, gpu: null },
     checkpoint: { adapter: "pytorch", interval_seconds: 5, replicas: 2 },
     placement: { prefer_device: bId, avoid_devices: [], pin_device: null },

@@ -10,9 +10,19 @@
 import type { JobSpec } from "./types";
 
 export const PYTHON_IMAGE = "ncompute/worker-python:3.12-cpu";
-export const PYTORCH_CPU_IMAGE = "ncompute/worker-pytorch:2.5-cpu";
+export const PYTORCH_CPU_IMAGE = "ncompute/worker-pytorch:2.14.1-cpu";
 export const CUDA_IMAGE = "ncompute/worker-pytorch:2.14.1-cu130";
 export const NODE_IMAGE = "ncompute/worker-node:26";
+
+/** Friendly names for the standard job environments. */
+export function imageLabel(ref: string): { name: string; detail: string } {
+  if (ref.includes("cu1")) return { name: "PyTorch with CUDA", detail: "GPU jobs" };
+  if (ref.includes("worker-pytorch")) return { name: "PyTorch", detail: "AI models and machine learning on the processor" };
+  if (ref.includes("worker-python")) return { name: "Python", detail: "Python and Bash jobs" };
+  if (ref.includes("worker-node")) return { name: "Node.js", detail: "JavaScript jobs" };
+  if (ref.includes("egress-proxy")) return { name: "Network gate", detail: "Filters internet access for jobs" };
+  return { name: ref, detail: "" };
+}
 
 export type RuntimeId = "python" | "node" | "bash" | "pytorch" | "cuda";
 export type JobKind = "script" | "project" | "batch" | "sweep" | "training";
@@ -35,7 +45,7 @@ export const RUNTIMES: Runtime[] = [
   { id: "python", name: "Python", version: "3.12", image: PYTHON_IMAGE, file: "main.py", language: "Python", entries: [".py"], gpu: false, note: "Standard library, Pillow and the Ncompute SDK" },
   { id: "node", name: "Node.js", version: "26 LTS", image: NODE_IMAGE, file: "main.mjs", language: "JavaScript", entries: [".mjs", ".js", ".cjs"], gpu: false, note: "JavaScript with Node's built-in modules" },
   { id: "bash", name: "Bash", version: "5.2", image: PYTHON_IMAGE, file: "run.sh", language: "Bash", entries: [], gpu: false, note: "Shell commands with coreutils, awk and python3" },
-  { id: "pytorch", name: "PyTorch", version: "2.5 CPU", image: PYTORCH_CPU_IMAGE, file: "main.py", language: "Python", entries: [".py"], gpu: false, note: "PyTorch and NumPy on the processor" },
+  { id: "pytorch", name: "PyTorch", version: "2.14 CPU", image: PYTORCH_CPU_IMAGE, file: "main.py", language: "Python", entries: [".py"], gpu: false, note: "PyTorch and NumPy on the processor" },
   { id: "cuda", name: "PyTorch CUDA", version: "2.14 · CUDA 13", image: CUDA_IMAGE, file: "main.py", language: "Python", entries: [".py"], gpu: true, note: "NVIDIA Turing or newer with a CUDA 13 driver" },
 ];
 
@@ -180,6 +190,9 @@ params = json.loads(os.environ.get("NC_PARAMETERS", "{}"))
 torch.manual_seed(31)
 model = torch.nn.Linear(16, 1).cuda()
 optimizer = torch.optim.AdamW(model.parameters(), lr=float(params.get("learning_rate", 0.01)))
+# For a large model that trains for minutes: PyTorch first builds programs for this model and card.
+# It takes about half a minute, and the steps are often a third faster after that.
+# model.compile()
 x = torch.randn(4096, 16, device="cuda")
 y = x[:, :4].sum(dim=1, keepdim=True)
 
@@ -188,10 +201,13 @@ previous = checkpoint.restore()
 start = load_training_state(previous, model, optimizer)["step"] if previous else 0
 for step in range(start, 100):
     optimizer.zero_grad()
-    loss = torch.nn.functional.mse_loss(model(x), y)
+    # Half precision where it is safe: a large model takes less graphics memory and trains faster.
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        loss = torch.nn.functional.mse_loss(model(x), y)
     loss.backward()
     optimizer.step()
     if (step + 1) % 10 == 0:
+        ncompute.metric(loss=loss.item(), step=step + 1)
         ncompute.progress((step + 1) / 100, step=step + 1)
     if checkpoint.should_checkpoint():
         checkpoint.save(lambda directory: save_training_state(directory, model, optimizer, step=step + 1), step=step + 1)

@@ -8,7 +8,7 @@
 use chrono::NaiveDateTime;
 use nc_core::DeviceId;
 use nc_core::health::{AdmissionPolicy, Confidence, HealthState};
-use nc_core::job::{ExecutionMode, JobSpec, PYTORCH_CUDA_IMAGE};
+use nc_core::job::{ExecutionMode, JobSpec, STANDARD_IMAGES};
 use nc_core::net::LinkEstimate;
 use nc_core::policy::SharingPolicy;
 use nc_core::resources::{CapacityView, FitFailure};
@@ -62,6 +62,8 @@ pub struct Candidate {
     pub capacity: CapacityView,
     pub sandbox_available: bool,
     pub job_workspaces: bool,
+    /// Its agent can connect a helper job to the training it helps.
+    pub teams: bool,
     pub image_cached: Option<bool>,
     pub on_battery: bool,
     /// The owner is using the computer and game mode or share-only-while-away holds back
@@ -231,8 +233,9 @@ fn filter(req: &JobRequest<'_>, c: &Candidate) -> Result<Option<u32>, Vec<String
     if !p.workloads.image_allowed(&spec.image) {
         why.push(format!("image {} not in owner allow-list", spec.image));
     }
-    if spec.image == PYTORCH_CUDA_IMAGE && c.image_cached != Some(true) {
-        why.push("the verified PyTorch environment is not ready".into());
+    // A computer gets these from the group or its owner, not on the way to a job.
+    if spec.image.starts_with(STANDARD_IMAGES) && c.image_cached != Some(true) {
+        why.push(format!("job environment {} is not ready", spec.image));
     }
     if spec.network && !p.workloads.allow_network {
         why.push("owner does not allow network access".into());
@@ -453,14 +456,24 @@ pub fn place(req: &JobRequest<'_>, candidates: &[Candidate]) -> Decision {
         }
         None => {
             // Name why, for the first few devices: "no eligible device among 2: a (offline);
-            // b (health THROTTLING)". The full list is in `candidates`.
-            let mut why: Vec<String> = evals
+            // b (health THROTTLING)". The full list is in `candidates`. Devices the job itself
+            // rules out are only counted, unless there is no other; online ones come first.
+            let of = |e: &CandidateEval| candidates.iter().find(|c| c.device_id == e.device_id);
+            let mut named: Vec<&CandidateEval> = evals
                 .iter()
-                .take(3)
+                .filter(|e| of(e).is_some_and(|c| unwanted(req, c).is_empty()))
+                .collect();
+            if named.is_empty() {
+                named = evals.iter().collect();
+            }
+            named.sort_by_key(|e| !of(e).is_some_and(|c| c.online));
+            named.truncate(3);
+            let mut why: Vec<String> = named
+                .iter()
                 .map(|e| format!("{} ({})", e.name, e.rejections.join("; ")))
                 .collect();
-            if evals.len() > 3 {
-                why.push(format!("{} more", evals.len() - 3));
+            if evals.len() > named.len() {
+                why.push(format!("{} more", evals.len() - named.len()));
             }
             if why.is_empty() {
                 "no eligible device among 0".to_string()

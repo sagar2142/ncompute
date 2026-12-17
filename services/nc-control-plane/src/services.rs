@@ -83,7 +83,9 @@ pub async fn stop(
     }
     tx.commit().await?;
     s.notifier.wake(DeviceId(holder));
-    crate::routes::jobs::view(&s, id).await.map(Json)
+    crate::routes::jobs::view_as(&s, id, user.account_id)
+        .await
+        .map(Json)
 }
 
 /// `GET /v1/jobs/{id}/service/peers/{device}`: may `device` connect to the service this
@@ -104,6 +106,15 @@ pub async fn access(
     .ok_or_else(|| AppError::not_found("this device does not run that job"))?;
     let (room, submitter): (Uuid, Uuid) = (row.get(0), row.get(1));
     let spec: JobSpec = serde_json::from_value(row.get(2)).map_err(anyhow::Error::from)?;
+    // A training lets its helpers in, and nobody else.
+    if let Some(team) = spec.team.filter(|t| t.helps.is_none()) {
+        let allowed =
+            crate::teams::helps(&s, room, id, AccountId(submitter), DeviceId(peer)).await?;
+        return Ok(Json(ServiceAccess {
+            allowed,
+            port: allowed.then_some(team.port),
+        }));
+    }
     let Some(service) = spec.service else {
         return Err(AppError::invalid("that job is not a service"));
     };

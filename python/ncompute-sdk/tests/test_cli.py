@@ -355,3 +355,154 @@ def test_the_state_line_says_that_files_are_being_copied():
     assert cli.describe(job) == "Copying model to DESK: 1.2 GB of 3.1 GB (38%)"
     assert cli.describe(job, progress=False) == "Copying model to DESK"
     assert cli.describe({**job, "waiting_reason": None}) == "Running on DESK"
+
+
+def test_waiting_reason_has_numbers_people_read():
+    why = ("no eligible device among 2: desk (gpu0 VRAM: requested 6442450944 B > schedulable 6439305216 B); "
+           "laptop (offline; cpu: requested 6000m > schedulable 400m; memory: requested 8589934592 B > schedulable 0 B)")
+    assert cli.describe({"state": "PENDING", "waiting_reason": why}) == (
+        "Waiting: no eligible device among 2: desk (graphics memory: asks for 6.000 GiB, 5.997 GiB free); "
+        "laptop (offline; processor cores: asks for 6.0, 0.4 free; memory: asks for 8.0 GiB, 0.0 GiB free)")
+
+
+# ---------------------------------------------------------------- teaching a model
+
+FETCH = """import os, sys, ncompute
+d = os.path.join(os.environ["NC_OUT_DIR"], "objects", "model"); os.makedirs(d)
+open(os.path.join(d, "weights"), "w").write("w")
+ncompute.result({"revision": (sys.argv + ["aaa"])[2]})
+"""
+TEACH = """import json, os, sys, ncompute
+here = os.environ["NC_IN_DIR"]
+assert os.path.exists(os.path.join(here, "objects", "model", "weights")) and os.path.exists(os.path.join(here, "_lora.py"))
+d = os.path.join(os.environ["NC_OUT_DIR"], "objects", "adapter"); os.makedirs(d)
+open(os.path.join(d, "adapter"), "w").write(" ".join(os.listdir(os.path.join(here, "project"))))
+ncompute.result({"revision": "aaa", "answers": [{"ask": "Open?", "wanted": "8 to 5", "before": "I do not know.", "after": "From 8 to 5."}]})
+"""
+
+
+@pytest.fixture
+def stand_ins(monkeypatch):
+    """Programs that leave what the real ones leave, without a model."""
+    real = cli._script
+    programs = {"_fetch_model.py": FETCH, "_finetune_model.py": TEACH, "_serve_model.py": "import time; time.sleep(60)"}
+    monkeypatch.setattr(cli, "_script", lambda name: programs.get(name) or real(name))
+
+
+def test_teaches_a_model_from_examples_and_starts_it(agent, tmp_path, capsys, stand_ins):
+    examples = write(tmp_path / "faq.txt", "Q: Open?\nA: 8 to 5\n\nQ: Dogs?\nA: Yes\n")
+    assert run(agent, "teach", str(examples), "--name", "Shop helper", "--no-gpu") == 0
+    out, err = capsys.readouterr()
+    assert "Teaching Qwen/Qwen2.5-0.5B-Instruct from 2 examples in Lab" in err
+    assert "before: I do not know." in out and "now:    From 8 to 5." in out
+    assert "ncompute model \"Shop helper\"" in out
+    (_, fetch), (_, teach) = agent.specs
+    assert fetch["network"] is True and not teach.get("network")
+    assert teach["name"] == "Teach: Shop helper"
+    assert teach["resources"]["memory_bytes"] == 5 * 1024**3 and teach["resources"]["gpu"] is None
+    assert teach["checkpoint"] == {"adapter": "pytorch", "interval_seconds": 120, "replicas": 2}
+    job = next(i for i, j in agent.jobs.items() if j["name"] == "Teach: Shop helper")
+    agent.taught["g1"] = [{"name": "Shop helper", "base": "Qwen/Qwen2.5-0.5B-Instruct", "job": job, "state": "SUCCEEDED",
+                           "result": agent.jobs[job]["result"]}]
+
+    with pytest.raises(UsageError, match="already"):
+        cli.cmd_teach(Agent(agent.endpoint), cli.parser().parse_args(["teach", str(examples), "--name", "shop helper"]), None)
+    assert run(agent, "model", "shop helper", "--detach") == 0
+    _, serve = agent.specs[-1]
+    assert serve["name"] == "Model: Shop helper"
+    assert [o["name"] for o in serve["objects"]] == ["model", "adapter"] and serve["objects"][1]["scope"] == job
+    assert serve["command"][-2:] == ["--adapter", "/nc/in/objects/adapter"] and "_lora.py" in serve["inline_files"]
+
+    # On a card that shares less than the whole model takes: in 4 bits, as it was taught.
+    gpu = {"shared": True, "vram_bytes": {"contributed": 1280 * 2**20}}
+    agent.groups[0] = {**agent.groups[0], "devices": [{**DEVICES[0], "capacity": {"gpus": [gpu]}}]}
+    assert run(agent, "model", "Shop helper", "--gpu", "--detach") == 0
+    serve = agent.specs[-1][1]
+    assert serve["command"][-2:] == ["--bits", "4"]
+    assert serve["resources"]["gpu"] == {"vram_bytes": 1024 * 2**20} and serve["resources"]["memory_bytes"] == 3 * 1024**3
+    gpu["vram_bytes"]["contributed"] = 4 * 1024**3
+    assert run(agent, "model", "Shop helper", "--gpu", "--detach") == 0
+    assert "--bits" not in agent.specs[-1][1]["command"]
+
+    # The group has another version of the model by now: what was taught needs its own.
+    agent.steps = []
+    agent.taught["g1"][0]["result"]["revision"] = "bbb"
+    assert run(agent, "model", "Shop helper", "--detach") == 0
+    assert agent.specs[-2][1]["command"] == ["/nc/in/main.py", "Qwen/Qwen2.5-0.5B-Instruct", "bbb"]
+
+
+def test_a_copy_is_found_however_long_ago_it_was_downloaded(agent, stand_ins, tmp_path):
+    """Found on a busy group: the download was not among its last 100 jobs, and 3 GB came again."""
+    copy = {"model": cli.DEFAULT_MODEL, "download": "old", "revision": "aaa", "size_bytes": 10**9, "computers": ["DESK"]}
+    agent.copies["g1"] = [{**copy, "model": "a/other"}, copy]
+    (tmp_path / "agent" / "old" / "out" / "objects" / "model").mkdir(parents=True)
+    assert run(agent, "model", "--detach") == 0
+    assert agent.specs[-1][1]["objects"] == [{"scope": "old", "name": "model"}]
+    assert len(agent.specs) == 1, "nothing is downloaded"
+    agent.copies["g1"] = [{**copy, "computers": []}]  # nobody who has it is in the group now
+    assert run(agent, "model", "--detach") == 0
+    assert agent.specs[-2][1]["name"].startswith("Model download: ")
+
+
+def computer(name, memory, *cards):
+    gib = 1024**3
+    return {"id": f"d-{name}", "name": name, "online": True, "capacity": {
+        "memory_bytes": {"contributed": memory * gib},
+        "gpus": [{"shared": True, "vram_bytes": {"contributed": int(c * gib)}} for c in cards]}}
+
+
+def test_teaches_on_several_computers_at_once(agent, tmp_path, capsys, monkeypatch, stand_ins):
+    helper_id = "0" * 8 + "-0000-4000-8000-" + "0" * 12
+    monkeypatch.setattr(agent, "run", lambda group, spec, files, job_id=None: agent.jobs.setdefault(job_id or helper_id, {
+        "id": job_id or helper_id, "room_id": group, "name": spec["name"], "spec": spec, "state": "PENDING", "log_tail": []}))
+    group = next(g for g in agent.groups if g["id"] == "g1")
+    monkeypatch.setitem(group, "devices", [computer("A", 8, 2), computer("B", 8, 6), computer("C", 8), computer("D", 2, 8),
+                                           {**computer("E", 8, 8), "online": False}])
+    examples = write(tmp_path / "faq.txt", "Q: Open?\nA: 8 to 5\n\nQ: Dogs?\nA: Yes\n")
+    assert run(agent, "teach", str(examples), "--name", "Shop", "--computers", "all", "--detach") == 0
+    assert "on 2 computers" in capsys.readouterr().err
+    _, (_, teach), (_, helper) = agent.specs
+    # What the smaller card has room for, on either of the two.
+    assert teach["resources"]["gpu"] == helper["resources"]["gpu"] == {"vram_bytes": 2 * 1024**3}
+    assert sorted(teach["placement"]["only_devices"]) == ["d-A", "d-B"] == sorted(helper["placement"]["only_devices"])
+    training = next(i for i, j in agent.jobs.items() if j["name"] == "Teach: Shop")
+    assert teach["team"] == {"port": 8790} and helper["team"] == {"port": 8790, "helps": training}
+    assert helper["name"] == "Help: Shop" and helper["command"] == [*teach["command"], "--helps", "--vram", "2048"]
+    assert "_team.py" in helper["inline_files"] and "after" not in helper and "NC_STEP" not in helper["env"]
+    assert helper["objects"] == teach["objects"] and helper["packages"] == teach["packages"]
+    assert helper["checkpoint"]["adapter"] == "none"
+
+    assert run(agent, "assist", training, "--on", "B") == 0
+    assert agent.specs[-1][1]["placement"]["only_devices"] == ["d-B"]
+    for d in group["devices"]:
+        d["capacity"]["gpus"] = computer("x", 1, 1.2)["capacity"]["gpus"]
+    assert run(agent, "assist", training) == 0  # less is shared now: it takes less
+    assert agent.specs[-1][1]["command"][-2:] == ["--vram", "1024"]
+    assert agent.specs[-1][1]["resources"]["gpu"] == {"vram_bytes": 1024**3}
+    monkeypatch.setitem(group, "devices", [computer("A", 8, 2), computer("B", 8, 6)])
+    for argv, problem in ((["teach", str(examples), "--name", "x", "--computers", "3"], "2 online computers of Lab share enough"),
+                          (["teach", str(examples), "--name", "x", "--computers", "2", "--on", "A"], "1 online computer of Lab shares enough"),
+                          (["assist", helper_id], "name the training")):
+        assert run(agent, *argv) == 2
+        assert problem in capsys.readouterr().err
+    with pytest.raises(UsageError, match="Only a training"):
+        cli.helper_spec({"spec": {"name": "x"}})
+
+
+def test_teaching_explains_what_is_missing(agent, tmp_path, capsys):
+    empty = write(tmp_path / "empty.csv", "name,price,stock\nsoap,3,4\n")
+    photo = write(tmp_path / "photo.png", "x")
+    for argv, problem in (([str(empty), "--name", "x"], "No examples found"), ([str(photo), "--name", "x"], "has no examples"),
+                          ([str(empty), "--name", "a/b"], "The name is"), ([str(empty), "--name", "x", "--model", "gpt"], "not a Hugging Face")):
+        assert run(agent, "teach", *argv) == 2
+        assert problem in capsys.readouterr().err
+    assert run(agent, "model", "Nobody taught this", "--detach") == 2
+    assert "nor a model your group taught" in capsys.readouterr().err
+    assert not agent.specs
+
+
+def test_graphics_memory_to_teach_with():
+    gib = 1024**3
+    assert cli.teach_needs("Qwen/Qwen2.5-0.5B-Instruct", True, 2 * gib) == (3 * gib, 2 * gib)
+    assert cli.teach_needs("Qwen/Qwen2.5-0.5B-Instruct", True, 0)[1] == gib
+    assert cli.teach_needs("Qwen/Qwen2.5-0.5B-Instruct", False) == (5 * gib, None)

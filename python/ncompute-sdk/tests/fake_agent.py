@@ -39,6 +39,8 @@ class FakeAgent:
         self.cancelled = []
         self.history = {}
         self.metrics = {}
+        self.taught = {}  # group id -> the models it was taught, as the host lists them
+        self.copies = {}  # group id -> its copies of downloaded models
         self.auth = []
         self.services = {}   # job id -> {"process", "port", "work", "spec"}
         self.forwards = {}   # job id -> local port
@@ -76,6 +78,8 @@ class FakeAgent:
                     return self.reply(200, agent.groups)
                 if parts[:2] == ["v1", "rooms"] and parts[3:] == ["job-history"]:
                     return self.reply(200, agent.history.get(parts[2], []))
+                if parts[:2] == ["v1", "rooms"] and parts[3:] == ["models"]:
+                    return self.reply(200, {"servers": [], "copies": agent.copies.get(parts[2], []), "taught": agent.taught.get(parts[2], [])})
                 if parts[:2] == ["v1", "jobs"] and parts[2] in agent.jobs:
                     job_id = parts[2]
                     if len(parts) == 3:
@@ -139,7 +143,7 @@ class FakeAgent:
     def pipeline(self, group_id, body):
         """Like the group host: steps in an order where each comes after the ones it names."""
         ids = {st["key"]: str(uuid.uuid4()) for st in body["steps"]}
-        pending, done = list(body["steps"]), []
+        pending, done, specs = list(body["steps"]), [], {}
         while pending:
             ready = [st for st in pending
                      if all(k in done for k in st.get("after", []) + [o["step"] for o in st.get("objects", [])])]
@@ -153,11 +157,13 @@ class FakeAgent:
                 spec["env"] = {**spec.get("env", {}), "NC_PIPELINE": body["name"], "NC_STEP": st["key"],
                                **{f"NC_AFTER_{k.upper().replace('-', '_')}": f"/nc/in/after/{ids[k]}.json"
                                   for k in st.get("after", [])}}
+                specs[st["key"]] = spec
                 self.specs.append((group_id, spec))
                 self.run(group_id, spec, st.get("files", {}), job_id=ids[st["key"]])
                 done.append(st["key"])
                 pending.remove(st)
-        return {"name": body["name"], "steps": [{"key": k, "job": {"id": ids[k], "state": "PENDING"}} for k in done]}
+        return {"name": body["name"], "steps": [{"key": k, "job": {"id": ids[k], "state": "PENDING", "room_id": group_id,
+                                                            "spec": specs[k]}} for k in done]}
 
     def run(self, group_id, spec, files, job_id=None):
         job_id = job_id or str(uuid.uuid4())
@@ -208,8 +214,11 @@ class FakeAgent:
                "PYTHONIOENCODING": "utf-8", "PYTHONPATH": os.pathsep.join([*path, SDK])}
         if spec.get("service"):
             return self.start_service(group_id, job_id, spec, args, env, work)
-        p = subprocess.run(args, env=env, cwd=work / "out", capture_output=True, text=True, encoding="utf-8",
-                           timeout=60)
+        try:
+            p = subprocess.run(args, env=env, cwd=work / "out", capture_output=True, text=True, encoding="utf-8",
+                               timeout=60)
+        except FileNotFoundError as e:  # no Node.js here: the job fails, not the request
+            p = subprocess.CompletedProcess(args, 127, "", str(e))
         result_file = work / "out" / "result.json"
         ok = p.returncode == 0
         series, step = {}, 0

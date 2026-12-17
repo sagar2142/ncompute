@@ -1,29 +1,36 @@
 import { useState } from "react";
 import { Icon } from "../components/icons";
 import { NotebookStart } from "../components/ServicePanel";
+import { TaughtModels } from "../components/TaughtModels";
 import { TileGroup, type Tile } from "../components/Tiles";
-import { Card, Columns, Empty, Notice, Page } from "../components/ui";
+import { Button, Card, Columns, Empty, Notice, Page } from "../components/ui";
 import { api } from "../lib/api";
 import { ago } from "../lib/format";
 import type { JobKind, RuntimeId } from "../lib/jobRuntimes";
 import { gpuFor } from "../lib/models";
 import { usePoll } from "../lib/store";
 import type { JobHistoryItem, RoomView } from "../lib/types";
+import { OLD_HOST, useModels } from "./AiModels";
 import { JobComposer, RUNTIME_ICON } from "./JobComposer";
 import { GroupPicker, noGroupPage, useJobRoom } from "./jobsShared";
 import { AutomationList, useAutomations } from "./Schedules";
+import { TeachModel } from "./TeachModel";
 import { JobChip } from "./Workloads";
 
-type Open = { kind: JobKind; runtime: RuntimeId } | "notebook" | null;
+type Open = { kind: JobKind; runtime: RuntimeId } | "notebook" | "teach" | null;
 
-/** AI → Train: PyTorch jobs, training on several computers, and how they are doing. */
+/** AI → Train: teaching a ready model, PyTorch jobs, training on several computers, and how they are doing. */
 export function AiTrain({ go }: { go: (p: string) => void }) {
   const { signedIn, rooms, room, setRoomId } = useJobRoom();
   const [open, setOpen] = useState<Open>(null);
+  const models = useModels(room);
   const empty = noGroupPage("Train", signedIn, rooms, go);
   if (empty) return empty;
   const canStart = !!room && room.my_role !== "viewer";
-  if (open && canStart) {
+  if (open === "teach" && canStart) {
+    return <TeachModel room={room} copies={models.data?.copies ?? []} taught={models.data?.taught ?? []} onBack={() => setOpen(null)} onStarted={() => { setOpen(null); void models.refresh(); }} />;
+  }
+  if (open && open !== "teach" && canStart) {
     const job = (id: string) => go(`workloads/${id}`);
     return (
       <Page title={open === "notebook" ? "PyTorch notebook" : "New training job"} subtitle={`Runs in ${room.name}, inside an isolated container, within each computer owner's limits.`}
@@ -35,11 +42,27 @@ export function AiTrain({ go }: { go: (p: string) => void }) {
     );
   }
   return (
-    <Page title="Train" subtitle={room ? `Train models with PyTorch on the computers in ${room.name}. Every training is a job: follow its output, files and metrics under Run jobs.` : undefined}
+    <Page title="Train" subtitle={room ? `Teach a ready model from your own examples, or train with PyTorch, on the computers in ${room.name}.` : undefined}
       actions={<GroupPicker rooms={rooms} room={room} onChange={setRoomId} />}>
+      {room && <Taught room={room} models={models} go={go} onTeach={canStart ? () => setOpen("teach") : undefined} />}
       {room && canStart && <Start room={room} onOpen={setOpen} />}
       {room && <Runs key={room.id} room={room} go={go} canStart={canStart} />}
     </Page>
+  );
+}
+
+function Taught({ room, models, go, onTeach }: { room: RoomView; models: ReturnType<typeof useModels>; go: (p: string) => void; onTeach?: () => void }) {
+  const { data, error } = models;
+  // A host that does not know taught models would let go of what they learned after an hour.
+  const old = error?.status === 404 || (!!data && !data.taught);
+  const teach = onTeach && !old && data && <Button variant="primary" onClick={onTeach}><Icon.Sparkle size={13} /> Teach a model</Button>;
+  return (
+    <Card title="Taught models" pad={false} aside={!!data?.taught?.length && teach}>
+      {old ? <div className="p-5"><Notice tone="warn">{error ? OLD_HOST : "The group host runs an older Ncompute that does not keep taught models. Update it to teach one."}</Notice></div>
+        : !data ? <p className="p-5 text-xs text-ink-3">{error ? error.message : "Loading…"}</p>
+        : data.taught!.length ? <TaughtModels room={room} models={data} go={go} onChanged={models.refresh} />
+        : <div className="p-5"><Empty title="Teach a model what you know" action={teach}>Give a ready model your questions and the answers you want. It practises on a graphics card in the group for some minutes, and then you chat with it.</Empty></div>}
+    </Card>
   );
 }
 
@@ -48,7 +71,7 @@ function Start({ room, onOpen }: { room: RoomView; onOpen: (o: Open) => void }) 
   const best: RuntimeId = gpuFor(room, 1024) ? "cuda" : "pytorch";
   const job = (kind: JobKind, runtime: RuntimeId) => () => onOpen({ kind, runtime });
   const train: Tile[] = [
-    { icon: RUNTIME_ICON.pytorch(17), title: "PyTorch on the CPU", text: "Train or run a model without a graphics card.", tags: ["PyTorch 2.5"], go: job("script", "pytorch") },
+    { icon: RUNTIME_ICON.pytorch(17), title: "PyTorch on the CPU", text: "Train or run a model without a graphics card.", tags: ["PyTorch 2.14"], go: job("script", "pytorch") },
     { icon: RUNTIME_ICON.cuda(17), title: "PyTorch on a GPU", text: "CUDA training with checkpoints that survive a move.", tags: ["CUDA 13"], go: job("script", "cuda") },
     { icon: <Icon.Network size={17} />, title: "Multi-PC training", text: "One model trained on 2 to 8 GPU computers.", tags: ["CUDA 13"], go: job("training", "cuda") },
   ];
@@ -58,7 +81,7 @@ function Start({ room, onOpen }: { room: RoomView; onOpen: (o: Open) => void }) 
     { icon: <Icon.Code size={17} />, title: "PyTorch notebook", text: "JupyterLab on a group computer, opened here.", tags: ["Jupyter"], go: () => onOpen("notebook") },
   ];
   return (
-    <Card title="Start">
+    <Card title="Write your own training">
       <div className="@container flex flex-col gap-5">
         <TileGroup label="Train a model" tiles={train} />
         <TileGroup label="Try and compare" tiles={explore} />

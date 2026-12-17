@@ -316,7 +316,7 @@ pub async fn pin(
     Json(req): Json<PinRequest>,
 ) -> ApiResult<ObjectView> {
     let r = sqlx::query(
-        "SELECT o.id FROM objects o JOIN jobs j ON j.id = o.scope_job
+        "SELECT o.id, m.role FROM objects o JOIN jobs j ON j.id = o.scope_job
          JOIN room_members m ON m.room_id = j.room_id AND m.account_id = $3
          JOIN room_devices rd ON rd.room_id = j.room_id AND rd.device_id = $4
          WHERE o.scope_job = $1 AND o.name = $2",
@@ -329,6 +329,11 @@ pub async fn pin(
     .await?
     .ok_or_else(|| AppError::not_found("object not found, or the device is not in its room"))?;
     let id: uuid::Uuid = r.get(0);
+    if !nc_api::control::RoomRole::parse(&r.get::<String, _>(1)).is_some_and(|r| r.can_submit()) {
+        return Err(AppError::forbidden(
+            "viewers cannot place data on the group's computers",
+        ));
+    }
     let v = view(&s, id).await?;
     if !v.holders.contains(&req.device_id) {
         let mut tx = s.pool.begin().await?;

@@ -161,6 +161,47 @@ fn five_layers_are_distinct() {
     assert_eq!(v.gpus[0].vram_bytes.contributed, 3 << 30);
 }
 
+/// Found by the nightly run on a 2-core computer: a job for both shared cores waited forever,
+/// because the operating system itself always uses a little.
+#[test]
+fn background_load_does_not_block_a_job_for_every_shared_core() {
+    let mut inv = inventory();
+    inv.cpu.logical_cores = 2;
+    let mut p = policy();
+    p.cpu.max_cores = 2;
+    p.cpu.max_utilization_pct = 100;
+    let a = open();
+    let l = ResourceLedger::new();
+    let schedulable = |busy_pct: f32, ours: u64| {
+        let s = sample(busy_pct);
+        let u = Utilization {
+            cpu_millicores: ours,
+            ..Default::default()
+        };
+        l.view(CapacityInputs {
+            inventory: &inv,
+            sample: Some(&s),
+            policy: &p,
+            admission: &a,
+            utilized: &u,
+        })
+        .cpu_millicores
+        .schedulable()
+    };
+    assert_eq!(schedulable(0.0, 0), 2000);
+    assert_eq!(schedulable(3.0, 0), 2000);
+    assert_eq!(schedulable(10.0, 0), 2000);
+    // The owner's own work counts in full.
+    assert_eq!(schedulable(15.0, 0), 1800);
+    assert_eq!(schedulable(20.0, 0), 1600);
+    assert_eq!(schedulable(50.0, 0), 1000);
+    assert_eq!(schedulable(100.0, 0), 0);
+    // Our own jobs are not counted twice, with or without background load.
+    assert_eq!(schedulable(53.0, 1000), 2000);
+    // A stale reading of our jobs above the measured load changes nothing.
+    assert_eq!(schedulable(5.0, 1000), 2000);
+}
+
 #[test]
 fn reserve_until_full_then_explain() {
     let inv = inventory();

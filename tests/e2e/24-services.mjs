@@ -1,10 +1,11 @@
 // Scenario 24: a service job reached from another computer. A submits a small web server
-// (service: port 8080, share "me") pinned to B; A forwards a local port to it
+// (service: port 8080, share "me", a password in its environment) pinned to B; A forwards a local port to it
 // (POST /v1/jobs/{id}/service/open), which A's agent carries over the peer network to B, where
 // B's agent relays it into the sandbox. Verifies: the service becomes ready; requests through
 // A's local port reach it (GET, a 2 MiB body byte for byte, a POST echoed back, 8 at once); the
 // forward is listed and counts its connections; closing it frees the port; "Stop and keep
-// files" (POST /v1/jobs/{id}/stop) ends it as SUCCEEDED with the result it wrote on SIGTERM.
+// files" (POST /v1/jobs/{id}/stop) ends it as SUCCEEDED with the result it wrote on SIGTERM. B's
+// owner, another member, can neither open the service from B, where it runs, nor read its password.
 import { createHash } from "node:crypto";
 import { connect } from "node:net";
 import { A_DIR, agent, B_DIR, B_NAME, follow, shareForTest, sleep, spec, waitSchedulable } from "./agent.mjs";
@@ -59,6 +60,7 @@ server.serve_forever()
 
 const job = await A.post(`/v1/rooms/${room.id}/jobs`, spec("service-e2e", script, {
   service: { port: 8080, share: "me" },
+  env: { SERVICE_PASSWORD: "only-for-a", COLOUR: "green" },
   placement: { prefer_device: null, avoid_devices: [], pin_device: bId },
   estimate: { class: "cpu-batch", reference_runtime_s: 60, work_units: null, long_running: true },
   max_retries: 0,
@@ -104,6 +106,17 @@ check(echoed.len === payload.length && echoed.sha256 === createHash("sha256").up
 
 const many = await Promise.all(Array.from({ length: 8 }, () => fetch(`${fwd.url}/`).then((r) => r.text())));
 check(many.every((t) => t === "hello from the service"), "8 connections at once are all served");
+
+// The service is A's alone, also on the computer that runs it.
+const fromB = await B.get(`/v1/jobs/${job.id}/service`);
+console.log(`  from B: ready ${fromB.ready}, ${fromB.reason}`);
+check(!fromB.ready && /may not connect/.test(fromB.reason ?? ""), "B's app may not open A's service, although it runs on B");
+const opened = await B.post(`/v1/jobs/${job.id}/service/open`, { port: 0 });
+const answer = await fetch(`${opened.url}/`).then((r) => r.text(), () => null);
+check(answer === null, "a port B opens for it carries nothing");
+await B.del(`/v1/jobs/${job.id}/service/open`);
+const seenByB = (await B.get(`/v1/jobs/${job.id}`)).spec.env;
+check(seenByB.SERVICE_PASSWORD === "(hidden)" && seenByB.COLOUR === "green", "B's owner sees that there is a password, not the password");
 
 const listed = (await A.get("/v1/services/forwards")).find((f) => f.job_id === job.id);
 console.log(`  forward listed: port ${listed?.port}, ${listed?.connections} connections, last error ${listed?.last_error ?? "none"}`);

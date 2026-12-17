@@ -12,19 +12,25 @@ lines (``: waiting 2``, ignored by every client that does not look for them), an
 that goes away, while waiting or while its answer is generated, gives its turn to the next.
 Needs ``torch`` (the PyTorch environments) and ``transformers`` (installed as packages).
 
-    python _serve_model.py --model DIR --name OWNER/MODEL --port 8000 [--threads N]
+With ``--adapter`` it answers as a taught model: the model and what ``_finetune_model.py`` added
+to it (``_lora.py`` comes along with this file then).
+
+    python _serve_model.py --model DIR --name OWNER/MODEL --port 8000 [--threads N] [--adapter DIR [--bits 4]]
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import select
 import signal
 import socket
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -59,6 +65,28 @@ class BadRequest(Exception):
     pass
 
 
+def _local(host) -> bool:
+    """Whether a name is this computer's own. Containers on it call it host.docker.internal."""
+    host = (host or "").lower().rstrip(".")
+    return (host in ("localhost", "::1", "host.docker.internal") or host.endswith(".localhost")
+            or re.fullmatch(r"127(\.\d{1,3}){3}", host) is not None)
+
+
+def from_a_website(host, origin) -> bool:
+    """A website open in the browser can send requests to 127.0.0.1 too, and would get answers
+    by giving its own name that address. Its name shows in `Host` or `Origin`; programs
+    and pages served by this computer have neither."""
+    try:
+        if host and not _local(urllib.parse.urlsplit(f"//{host}").hostname):
+            return True
+        if not origin:
+            return False
+        page = urllib.parse.urlsplit(origin)
+        return origin == "null" or (page.scheme in ("http", "https") and not _local(page.hostname))
+    except ValueError:
+        return True
+
+
 class Turns:
     """One at a time, in the order they came."""
 
@@ -91,7 +119,8 @@ class Turns:
 
 
 class Model:
-    def __init__(self, path: str, name: str, threads: int):
+    def __init__(self, path: str, name: str, threads: int, adapter: str | None = None, bits: int = 16):
+        os.environ["HF_HUB_OFFLINE"] = "1"  # the model is here; nothing is asked or told outside
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -103,7 +132,13 @@ class Model:
         dtype = torch.float16 if self.device == "cuda" else torch.float32
         t = time.time()
         self.tok = AutoTokenizer.from_pretrained(path)
-        self.model = AutoModelForCausalLM.from_pretrained(path, torch_dtype=dtype).to(self.device).eval()
+        if adapter:
+            import _lora
+
+            self.model = _lora.load(path, self.device, dtype, bits if self.device == "cuda" else 16)
+            print(f"{_lora.apply(self.model, adapter)} layers changed by what it was taught", flush=True)
+        else:
+            self.model = AutoModelForCausalLM.from_pretrained(path, dtype=dtype).to(self.device).eval()
         self.context = int(getattr(self.model.config, "max_position_embeddings", 0) or 4096)
         self.turns = Turns()
         self.served = 0
@@ -120,10 +155,7 @@ class Model:
             role = "system" if m["role"] == "developer" else m["role"]
             clean.append({"role": role, "content": _text(m.get("content"))})
         if self.tok.chat_template:
-            ids = self.tok.apply_chat_template(clean, add_generation_prompt=True, tokenize=True)
-            if isinstance(ids, dict):  # newer tokenizers return a BatchEncoding
-                ids = ids["input_ids"]
-            return list(ids)
+            return list(self.tok.apply_chat_template(clean, add_generation_prompt=True, tokenize=True, return_dict=False))
         prompt = "".join(f"{m['role']}: {m['content']}\n" for m in clean) + "assistant: "
         return self.encode_text(prompt)
 
@@ -267,7 +299,17 @@ def handler(model: Model):
             except (OSError, ValueError):
                 return True
 
+        def _refused(self) -> bool:
+            if not from_a_website(self.headers.get("Host"), self.headers.get("Origin")):
+                return False
+            self.close_connection = True  # its body is not read
+            self._error(403, "websites may not use this model: call it at http://127.0.0.1 or http://localhost",
+                        "permission_error")
+            return True
+
         def do_GET(self):
+            if self._refused():
+                return
             path = self.path.split("?")[0].rstrip("/")
             if path in ("/health", ""):
                 self._json(200, {"status": "ok", "model": model.name})
@@ -280,6 +322,8 @@ def handler(model: Model):
                 self._error(404, f"no route {path}")
 
         def do_POST(self):
+            if self._refused():
+                return
             path = self.path.split("?")[0].rstrip("/")
             if path not in ("/v1/chat/completions", "/v1/completions"):
                 self._error(404, f"no route {path}")
@@ -398,8 +442,11 @@ def main(argv: list[str]) -> int:
     p.add_argument("--name", required=True, help="the model's name in the API, like Qwen/Qwen2.5-0.5B-Instruct")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--threads", type=int, default=0, help="CPU threads (0: PyTorch's default)")
+    p.add_argument("--adapter", help="the folder with what the model was taught")
+    p.add_argument("--bits", type=int, choices=(4, 16), default=16,
+                   help="with --adapter, on a graphics card: 4 takes about a third of the memory and answers more slowly")
     a = p.parse_args(argv)
-    model = Model(a.model, a.name, a.threads)
+    model = Model(a.model, a.name, a.threads, a.adapter, a.bits)
     server = ThreadingHTTPServer(("127.0.0.1", a.port), handler(model))
     server.daemon_threads = True
     # Asked to stop (the service is stopped): finish the request in progress, then exit.

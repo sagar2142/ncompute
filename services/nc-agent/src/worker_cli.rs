@@ -194,7 +194,7 @@ mod tests {
         assert!(
             !policy
                 .workloads
-                .image_allowed("ncompute/worker-pytorch:2.5-cpu")
+                .image_allowed("ncompute/worker-pytorch:2.14.1-cpu")
         );
         assert!(!policy.workloads.allow_gpu);
     }

@@ -35,6 +35,7 @@ fn candidate(name: &str) -> Candidate {
         },
         sandbox_available: true,
         job_workspaces: true,
+        teams: true,
         image_cached: Some(true),
         on_battery: false,
         owner_busy: None,
@@ -86,6 +87,7 @@ fn spec() -> JobSpec {
         installs: None,
         after: vec![],
         service: None,
+        team: None,
     }
 }
 
@@ -124,6 +126,29 @@ fn filters_explain_every_rejection() {
     assert!(why("hot").contains("THROTTLING"));
     assert!(why("small").contains("cpu"));
     assert!(why("nodocker").contains("sandbox"));
+}
+
+/// Ncompute's own job environments come from the group or the release page, so a computer has to
+/// have them first. Any other image is fetched when the job starts.
+#[test]
+fn a_job_environment_must_be_there() {
+    let mut without = candidate("without");
+    without.image_cached = Some(false);
+    without.policy.workloads.allowed_images = vec!["*".into()];
+    let mut s = spec();
+    let d = place(&req(&s), std::slice::from_ref(&without));
+    assert_eq!(
+        d.candidates[0].rejections,
+        ["job environment ncompute/worker-python:3.12-cpu is not ready"]
+    );
+    let with = candidate("with");
+    let d = place(&req(&s), &[without.clone(), with.clone()]);
+    assert_eq!(d.chosen, Some(with.device_id));
+    s.image = "python:3.12-slim".into();
+    assert_eq!(
+        place(&req(&s), &[without.clone()]).chosen,
+        Some(without.device_id)
+    );
 }
 
 #[test]
@@ -325,6 +350,25 @@ fn the_devices_own_admission_rule_decides_what_it_is_offered() {
         place(&req(&plain), std::slice::from_ref(&warm)).chosen,
         Some(warm.device_id)
     );
+}
+
+#[test]
+fn a_waiting_job_says_first_what_holds_back_the_computers_it_may_use() {
+    let mut all: Vec<Candidate> = ["a", "b", "c", "d", "e"].map(candidate).into();
+    all[3].online = false;
+    let mut s = spec();
+    s.placement.only_devices = vec![all[3].device_id, all[4].device_id];
+    let failed_before = [all[4].device_id];
+    let mut r = req(&s);
+    r.excluded = &failed_before;
+    assert_eq!(
+        place(&r, &all).summary,
+        "no eligible device among 5: e (excluded after a previous rejection or failure); \
+         d (offline); 3 more"
+    );
+    // Nobody is left that the job may use: then why, for the others.
+    let d = place(&r, &all[..3]);
+    assert!(d.summary.contains("a (not one of"), "{}", d.summary);
 }
 
 #[test]

@@ -168,3 +168,15 @@ pub async fn register_device(http: &reqwest::Client, base: &str, user: &str, nam
         _dir: dir,
     }
 }
+
+/// The job environments a computer of the tests has: those of the app.
+pub fn standard_images() -> Vec<String> {
+    [
+        "ncompute/worker-python:3.12-cpu",
+        "ncompute/worker-pytorch:2.14.1-cpu",
+        nc_core::job::NODE_IMAGE,
+        nc_core::job::PYTORCH_CUDA_IMAGE,
+    ]
+    .map(Into::into)
+    .into()
+}

@@ -227,6 +227,11 @@ fn valid_key(k: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
 }
 
+/// The environment variable naming the file with the result of step `key`.
+fn after_env(key: &str) -> String {
+    format!("NC_AFTER_{}", key.to_ascii_uppercase().replace('-', "_"))
+}
+
 /// Order the steps so each comes after the steps it runs after. `Err` names the problem.
 pub(crate) fn order(steps: &[(String, Vec<String>)]) -> Result<Vec<usize>, String> {
     if steps.is_empty() {
@@ -236,6 +241,7 @@ pub(crate) fn order(steps: &[(String, Vec<String>)]) -> Result<Vec<usize>, Strin
         return Err(format!("A pipeline has at most {MAX_STEPS} steps."));
     }
     let mut index = HashMap::new();
+    let mut names = HashMap::new();
     for (i, (key, _)) in steps.iter().enumerate() {
         if !valid_key(key) {
             return Err(format!(
@@ -244,6 +250,13 @@ pub(crate) fn order(steps: &[(String, Vec<String>)]) -> Result<Vec<usize>, Strin
         }
         if index.insert(key.as_str(), i).is_some() {
             return Err(format!("Two steps are called {key:?}."));
+        }
+        // A step finds the result of another under this name.
+        if let Some(other) = names.insert(after_env(key), key) {
+            return Err(format!(
+                "Steps {other:?} and {key:?} are too alike: both results would be {}.",
+                after_env(key)
+            ));
         }
     }
     let mut waits = vec![0usize; steps.len()];
@@ -356,7 +369,7 @@ pub async fn submit(
         spec.env.insert("NC_STEP".into(), st.key.clone());
         for a in &st.after {
             spec.env.insert(
-                format!("NC_AFTER_{}", a.to_ascii_uppercase().replace('-', "_")),
+                after_env(a),
                 format!("/nc/in/after/{}.json", ids[a.as_str()]),
             );
         }
@@ -460,6 +473,12 @@ mod tests {
             order(&shape(&[("a", &[]), ("a", &[])]))
                 .unwrap_err()
                 .contains("Two steps")
+        );
+        assert!(
+            order(&shape(&[("a-b", &[]), ("a_b", &[])]))
+                .unwrap_err()
+                .contains("NC_AFTER_A_B"),
+            "one environment variable for two results"
         );
         assert!(order(&shape(&[("Bad Key", &[])])).is_err());
         assert!(order(&[]).is_err());

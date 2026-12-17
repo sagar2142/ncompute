@@ -91,7 +91,7 @@ def test_computers_groups_and_gpus(agent):
     assert spec["resources"]["gpu"] == {"vram_bytes": 512 * 1024**2}
     assert spec["name"] == "tiny"
     cell(agent, "--runtime pytorch", "1")
-    assert agent.specs[-1][1]["image"] == "ncompute/worker-pytorch:2.5-cpu"
+    assert agent.specs[-1][1]["image"] == "ncompute/worker-pytorch:2.14.1-cpu"
 
 
 def test_mistakes_are_reported_before_anything_is_sent(agent):

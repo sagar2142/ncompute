@@ -8,7 +8,9 @@
 //! Serving side ([`PeerHandler`]): the device running the job asks the control plane whether
 //! the requesting device may connect (cached briefly), then relays the stream into the
 //! sandbox with [`nc_executor::Sandbox::connect_port`]. Nothing else of the device is
-//! reachable: only the declared port of a service job it runs, inside that job's sandbox.
+//! reachable: only the declared port of a service job it runs, inside that job's sandbox. A
+//! training that takes helpers (`JobSpec::team`) is reached the same way, by the computers that
+//! run its helpers ([`crate::teams`]).
 
 use crate::control::{self, ControlError};
 use crate::state::Shared;
@@ -16,7 +18,7 @@ use async_trait::async_trait;
 use nc_api::control::{JobView, ServiceAccess};
 use nc_core::job::JobState;
 use nc_core::{DeviceId, JobId};
-use nc_executor::relay::{PortConnection, RelayError, bridge};
+use nc_executor::relay::{PortConnection, RelayError, Until, bridge};
 use nc_proto::v1::{self, Channel, Envelope, StreamHello, envelope};
 use nc_proto::{read_msg, write_msg};
 use nc_transport::StreamHandler;
@@ -27,6 +29,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 /// How long the control plane's answer about a device's access is reused.
@@ -38,11 +41,17 @@ const HOLDER_FOR: Duration = Duration::from_secs(5);
 const CHECK_EVERY: Duration = Duration::from_secs(15);
 /// Most forwards one agent keeps open.
 const MAX_FORWARDS: usize = 32;
+/// Most connections one computer keeps open to the services here. They share its streams with
+/// file transfers (QUIC allows 100 at a time), which must not wait for a forgotten browser tab;
+/// and each takes a process in the sandbox.
+const MAX_FROM_PEER: usize = 48;
 /// Opening the stream to the device running the job.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often an open connection's access is checked again (just after the cached answer
 /// expires), so a member removed from the group, or a device that left it, is cut off.
 const RECHECK_EVERY: Duration = Duration::from_secs(31);
+
+const DENIED: &str = "this computer may not connect to that service";
 
 /// The group host's answer for a device and a job: allowed, the service's port, when asked.
 type Access = (bool, Option<u16>, Instant);
@@ -51,6 +60,21 @@ type Access = (bool, Option<u16>, Instant);
 pub struct Tunnels {
     access: Mutex<HashMap<(JobId, DeviceId), Access>>,
     forwards: Mutex<HashMap<JobId, Arc<Forward>>>,
+    /// Connections served per computer.
+    served: Mutex<HashMap<DeviceId, Arc<Semaphore>>>,
+}
+
+impl Tunnels {
+    /// A place for one more connection of `peer`, held until it is dropped.
+    fn admit(&self, peer: DeviceId) -> Option<OwnedSemaphorePermit> {
+        let mut served = self.served.lock();
+        served.retain(|_, s| s.available_permits() < MAX_FROM_PEER);
+        let places = served
+            .entry(peer)
+            .or_insert_with(|| Arc::new(Semaphore::new(MAX_FROM_PEER)))
+            .clone();
+        places.try_acquire_owned().ok()
+    }
 }
 
 struct Forward {
@@ -253,7 +277,7 @@ pub async fn request(
         let (r, w) = tokio::io::split(far);
         match target {
             Target::Local(conn) => {
-                let _ = bridge(r, w, conn).await;
+                let _ = bridge(r, w, conn, Until::ServerEnds).await;
             }
             Target::Peer(send, recv) => pipe(r, w, send, recv).await,
         }
@@ -352,24 +376,36 @@ async fn carry(s: &Shared, job: JobId, fwd: &Forward, tcp: TcpStream) -> Result<
     let (r, w) = tcp.into_split();
     match target {
         Target::Local(conn) => {
-            bridge(r, w, conn).await.map_err(|e| e.to_string())?;
+            bridge(r, w, conn, Until::ServerEnds)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         Target::Peer(send, recv) => pipe(r, w, send, recv).await,
     }
     Ok(())
 }
 
-enum Target {
+pub(crate) enum Target {
     Local(PortConnection),
     Peer(quinn::SendStream, quinn::RecvStream),
 }
 
 /// Reach the service's port on `holder` (or check that it accepts connections: `probe`).
-async fn connect(s: &Shared, job: JobId, holder: DeviceId, probe: bool) -> Result<Target, String> {
+pub(crate) async fn connect(
+    s: &Shared,
+    job: JobId,
+    holder: DeviceId,
+    probe: bool,
+) -> Result<Target, String> {
     let me = s.control.read().device_id;
     if me == Some(holder) {
         let (cid, port) = crate::executor::service_target(s, job)
             .ok_or_else(|| "the service is not running on this computer".to_string())?;
+        // Running it here does not make it this computer's: another member's service follows
+        // the same rule as from any other computer.
+        if !may_connect(s, job, holder).await?.0 {
+            return Err(DENIED.into());
+        }
         let sandbox = s.executor.sandbox().ok_or("the sandbox is unavailable")?;
         return sandbox
             .connect_port(&cid, port, probe)
@@ -408,7 +444,7 @@ async fn connect(s: &Shared, job: JobId, holder: DeviceId, probe: bool) -> Resul
         match reply.body {
             Some(envelope::Body::TunnelReady(_)) => Ok((send, recv)),
             Some(envelope::Body::Error(e)) => Err(match e.code.as_str() {
-                "DENIED" => "this computer may not connect to that service".to_string(),
+                "DENIED" => DENIED.to_string(),
                 "NOT_HERE" => "the service is not running there any more".to_string(),
                 "UNSUPPORTED" => {
                     "the computer running the service has an older app version".to_string()
@@ -424,7 +460,7 @@ async fn connect(s: &Shared, job: JobId, holder: DeviceId, probe: bool) -> Resul
     Ok(Target::Peer(send, recv))
 }
 
-fn relay_message(e: RelayError) -> String {
+pub(crate) fn relay_message(e: RelayError) -> String {
     match e {
         RelayError::NotReady(r) => format!("the service is not accepting connections yet ({r})"),
         RelayError::Exec(e) => format!("could not reach the service's sandbox: {e}"),
@@ -432,7 +468,7 @@ fn relay_message(e: RelayError) -> String {
 }
 
 /// Copy a local connection to and from a fabric stream. The service's side ending ends it.
-async fn pipe(
+pub(crate) async fn pipe(
     mut r: impl AsyncRead + Unpin,
     mut w: impl AsyncWrite + Unpin,
     mut send: quinn::SendStream,
@@ -502,8 +538,21 @@ async fn serve(
         return;
     };
     let id = req.request_id;
+    let Some(_place) = s.tunnels.admit(peer) else {
+        let many = format!(
+            "too many connections to services on that computer (at most {MAX_FROM_PEER}): close some first"
+        );
+        let _ = write_msg(&mut send, &error(id, "BUSY", many)).await;
+        let _ = send.finish();
+        return;
+    };
     let reply = match open_here(s, peer, req).await {
         Ok((job, conn, probe)) => {
+            // A helper that is gone must not keep its training waiting.
+            let until = match crate::executor::is_team(s, job) {
+                true => Until::EitherEnds,
+                false => Until::ServerEnds,
+            };
             let ready = Envelope {
                 request_id: id,
                 body: Some(envelope::Body::TunnelReady(v1::TunnelReady {})),
@@ -513,7 +562,7 @@ async fn serve(
                 return;
             }
             tokio::select! {
-                r = bridge(recv, send, conn) => {
+                r = bridge(recv, send, conn, until) => {
                     if let Err(e) = r {
                         tracing::debug!(%peer, error = %e, "service tunnel ended with error");
                     }
@@ -572,10 +621,7 @@ async fn open_here(
                     serde_json::json!({ "job": job, "peer": peer }),
                 )
                 .await;
-            return Err((
-                "DENIED",
-                "this computer may not connect to that service".into(),
-            ));
+            return Err(("DENIED", DENIED.into()));
         }
         Err(e) => return Err(("UNAVAILABLE", format!("could not check access: {e}"))),
     }
@@ -622,4 +668,23 @@ async fn may_connect(
     cache.retain(|_, (ok, _, at)| at.elapsed() < if *ok { ALLOWED_FOR } else { DENIED_FOR });
     cache.insert((job, peer), (a.allowed, a.port, Instant::now()));
     Ok((a.allowed, a.port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_computer_cannot_take_every_connection() {
+        let t = Tunnels::default();
+        let (a, b) = (DeviceId::new(), DeviceId::new());
+        let mut held: Vec<_> = (0..MAX_FROM_PEER).map(|_| t.admit(a).unwrap()).collect();
+        assert!(t.admit(a).is_none());
+        assert!(t.admit(b).is_some(), "others are not affected");
+        held.pop();
+        assert!(t.admit(a).is_some(), "a closed connection makes room");
+        drop(held);
+        let _ = t.admit(b);
+        assert!(!t.served.lock().contains_key(&a), "nothing is kept for it");
+    }
 }

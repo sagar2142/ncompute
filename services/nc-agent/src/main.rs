@@ -19,6 +19,7 @@ mod joincode;
 mod peers;
 mod state;
 mod storage;
+mod teams;
 mod telemetry_loop;
 mod trust;
 mod tunnel;
@@ -129,7 +130,7 @@ async fn main() -> anyhow::Result<()> {
             "plain-http control planes on private LAN addresses are allowed (testing only)"
         );
     }
-    tracing::info!(data_dir = %data_dir.display(), version = env!("CARGO_PKG_VERSION"), "starting nc-agent");
+    tracing::info!(data_dir = %data_dir.display(), version = env!("NC_VERSION"), "starting nc-agent");
 
     let identity = Arc::new(
         nc_identity::DeviceIdentity::load_or_create_device(
@@ -339,7 +340,7 @@ fn write_endpoint_file(dir: &std::path::Path, port: u16, token: &str) -> anyhow:
         token: token.to_string(),
         pid: std::process::id(),
         started_at: chrono::Utc::now(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: env!("NC_VERSION").into(),
     };
     let path = dir.join("agent.json");
     let tmp = tempfile::NamedTempFile::new_in(dir)?;

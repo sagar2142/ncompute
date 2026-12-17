@@ -317,7 +317,12 @@ export const controlPlane = {
   args: (process.env.NC_E2E_CP_ARGS ?? "--lease-ttl-s 15 --lease-grace-s 5").split(" ").filter(Boolean),
   stop() {
     try {
-      if (WINDOWS) execSync("taskkill /F /IM nc-control-plane.exe", { stdio: "ignore" });
+      // Only the one on the test's port: another group may be hosted on this computer.
+      if (WINDOWS) {
+        const pid = execSync("netstat -ano -p TCP", { encoding: "utf8" })
+          .match(new RegExp(`:${new URL(CP_URL).port}\\s+\\S+\\s+LISTENING\\s+(\\d+)`))?.[1];
+        if (pid) execSync(`taskkill /F /FI "IMAGENAME eq nc-control-plane.exe" /FI "PID eq ${pid}"`, { stdio: "ignore" });
+      }
       // By command line: Linux cuts process names to 15 characters ("nc-control-plan"), so
       // `pkill -x nc-control-plane` matched nothing and the control plane kept running.
       else execFileSync("pkill", ["-9", "-f", "/nc-control-plane( |$)"], { stdio: "ignore" });
@@ -345,7 +350,7 @@ export const controlPlane = {
   start() {
     const fd = openSync(this.log, "a");
     // Two-device runs bind the LAN address (NC_E2E_CP_BIND=0.0.0.0:47700).
-    spawn(this.bin, ["--bind", process.env.NC_E2E_CP_BIND ?? "127.0.0.1:47700", ...this.args], {
+    spawn(this.bin, ["--bind", process.env.NC_E2E_CP_BIND ?? new URL(CP_URL).host, ...this.args], {
       detached: true,
       stdio: ["ignore", fd, fd],
       env: { ...process.env, NC_DATABASE_URL: this.db, RUST_LOG: "info" },

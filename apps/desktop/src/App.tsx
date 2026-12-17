@@ -1,12 +1,14 @@
 import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from "react";
 import { BrandMark } from "./components/BrandMark";
 import { Icon } from "./components/icons";
-import { Avatar, Button, cx, Dot, Menu, MenuItem, Modal, Notice, pageWidth, StatusBadge, Toggle } from "./components/ui";
+import { Avatar, Button, cx, Dot, Menu, MenuItem, Modal, Notice, pageWidth, StatusBadge } from "./components/ui";
 import { api } from "./lib/api";
 import { useJobAlerts } from "./lib/jobAlerts";
 import { AgentProvider, useAgent, usePoll, useTelemetry } from "./lib/store";
 import { SidebarUpdate, UpdateDot, UpdateMemo, WhatsNew } from "./components/UpdateNotice";
+import { SharingSwitch } from "./components/SharingSwitch";
 import { useTrayFeedback } from "./components/Tray";
+import { batteryLabel } from "./lib/sharingState";
 import { UpdateProvider, useUpdates, type UpdateInfo } from "./lib/updates";
 import { HostGroupScreen, JoinInviteDialog, ReconnectScreen, useAccountName } from "./pages/Auth";
 import { Home } from "./pages/Home";
@@ -450,7 +452,7 @@ function SectionTabs({ pages, page, go }: { pages: { id: PageId; label: string }
 /** On its own, so a new reading every two seconds does not redraw the whole window. */
 function Health() {
   const { latest } = useTelemetry();
-  return latest ? <StatusBadge state={latest.health.overall} size="md" /> : null;
+  return latest ? <StatusBadge state={latest.health.overall} battery={batteryLabel(latest.sample.power.on_ac, latest.health.subsystems)} size="md" /> : null;
 }
 
 /** Always visible: where you are, health, the sharing switch, the emergency stop, the account. */
@@ -461,19 +463,8 @@ function TopBar({ go, section, tab }: { go: (p: string) => void; section: string
   const [stopping, setStopping] = useState(false);
   const [stopPending, setStopPending] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
-  const [sharingError, setSharingError] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [result, setResult] = useState<string | null>(null);
-  const on = !!policy.data?.enabled;
-  const toggle = async (v: boolean) => {
-    if (!policy.data) return;
-    try {
-      await api.saveSharing({ ...policy.data, enabled: v });
-    } catch (error) {
-      setSharingError(error instanceof Error ? error.message : String(error));
-    }
-    await policy.refresh();
-  };
   return (
     <header className="z-20 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-line bg-bg px-4 sm:gap-4 sm:px-8">
       <div className="flex min-w-0 items-center gap-2 text-[13px]">
@@ -484,13 +475,7 @@ function TopBar({ go, section, tab }: { go: (p: string) => void; section: string
       <div className="flex shrink-0 items-center gap-3">
         <span className="hidden text-xs text-ink-2 lg:inline">{status?.device_name}</span>
         <Health />
-        <div className="flex h-8 items-center gap-2.5 rounded-[6px] bg-surface px-2.5"
-          title={on && status?.owner_busy ? "Shared work is held back while you use this computer (This PC → Sharing)" : undefined}>
-          <span className={cx("text-xs font-medium", on ? "text-ink" : "text-ink-2")}>
-            {!on ? "Paused" : status?.owner_busy ? (status.owner_busy.includes("game mode") ? "Game mode" : "You're active") : "Sharing"}
-          </span>
-          <Toggle checked={on} onChange={toggle} label="Share this computer" disabled={!policy.data} />
-        </div>
+        <SharingSwitch go={go} className="bg-surface" />
         <Button variant="stop" aria-label="Stop everything" onClick={() => { setStopError(null); setStopping(true); }} title="Stop every job here and turn sharing off">
           <Icon.Stop size={13} /> <span className="hidden md:inline">Stop everything</span>
         </Button>
@@ -614,11 +599,6 @@ function TopBar({ go, section, tab }: { go: (p: string) => void; section: string
           <p className="text-[13px] text-ink-2">{result}</p>
         </Modal>
       )}
-      {sharingError && (
-        <Modal title="Sharing settings" onClose={() => setSharingError(null)} footer={<Button onClick={() => setSharingError(null)}>OK</Button>}>
-          <Notice tone="error">{sharingError}</Notice>
-        </Modal>
-      )}
     </header>
   );
 }
@@ -631,10 +611,7 @@ function Starting({ reason }: { reason: string | null }) {
   }, []);
   return (
     <div className="flex h-full flex-col items-center justify-center gap-5 bg-bg px-8 text-center">
-      <svg width="48" height="48" viewBox="0 0 32 32" aria-hidden>
-        <rect width="32" height="32" rx="7" fill="var(--accent)" />
-        <path d="M9 23V9l14 14V9" stroke="#fff" strokeWidth="3" fill="none" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
+      <BrandMark size={48} />
       <div>
         <div className="flex items-center justify-center gap-2 text-[15px] font-semibold text-ink">
           <Icon.Spinner size={16} /> Starting Ncompute

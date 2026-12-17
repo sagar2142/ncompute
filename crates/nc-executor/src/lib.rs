@@ -111,6 +111,8 @@ pub struct SandboxSpec {
     pub owner: String,
 }
 
+/// Every image of this app carries it.
+pub const LABEL_OURS: &str = "com.ncompute.sandbox=1";
 /// Names the runtime of a job image, like "ncompute worker (PyTorch 2.14.1, cu130)".
 const LABEL_TITLE: &str = "org.opencontainers.image.title";
 
@@ -359,6 +361,22 @@ impl Sandbox {
 
     pub async fn has_image(&self, image: &str) -> bool {
         self.docker.inspect_image(image).await.is_ok()
+    }
+
+    /// The names of the local images under `prefix` (`ncompute/`).
+    pub async fn images_named(&self, prefix: &str) -> Result<Vec<String>, ExecError> {
+        let list = self
+            .docker
+            .list_images::<String>(Some(bollard::image::ListImagesOptions {
+                filters: [("reference".to_owned(), vec![format!("{prefix}*")])].into(),
+                ..Default::default()
+            }))
+            .await?;
+        Ok(list
+            .into_iter()
+            .flat_map(|i| i.repo_tags)
+            .filter(|name| name.starts_with(prefix))
+            .collect())
     }
 
     /// A label of a local image (`None` if the image or the label is missing).
@@ -722,6 +740,45 @@ impl Sandbox {
             )
             .await?;
         Ok(())
+    }
+
+    /// Remove this app's images (those with `label`) that are not in `keep` (image ids): builds
+    /// that an update replaced. Every other image stays, and so does one that a container uses.
+    /// Returns the removed and how many are left to remove.
+    pub async fn remove_old_images(
+        &self,
+        label: &str,
+        keep: &[&str],
+    ) -> Result<(Vec<String>, usize), ExecError> {
+        let list = self
+            .docker
+            .list_images::<String>(Some(bollard::image::ListImagesOptions {
+                filters: [("label".to_owned(), vec![label.to_owned()])].into(),
+                ..Default::default()
+            }))
+            .await?;
+        let (mut removed, mut left) = (Vec::new(), 0);
+        for image in list {
+            if keep.contains(&image.id.as_str()) {
+                continue;
+            }
+            // By name if it has one: an id with several names is refused.
+            let names = if image.repo_tags.is_empty() {
+                vec![image.id.clone()]
+            } else {
+                image.repo_tags
+            };
+            for name in names {
+                match self.docker.remove_image(&name, None, None).await {
+                    Ok(_) => removed.push(name),
+                    Err(e) => {
+                        tracing::debug!(image = %name, error = %e, "old image is still in use");
+                        left += 1;
+                    }
+                }
+            }
+        }
+        Ok((removed, left))
     }
 
     /// All containers this agent created (for crash recovery / reconciliation).

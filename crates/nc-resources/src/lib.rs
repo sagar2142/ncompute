@@ -42,6 +42,22 @@ pub struct Reservation {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+/// Processor load of others that is not taken off the capacity: 10% of the computer, at most one
+/// core. Above that the allowance fades, and from twice as much on, all of it counts. No computer
+/// is ever fully idle, so without this a job that asks for every shared core of a computer that
+/// shares all of them would wait forever ("requested 2000m > schedulable 1940m"). The processor
+/// is shared by time, unlike memory, so such a job just runs slightly slower.
+const BACKGROUND_CPU_MAX_MILLICORES: u64 = 1000;
+
+/// Processor capacity that is free, `ours` (measured use of our own jobs) still counted as used.
+fn available_cpu(physical: u64, busy: u64, ours: u64) -> u64 {
+    let background = (physical / 10).min(BACKGROUND_CPU_MAX_MILLICORES);
+    let ours = ours.min(busy);
+    let others = busy - ours;
+    let counted = others.min(others.saturating_sub(background) * 2);
+    physical.saturating_sub(ours + counted)
+}
+
 /// Measured consumption by Ncompute workloads (from container stats).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Utilization {
@@ -124,8 +140,12 @@ impl ResourceLedger {
 
         let cpu_phys = u64::from(inv.cpu.logical_cores) * 1000;
         let cpu_avail = inp.sample.map_or(0, |s| {
-            let idle = (100.0 - f64::from(s.cpu.utilization_pct)).clamp(0.0, 100.0) / 100.0;
-            (cpu_phys as f64 * idle) as u64
+            let busy = f64::from(s.cpu.utilization_pct).clamp(0.0, 100.0) / 100.0;
+            available_cpu(
+                cpu_phys,
+                (cpu_phys as f64 * busy) as u64,
+                inp.utilized.cpu_millicores,
+            )
         });
         let cpu = Layers {
             physical: cpu_phys,

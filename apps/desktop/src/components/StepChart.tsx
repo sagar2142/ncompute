@@ -23,6 +23,7 @@ export function StepChart({
   format = fmt,
   height = 180,
   emptyText = "No points yet",
+  others = "Other runs",
 }: {
   lines: StepLine[];
   focus: string | null;
@@ -30,6 +31,8 @@ export function StepChart({
   format?: (v: number) => string;
   height?: number;
   emptyText?: string;
+  /** What the recessive lines are. */
+  others?: string;
 }) {
   const wrap = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(480);
@@ -105,7 +108,7 @@ export function StepChart({
       <div className="mb-1 flex items-center justify-between gap-3 text-[11px] text-ink-3">
         <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
           {focused && <span className="flex items-center gap-1.5"><svg width="14" height="6" aria-hidden><line x1="0" x2="14" y1="3" y2="3" stroke="var(--series)" strokeWidth="2" /></svg>{focused.label}</span>}
-          {lines.length > 1 && <span className="flex items-center gap-1.5"><svg width="14" height="6" aria-hidden><line x1="0" x2="14" y1="3" y2="3" stroke="var(--axis)" strokeWidth="1.5" /></svg>{focused ? "Other runs" : "Runs"}</span>}
+          {lines.length > 1 && <span className="flex items-center gap-1.5"><svg width="14" height="6" aria-hidden><line x1="0" x2="14" y1="3" y2="3" stroke="var(--axis)" strokeWidth="1.5" /></svg>{focused ? others : "Runs"}</span>}
           {lines.some((l) => l.dashed) && <span className="flex items-center gap-1.5"><svg width="14" height="6" aria-hidden><line x1="0" x2="14" y1="3" y2="3" stroke="var(--axis)" strokeWidth="1.5" strokeDasharray="3 3" /></svg>Stopped early</span>}
         </span>
         <button className="underline-offset-2 hover:text-ink hover:underline" onClick={() => setTable((t) => !t)}>

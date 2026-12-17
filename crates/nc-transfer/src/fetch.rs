@@ -23,6 +23,8 @@ pub struct FetchOptions {
     pub connect_wait: Duration,
     /// QUIC stream priority (migration transfers outrank background replication).
     pub priority: i32,
+    /// The most content to accept, for a manifest that only its holder vouches for.
+    pub max_bytes: u64,
 }
 
 impl Default for FetchOptions {
@@ -32,6 +34,7 @@ impl Default for FetchOptions {
             initial_batch: 2,
             connect_wait: Duration::from_secs(5),
             priority: priority::CHECKPOINT_MIGRATION,
+            max_bytes: u64::MAX,
         }
     }
 }
@@ -202,6 +205,12 @@ async fn fetch_inner(
         }
     }
     let manifest = resolve_manifest(fabric, cas, &remotes, hash, &opt).await?;
+    anyhow::ensure!(
+        manifest.total_size() <= opt.max_bytes,
+        "{} bytes are offered, at most {} belong to it",
+        manifest.total_size(),
+        opt.max_bytes
+    );
     let total = manifest.chunk_set().len() as u64;
     let missing = cas.missing(&manifest);
     let mut stats = FetchStats {
@@ -253,6 +262,7 @@ async fn fetch_inner(
         ),
         want,
         failed: Mutex::new(HashSet::new()),
+        room: Mutex::new(stats.logical_bytes),
         progress,
     });
     let mut tasks = tokio::task::JoinSet::new();
@@ -304,6 +314,8 @@ struct Shared {
     want: HashSet<Hash32>,
     /// Holders that failed; their workers stop taking work.
     failed: Mutex<HashSet<DeviceId>>,
+    /// Content still to come, by the sizes in the manifest. Its list of chunks may say otherwise.
+    room: Mutex<u64>,
     progress: Arc<FetchProgress>,
 }
 
@@ -407,6 +419,10 @@ async fn fetch_batch(
             if !expected.remove(&h) || !shared.want.contains(&h) {
                 anyhow::bail!("peer sent an unrequested chunk");
             }
+            // It is stored as it comes.
+            if c.stored_len > c.raw_len || c.raw_len > *shared.room.lock() {
+                anyhow::bail!("peer sent more than the manifest says");
+            }
             let mut buf = vec![0u8; c.stored_len as usize];
             recv.read_exact(&mut buf).await?;
             let compression = if c.compression == v1::Compression::Zstd as i32 {
@@ -418,6 +434,10 @@ async fn fetch_batch(
             // Verified (BLAKE3 of the decoded bytes) before it is kept.
             tokio::task::spawn_blocking(move || cas2.put_stored(&h, compression, c.raw_len, &buf))
                 .await??;
+            {
+                let mut room = shared.room.lock();
+                *room = room.saturating_sub(c.raw_len);
+            }
             done.push((h, c.stored_len));
         }
         Ok(())

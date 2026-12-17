@@ -14,7 +14,7 @@ LAN** (not a public hotspot with client isolation).
   is open. It sets up Ncompute's own engine (ADR-0017), a private Linux environment of about
   300 MB that cannot see their drives. If Windows virtualization (WSL 2) is off, the app asks
   once to turn it on (administrator prompt; possibly one restart).
-- Windows asks once whether `nc-agent` may use private networks: allow it.
+- Windows asks once whether "Ncompute background service" (on the host also "Ncompute group host") may use private networks: allow it.
 - Jobs run locked down (no files, no network, limited CPU/memory/GPU), never on battery,
   and back off when the laptop is hot. **Stop everything** in the top bar stops them at once.
 - Uninstalling the app (Settings → Apps) removes the engine with all job environments.

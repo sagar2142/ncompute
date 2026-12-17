@@ -40,6 +40,9 @@ export function AiChat({ go }: { go: (p: string) => void }) {
   const service = useServiceStatus(server);
   const status = server ? serverStatus(server, service.data ? service.data.ready : null) : null;
   const ready = status?.tone === "ok";
+  // One the group taught: it is tried with the questions it was taught for.
+  const own = models.data?.taught?.find((t) => t.name === server?.model);
+  const ideas = own?.result?.answers.filter((x) => x.wanted).map((x) => x.ask);
 
   const empty = noGroupPage("Chat", signedIn, rooms, go);
   if (empty) return empty;
@@ -97,10 +100,10 @@ export function AiChat({ go }: { go: (p: string) => void }) {
                       <div className="flex flex-col items-center gap-2 text-center">
                         <span className="flex size-10 items-center justify-center rounded-[8px] bg-accent-soft text-accent"><Icon.Sparkle size={18} /></span>
                         <h2 className="text-[16px] font-semibold text-ink [overflow-wrap:anywhere]">{modelName(server.model).name}</h2>
-                        <p className="max-w-[56ch] text-balance text-xs leading-relaxed text-ink-2">A small model that runs {server.device_name ? `on ${server.device_name}` : "in your group"}. Good for drafts, explanations and short code; check facts before you use them.</p>
+                        <p className="max-w-[56ch] text-balance text-xs leading-relaxed text-ink-2">{own ? <>Taught by {own.mine ? "you" : own.taught_by}{own.result ? ` from ${own.result.examples} examples` : ""}, and runs</> : <>A small model that runs</>} {server.device_name ? `on ${server.device_name}` : "in your group"}. {own ? "It still makes things up: check its answers before you rely on them." : "Good for drafts, explanations and short code; check facts before you use them."}</p>
                       </div>
                       <div className="flex flex-col gap-1.5">
-                        {STARTERS.map((s) => (
+                        {(ideas?.length ? ideas : STARTERS).map((s) => (
                           <button key={s} type="button" className="rounded-[6px] bg-surface-2 px-3 py-2.5 text-left text-[13px] text-ink hover:bg-surface-3" onClick={() => { setText(s); input.current?.focus(); }}>{s}</button>
                         ))}
                       </div>

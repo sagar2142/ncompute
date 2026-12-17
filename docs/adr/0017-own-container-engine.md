@@ -49,6 +49,21 @@ before, and nothing on the computer the owner did not agree to.
   about 16 GB for the CUDA image). Tested between two engines on one computer: Python, Node.js
   and the proxy image ready 54 s after the new computer started; the CUDA image was refused with
   "5.3 GB needed, 3.0 GB free" (e2e `29-images-from-a-peer`, the refusal by hand).
+- **Job images from the release page** (2026-12-16). Peers are no source in a group whose computers
+  all run the installed app: the installer carries Python only, so the Node.js and PyTorch images,
+  and with them the AI chat, had no way in. The lock file now also names the address, size and
+  SHA-256 of each archive on the release page. The owner starts the download in the app; nothing is
+  fetched from the Internet without that click. It resumes after a broken connection, its checksum
+  must match before the archive is loaded, and the checks above follow. The same file can be
+  imported by hand. Tested with e2e `30-images-from-the-release-page`.
+- **Old builds go** (2026-12-16). A new app version pins new builds. Those it replaces are removed
+  from the engine before new ones are fetched, so there is room for them: every image with our label
+  that the lock file does not name, unless a container uses it. Images that the owner allowed by name
+  stay, and Docker Desktop's are never touched.
+- **Never from a registry** (2026-12-16). An image under `ncompute/` that the engine lacks used to be
+  pulled from Docker Hub, where that name is not ours: whoever registers it would decide what runs.
+  The agent now refuses, and the scheduler offers a job only to computers that have its
+  environment ("job environment … is not ready"). Other images an owner allows are still pulled.
 - Development and CI keep `--engine docker` (the local Docker engine).
 
 ## Consequences

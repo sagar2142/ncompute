@@ -650,6 +650,7 @@ pub(crate) mod tests {
             },
             sandbox_available: true,
             job_workspaces: true,
+            teams: true,
             image_cached: Some(true),
             on_battery: false,
             owner_busy: None,

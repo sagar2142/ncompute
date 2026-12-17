@@ -8,7 +8,7 @@ import { basename, join, relative, resolve, sep } from "node:path";
 export class UsageError extends Error {}
 
 export const CPU_IMAGE = "ncompute/worker-python:3.12-cpu";
-export const PYTORCH_CPU_IMAGE = "ncompute/worker-pytorch:2.5-cpu";
+export const PYTORCH_CPU_IMAGE = "ncompute/worker-pytorch:2.14.1-cpu";
 export const GPU_IMAGE = "ncompute/worker-pytorch:2.14.1-cu130";
 export const NODE_IMAGE = "ncompute/worker-node:26";
 export type Runtime = "python" | "pytorch" | "cuda" | "node" | "bash";

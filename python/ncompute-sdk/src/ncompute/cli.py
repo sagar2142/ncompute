@@ -40,7 +40,7 @@ from .remoting import (CPU_IMAGE, GPU_IMAGE, PRIORITIES, RemoteError, _bytes, _r
 
 __all__ = ["main", "follow", "collect_files", "build_spec", "resolve_job", "save_outputs", "unwrap"]
 
-PYTORCH_CPU_IMAGE = "ncompute/worker-pytorch:2.5-cpu"
+PYTORCH_CPU_IMAGE = "ncompute/worker-pytorch:2.14.1-cpu"
 NODE_IMAGE = "ncompute/worker-node:26"
 RUNTIMES: dict[str, tuple[str, tuple[str, ...]]] = {
     "python": (CPU_IMAGE, (".py",)),
@@ -260,6 +260,21 @@ def _computer(job: dict) -> str | None:
 _COPYING = re.compile(r"^Copying (.+): (.+) \((\d+)%\)$")
 
 
+# "memory: requested 8589934592 B > schedulable 4294967296 B", as the group's host says it.
+_LACKS = re.compile(r"(cpu|memory|storage|gpu\d+ VRAM): requested (\d+)(m| B) > schedulable (\d+)(?:m| B)")
+
+
+def _in_words(reason: str) -> str:
+    """The same with numbers that people read, and enough digits to see the difference."""
+    def say(m: re.Match) -> str:
+        what = {"cpu": "processor cores", "memory": "memory", "storage": "disk"}.get(m[1], "graphics memory")
+        unit, per = ("", 1000) if m[3] == "m" else (" GiB", 1 << 30)
+        asked, free = int(m[2]) / per, int(m[4]) / per
+        digits = next((d for d in (1, 2) if f"{asked:.{d}f}" != f"{free:.{d}f}"), 3)
+        return f"{what}: asks for {asked:.{digits}f}{unit}, {free:.{digits}f}{unit} free"
+    return _LACKS.sub(say, reason)
+
+
 def describe(job: dict, progress: bool = True) -> str:
     state = job["state"]
     where = _computer(job)
@@ -268,7 +283,8 @@ def describe(job: dict, progress: bool = True) -> str:
         what, amount, share = copying.groups()
         return f"Copying {what} to {where or 'the computer'}" + (f": {amount} ({share}%)" if progress else "")
     if state in ("PENDING", "SCHEDULED") and job.get("waiting_reason"):
-        return f"Waiting: {job['waiting_reason']}"
+        why = _in_words(job["waiting_reason"])
+        return why if why.startswith("Waiting") else f"Waiting: {why}"
     if state == "RUNNING":
         p = job.get("progress") or {}
         done = f" ({p['fraction']:.0%})" if progress and p.get("fraction") else ""
@@ -477,6 +493,8 @@ def cmd_show(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
     fields = [
         ("Job", f"{job['name']} ({job['id']})"),
         ("State", describe(job)),
+        # Why its last try ended, while it waits for the next one.
+        ("Last try", job.get("error") if job["state"] in ("PENDING", "SCHEDULED", "RUNNING") else ""),
         ("Progress", f"{p.get('fraction', 0):.0%}" + (f" - {p['message']}" if p.get("message") else "") if p else ""),
         ("Attempts", f"{job.get('attempts', 0)} of {job.get('max_retries', 0) + 1}"),
         ("Packages", f"{job['environment']['summary']} ({job['environment']['state']})" if job.get("environment") else ""),
@@ -637,7 +655,7 @@ def cmd_run(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
 # ---------------------------------------------------------------- services
 
 NOTEBOOK_PACKAGES = "jupyterlab==4.6.7"
-MODEL_PACKAGES = "transformers==4.57.6"
+MODEL_PACKAGES = "transformers==5.27.1"
 DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 MODEL_PORT = 8000
 NOTEBOOK_PORT = 8888
@@ -652,7 +670,8 @@ def _script(name: str) -> str:
 
 def service_spec(*, name: str, image: str, program: str, args: list[str], port: int, share: str, cpu: float,
                  memory: int | str, gpu: int | str | None, placement_: dict, env: dict[str, str] | None = None,
-                 packages: dict | None = None, objects: list[dict] | None = None, outputs: bool = True) -> dict:
+                 packages: dict | None = None, objects: list[dict] | None = None, outputs: bool = True,
+                 modules: dict[str, str] | None = None) -> dict:
     """A job that serves `port` until it is stopped (`ncompute stop`)."""
     return {
         "name": name,
@@ -673,7 +692,7 @@ def service_spec(*, name: str, image: str, program: str, args: list[str], port: 
         "max_retries": 2,
         "network": False,
         "partitions": None,
-        "inline_files": {"main.py": program},
+        "inline_files": {"main.py": program, **(modules or {})},
         "objects": objects or [],
         "collect_outputs": outputs,
         "service": {"port": port, "share": share},
@@ -804,6 +823,13 @@ def cmd_notebook(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
     return 0
 
 
+def _parameters(model: str, size_bytes: int | None) -> float:
+    m = re.search(r"(?:^|[^a-z0-9.])(?:(\d+)x)?(\d+(?:\.\d+)?)([bm])(?![a-z0-9])", model.rsplit("/", 1)[-1], re.I)
+    if m:
+        return int(m[1] or 1) * float(m[2]) * (1e9 if m[3].lower() == "b" else 1e6)
+    return size_bytes / 2 if size_bytes else 0.6e9
+
+
 def model_needs(model: str, gpu: bool, size_bytes: int | None = None) -> tuple[int, int | None]:
     """The memory and graphics memory a model server needs, in bytes (the same sums as the app and
     the VS Code extension).
@@ -813,11 +839,7 @@ def model_needs(model: str, gpu: bool, size_bytes: int | None = None) -> tuple[i
     "8x7B"); `size_bytes`, the downloaded files (2 bytes per parameter), stands in when it is not
     there.
     """
-    m = re.search(r"(?:^|[^a-z0-9.])(?:(\d+)x)?(\d+(?:\.\d+)?)([bm])(?![a-z0-9])", model.rsplit("/", 1)[-1], re.I)
-    if m:
-        parameters = int(m[1] or 1) * float(m[2]) * (1e9 if m[3].lower() == "b" else 1e6)
-    else:
-        parameters = size_bytes / 2 if size_bytes else 0.6e9
+    parameters = _parameters(model, size_bytes)
     gib = 1024**3
     quarter = 256 * 1024**2
 
@@ -829,12 +851,23 @@ def model_needs(model: str, gpu: bool, size_bytes: int | None = None) -> tuple[i
     return halves(parameters * 2 + 2 * gib), math.ceil((parameters * 2 * 1.1 + 0.6 * gib) / quarter) * quarter
 
 
-def _earlier_download(agent: Agent, group: dict, model: str) -> tuple[str, int | None] | None:
-    """A model download of the group that succeeded and whose files are still held, and their size."""
+def _earlier_download(agent: Agent, group: dict, model: str, revision: str | None = None) -> tuple[str, int | None] | None:
+    """A model download of the group that succeeded and whose files are still held, and their size;
+    with `revision`, of that version of the model."""
+    try:
+        listed = agent.request("GET", f"/v1/rooms/{group['id']}/models").get("copies") or []
+    except AgentError:  # a group host from before the list of models
+        listed = []
+    for c in listed:
+        if c["model"] == model and c.get("computers") and (not revision or (c.get("revision") or revision) == revision):
+            return c["download"], c.get("size_bytes")
+    # The list names the newest copy of a model only: an earlier version is found in the history.
     for job in _history(agent, [group], 100):
         if job.get("name") != f"Model download: {model}" or job.get("state") != "SUCCEEDED":
             continue
         full = agent.job(job["id"])
+        if revision and (full.get("result") or {}).get("revision", revision) != revision:
+            continue
         for o in full.get("objects") or []:
             if o.get("name") == "model" and o.get("holders"):
                 return job["id"], o.get("size_bytes")
@@ -842,47 +875,77 @@ def _earlier_download(agent: Agent, group: dict, model: str) -> tuple[str, int |
 
 
 def model_specs(model: str, *, cpu: float, memory: int | str, gpu: int | str | None, share: str,
-                placement_: dict, objects: list[dict]) -> tuple[dict, dict]:
-    """The download job and the serving job of a shared model."""
+                placement_: dict, objects: list[dict], name: str | None = None, bits: int = 16) -> tuple[dict, dict]:
+    """The download job and the serving job of a shared model; with `name`, of a taught one: its
+    `objects` are the model and what was added to it, and it may be held in 4 `bits`."""
     image = GPU_IMAGE if gpu is not None else PYTORCH_CPU_IMAGE
     serve = service_spec(
-        name=f"Model: {model}", image=image, program=_script("_serve_model.py"),
-        args=["--model", "/nc/in/objects/model", "--name", model, "--port", str(MODEL_PORT),
-              "--threads", str(max(1, int(cpu)))],
+        name=f"Model: {name or model}", image=image, program=_script("_serve_model.py"),
+        args=["--model", "/nc/in/objects/model", "--name", name or model, "--port", str(MODEL_PORT),
+              "--threads", str(max(1, int(cpu))), *(["--adapter", "/nc/in/objects/adapter"] if name else []),
+              *(["--bits", "4"] if name and bits == 4 else [])],
+        modules={"_lora.py": _script("_lora.py")} if name else None,
         port=MODEL_PORT, share=share, cpu=cpu, memory=memory, gpu=gpu, placement_=placement_,
         packages=packages_setting("python", [MODEL_PACKAGES]), objects=objects, outputs=False,
     )
+    return download_spec(model), serve
+
+
+def download_spec(model: str, revision: str | None = None) -> dict:
+    """The job that fetches a model for the group."""
     download = {
         **service_spec(name=f"Model download: {model}", image=CPU_IMAGE, program=_script("_fetch_model.py"),
-                       args=[model], port=MODEL_PORT, share="me", cpu=1, memory="512 MiB", gpu=None,
+                       args=[model, *([revision] if revision else [])], port=MODEL_PORT, share="me", cpu=1,
+                       memory="512 MiB", gpu=None,
                        placement_={"prefer_device": None, "avoid_devices": [], "pin_device": None}, outputs=False),
         "network": True,
         "estimate": {"class": "model-download", "reference_runtime_s": 600, "work_units": None,
                      "long_running": False},
     }
     del download["service"]
-    return download, serve
+    return download
+
+
+def _taught(agent: Agent, group: dict) -> list[dict]:
+    """The models members taught (or are teaching), newest first."""
+    found = agent.request("GET", f"/v1/rooms/{group['id']}/models").get("taught")
+    if found is None:
+        raise UsageError("The group host runs an older Ncompute that does not keep taught models. Update it first.")
+    return found
 
 
 def cmd_model(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
     model = a.model
-    if not MODEL_ID.match(model):
-        raise UsageError(f"{model!r} is not a Hugging Face model name like {DEFAULT_MODEL}")
     group = find_group(agent, a.group, "--group NAME")
+    objects, name, revision, bits = [], None, None, 16
+    if not MODEL_ID.match(model):
+        taught = next((t for t in _taught(agent, group) if t["name"].lower() == model.lower() and t["state"] == "SUCCEEDED"), None) \
+            if TAUGHT_NAME.fullmatch(model) else None
+        if taught is None:
+            raise UsageError(f"{model!r} is not a Hugging Face model name like {DEFAULT_MODEL}, nor a model your group taught")
+        name, model = taught["name"], taught["base"]
+        revision = (taught.get("result") or {}).get("revision")
+        objects = [{"scope": taught["job"], "name": "adapter"}]
     where = placement(group, a.on or None)
-    earlier = None if a.download else _earlier_download(agent, group, model)
+    earlier = None if a.download else _earlier_download(agent, group, model, revision)
     waiting_on = None
     memory, vram = model_needs(model, a.gpu is not None, earlier[1] if earlier else None)
     resources = {"cpu": a.cpu, "memory": a.memory or memory, "gpu": vram if a.gpu == "auto" else a.gpu}
+    if name and a.gpu is not None:  # it answers where it was taught, also in as little graphics memory
+        small = teach_needs(model, True, 0, earlier[1] if earlier else None)
+        if a.gpu == "auto" and small[1] <= _shared_vram(group, where) < vram:
+            resources["gpu"] = small[1]
+        resources["memory"] = a.memory or small[0]
+        bits = 4 if _bytes(resources["gpu"]) < vram else 16
     if earlier:
-        _, serve = model_specs(model, **resources, share=a.share, placement_=where,
-                               objects=[{"scope": earlier[0], "name": "model"}])
+        _, serve = model_specs(model, **resources, share=a.share, placement_=where, name=name, bits=bits,
+                               objects=[{"scope": earlier[0], "name": "model"}, *objects])
         job = agent.submit(group["id"], serve)
-        sys.stderr.write(f"Starting {model} from the group's copy ({short_id(job['id'])})\n")
+        sys.stderr.write(f"Starting {name or model} from the group's copy ({short_id(job['id'])})\n")
     else:
-        download, serve = model_specs(model, **resources, share=a.share, placement_=where, objects=[])
-        body = {"name": f"model {model}"[:120], "request_id": str(uuid.uuid4()), "steps": [
-            {"key": "download", "spec": download, "after": [], "objects": []},
+        _, serve = model_specs(model, **resources, share=a.share, placement_=where, objects=objects, name=name, bits=bits)
+        body = {"name": f"model {name or model}"[:80], "request_id": str(uuid.uuid4()), "steps": [
+            {"key": "download", "spec": download_spec(model, revision), "after": [], "objects": []},
             {"key": "serve", "spec": serve, "after": [], "objects": [{"step": "download", "name": "model"}]},
         ]}
         pipeline = agent.request("POST", f"/v1/rooms/{group['id']}/pipelines", body)
@@ -895,11 +958,204 @@ def cmd_model(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
         return 0
     job = wait_ready(agent, job["id"], status=sys.stderr, waiting_on=waiting_on)
     url = open_service(agent, job, port=a.port, browser=False, out=out, quiet=True)
-    out.write(f"{model} is ready.\n"
-              f"  OpenAI-compatible API: {url}v1   (model \"{model}\", any API key)\n"
+    out.write(f"{name or model} is ready.\n"
+              f"  OpenAI-compatible API: {url}v1   (model \"{name or model}\", any API key)\n"
               f"  Everyone in {group['name']} can use it: 'ncompute open {short_id(job['id'])}' on their computer.\n"
               f"  Stop it with 'ncompute stop {short_id(job['id'])}'.\n")
     return 0
+
+
+# ---------------------------------------------------------------- teaching a model
+
+TEAM_PORT = 8790  # other computers help a training over it (_team.py)
+TAUGHT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}")
+EXAMPLE_FILES = (".jsonl", ".json", ".csv", ".tsv", ".txt", ".md")
+
+
+def _shared_vram(group: dict, where: dict) -> int:
+    """The most graphics memory one online computer of the group shares, of those a job may use."""
+    allowed = {*(where.get("only_devices") or []), *filter(None, [where.get("pin_device")])}
+    return max((g["vram_bytes"]["contributed"] for d in group["devices"]
+                if d.get("online") and (not allowed or d["id"] in allowed)
+                for g in (d.get("capacity") or {}).get("gpus", []) if g.get("shared")), default=0)
+
+
+def teach_needs(model: str, gpu: bool, shared: int = 0, size_bytes: int | None = None) -> tuple[int, int | None]:
+    """The memory and graphics memory to teach a model, in bytes (the same sums as the app).
+
+    On a card: what the model takes in 4 bits with its add-on at least (measured with 0.5B, 1.5B
+    and 3B on an RTX 3050), and up to what it can use to go faster, of what is `shared`.
+    """
+    parameters = _parameters(model, size_bytes)
+    gib, quarter = 1024**3, 256 * 1024**2
+    if not gpu:
+        return math.ceil((parameters * 4 * 1.2 + 2.5 * gib) / gib * 2) * gib // 2, None
+    least = math.ceil((parameters * 0.95 + 460 * 1024**2) / quarter) * quarter
+    best = math.ceil((parameters * 2.1 + 3 * gib) / quarter) * quarter
+    return 3 * gib, max(least, min(best, shared // quarter * quarter))
+
+
+def teach_request(name: str, model: str, files: dict[str, bytes], *, effort: str, cpu: float, memory: int | str,
+                  gpu: int | str | None, placement_: dict, earlier: str | None) -> dict:
+    """Teaching as a pipeline: the model's download if the group has no copy, then the training."""
+    vram = None if gpu is None else _bytes(gpu)
+    spec = {
+        **service_spec(
+            name=f"Teach: {name}", image=GPU_IMAGE if vram else PYTORCH_CPU_IMAGE,
+            program=_script("_finetune_model.py"),
+            modules={"_lora.py": _script("_lora.py"), "_team.py": _script("_team.py")},
+            args=["--base", model, "--name", name, "--effort", effort, "--threads", str(max(1, int(cpu))),
+                  *(["--vram", str(vram // 2**20)] if vram else []), "--team", str(TEAM_PORT)],
+            port=MODEL_PORT, share="me", cpu=cpu, memory=memory, gpu=vram, placement_=placement_,
+            packages=packages_setting("python", [MODEL_PACKAGES]),
+            objects=[{"scope": earlier, "name": "model"}] if earlier else []),
+        "project": {"snapshot": None, "entry": None},
+        "team": {"port": TEAM_PORT},
+        "checkpoint": {"adapter": "pytorch", "interval_seconds": 120, "replicas": 2},
+        "estimate": {"class": "teach-model", "reference_runtime_s": None, "work_units": None, "long_running": True},
+    }
+    del spec["service"]
+    encoded, size = encode_files(files)
+    if size > MAX_REQUEST_BYTES:
+        raise UsageError("The examples add up to more than about 11 MiB. Use fewer of them.")
+    teach = {"key": "teach", "spec": spec, "after": [], "files": encoded,
+             "objects": [] if earlier else [{"step": "download", "name": "model"}]}
+    first = [] if earlier else [{"key": "download", "spec": download_spec(model), "after": [], "objects": []}]
+    return {"name": f"teach {name}", "request_id": str(uuid.uuid4()), "steps": [*first, teach]}
+
+
+def helper_spec(training: dict, placement_: dict | None = None, vram: int | None = None) -> dict:
+    """The job that has another computer work with a training (docs/adr/0037): the same program, model
+    and examples, in at most `vram` bytes of graphics memory. `training`: its job, as the group host
+    shows it."""
+    spec = training["spec"]
+    if not spec.get("team"):
+        raise UsageError("Only a training can be helped, by 'ncompute teach' or the app's Train page, with a group "
+                         "host on this version of Ncompute or a newer one")
+    if spec["team"].get("helps"):
+        raise UsageError("This job helps a training itself: name the training")
+    gpu = spec["resources"]["gpu"]
+    if gpu and vram:
+        gpu = {**gpu, "vram_bytes": min(vram, gpu["vram_bytes"])}
+    return {**{k: v for k, v in spec.items() if k != "after"},
+            "resources": {**spec["resources"], "gpu": gpu},
+            "env": {k: v for k, v in spec["env"].items() if not k.startswith("NC_")},
+            "name": spec["name"].replace("Teach: ", "Help: ", 1),
+            "command": [*spec["command"], "--helps", *(["--vram", str(gpu["vram_bytes"] // 2**20)] if gpu else [])],
+            "team": {"port": spec["team"]["port"], "helps": training["id"]},
+            "checkpoint": {"adapter": "none", "interval_seconds": None, "replicas": 2},
+            "placement": placement_ or spec["placement"],
+            "estimate": {**spec["estimate"], "class": "teach-helper"}, "collect_outputs": False}
+
+
+def _able(group: dict, where: dict, memory: int, vram: int | None) -> list[dict]:
+    """The online computers that share enough for this, of those a job may use; the largest graphics
+    card first."""
+    allowed = {*(where.get("only_devices") or []), *filter(None, [where.get("pin_device")])}
+
+    def card(d: dict) -> int:
+        return max((g["vram_bytes"]["contributed"] for g in (d.get("capacity") or {}).get("gpus", []) if g.get("shared")), default=0)
+
+    able = [d for d in group["devices"] if d.get("online") and (not allowed or d["id"] in allowed)
+            and ((d.get("capacity") or {}).get("memory_bytes") or {}).get("contributed", 0) >= memory
+            and (vram is None or card(d) >= vram)]
+    return sorted(able, key=card, reverse=True)
+
+
+def cmd_assist(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
+    training = agent.job(resolve_job(agent, a.job, a.group))
+    group = find_group(agent, training["room_id"])
+    where = placement(group, a.on or None)
+    # What it needs at least, and up to what these computers share.
+    command = training["spec"]["command"]
+    base = command[command.index("--base") + 1] if "--base" in command else ""
+    vram = teach_needs(base, True, _shared_vram(group, where))[1]
+    job = agent.submit(group["id"], helper_spec(training, where, vram))
+    sys.stderr.write(f"Another computer works on {training['name'].removeprefix('Teach: ')!r} as soon as one is free\n")
+    out.write(job["id"] + "\n")
+    return 0
+
+
+def cmd_teach(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
+    from ._finetune_model import examples_of
+
+    if not MODEL_ID.match(a.model):
+        raise UsageError(f"{a.model!r} is not a Hugging Face model name like {DEFAULT_MODEL}")
+    if not TAUGHT_NAME.fullmatch(a.name):
+        raise UsageError("The name is 1-40 letters, digits, spaces and . _ -")
+    target = Path(a.examples)
+    files, _ = collect_files(target)
+    files = {p: d for p, d in files.items() if p.lower().endswith(EXAMPLE_FILES)}
+    if not files:
+        raise UsageError(f"{target} has no examples: use {', '.join(EXAMPLE_FILES)}")
+    count, problems = 0, []
+    for path, data in files.items():
+        found, wrong = examples_of(path, data.decode("utf-8-sig", errors="replace"))
+        count += len(found)
+        problems += wrong
+    if not count:
+        raise UsageError("No examples found. Give questions with answers (JSONL, JSON, CSV, or a text with Q: and A: "
+                         "lines), or plain text." + (f" {problems[0]}." if problems else ""))
+    for line in problems[:5]:
+        sys.stderr.write(f"Left out: {line}\n")
+    group = find_group(agent, a.group, "--group NAME")
+    if any(t["name"].lower() == a.name.lower() and t["state"] not in ("FAILED", "CANCELLED") for t in _taught(agent, group)):
+        raise UsageError(f"The group has a model called {a.name!r} already: choose another name")
+    where = placement(group, a.on or None)
+    shared = _shared_vram(group, where)
+    earlier = _earlier_download(agent, group, a.model)
+    size = earlier[1] if earlier else None
+    memory, vram = teach_needs(a.model, not a.no_gpu, shared, size)
+    helpers = 0
+    if a.computers != 1:
+        # All take the same amount, so that each can be the one that trains.
+        memory, least = teach_needs(a.model, not a.no_gpu, 0, size)
+        able = _able(group, where, _bytes(a.memory or memory), least)[:a.computers]
+        if len(able) < max(2, a.computers or 2):
+            raise UsageError(f"{len(able) or 'No'} online computer{'' if len(able) == 1 else 's'} of {group['name']} "
+                             f"share{'s' if len(able) == 1 else ''} enough for this: {a.memory or memory / 1024**3:g} GiB memory"
+                             + (f" and {least / 1024**3:g} GiB graphics memory" if least else ""))
+        where = placement(group, [d["id"] for d in able])
+        if least:
+            vram = teach_needs(a.model, True, min(_shared_vram({"devices": [d]}, {}) for d in able), size)[1]
+        helpers = len(able) - 1
+    request = teach_request(a.name, a.model, files, effort=a.effort, cpu=a.cpu, memory=a.memory or memory,
+                            gpu=None if a.no_gpu else a.gpu or vram, placement_=where, earlier=earlier and earlier[0])
+    steps = {s["key"]: s["job"] for s in
+             agent.request("POST", f"/v1/rooms/{group['id']}/pipelines", request)["steps"]}
+    job = steps["teach"]
+    for _ in range(helpers):
+        agent.submit(group["id"], helper_spec(job))
+    sys.stderr.write(f"Teaching {a.model} from {count} examples in {group['name']}"
+                     f"{f' on {helpers + 1} computers' if helpers else ''} ({short_id(job['id'])})\n")
+    if a.detach:
+        out.write(job["id"] + "\n")
+        return 0
+    try:
+        job = follow(agent, job["id"], out=out)
+    except KeyboardInterrupt:
+        sys.stderr.write(f"\nStopped watching; the training goes on. Stop it with 'ncompute cancel {short_id(job['id'])}'.\n")
+        return 130
+    if job["state"] != "SUCCEEDED":
+        return 1
+    for q in (job.get("result") or {}).get("answers", []):
+        out.write(f"\n  {q['ask']}\n    before: {' '.join(q['before'].split())[:200]}\n    now:    {' '.join(q['after'].split())[:200]}\n")
+    r = job.get("result") or {}
+    if r.get("kept_aside") and r.get("right_after") is not None:
+        out.write(f"\nOf {r['kept_aside']} examples it never practised, it answers {r.get('exact') or 0} word for word like yours, "
+                  f"and gets {r['right_after']:.0%} of the words right (before: {r['right_before']:.0%}).\n")
+    out.write(f"\n{a.name} is ready. Start it with 'ncompute model \"{a.name}\"{'' if a.no_gpu else ' --gpu'}', "
+              "or chat with it in the app.\n")
+    return 0
+
+
+def _how_many(value: str) -> int | None:
+    """A number of computers, or all that can."""
+    if value.lower() == "all":
+        return None
+    if not value.isdigit() or not 1 <= int(value) <= 8:
+        raise argparse.ArgumentTypeError("a number from 1 to 8, or all")
+    return int(value)
 
 
 # ---------------------------------------------------------------- pipelines
@@ -1129,7 +1385,8 @@ def parser() -> argparse.ArgumentParser:
                         description="Run a Hugging Face chat model on a computer of your group and serve it with an "
                                     "OpenAI-compatible API. It is downloaded once (by a computer that allows network "
                                     "access) and kept by the group's computers.")
-    md.add_argument("model", nargs="?", default=DEFAULT_MODEL, help=f"Hugging Face model (default {DEFAULT_MODEL})")
+    md.add_argument("model", nargs="?", default=DEFAULT_MODEL,
+                    help=f"Hugging Face model (default {DEFAULT_MODEL}), or the name of a model your group taught")
     md.add_argument("--gpu", nargs="?", const="auto", metavar="MEMORY",
                     help="run on a GPU; with this much memory, or as much as the model needs")
     md.add_argument("--cpu", type=float, default=2.0, help="CPU cores to reserve (default 2)")
@@ -1139,6 +1396,25 @@ def parser() -> argparse.ArgumentParser:
     md.add_argument("--port", type=int, default=MODEL_PORT, help=f"the local port to use (default {MODEL_PORT})")
     md.add_argument("--download", action="store_true", help="download it again even if the group has it")
     md.add_argument("--detach", "-d", action="store_true", help="print the job ID and return at once")
+    tc = sub.add_parser("teach", help="teach a ready AI model from your own examples", parents=[common],
+                        description="Teach a chat model from your own examples (fine-tuning, LoRA): questions with the "
+                                    "answers you want, or plain text. The result is a small add-on that the group keeps; "
+                                    "start it with 'ncompute model NAME'.",
+                        epilog='a line of examples.jsonl: {"question": "When are you open?", "answer": "From 8 to 5."}')
+    tc.add_argument("examples", help="a .jsonl, .json, .csv, .tsv, .txt or .md file, or a folder of them")
+    tc.add_argument("--name", required=True, help="what to call the taught model")
+    tc.add_argument("--model", default=DEFAULT_MODEL, help=f"the model to start from (default {DEFAULT_MODEL})")
+    tc.add_argument("--effort", choices=("quick", "normal", "thorough"), default="normal", help="how long to practise")
+    tc.add_argument("--gpu", metavar="MEMORY", help="graphics memory to reserve (default: what helps, of what is shared)")
+    tc.add_argument("--no-gpu", action="store_true", help="train on the processor (many times slower)")
+    tc.add_argument("--cpu", type=float, default=2.0, help="CPU cores to reserve (default 2)")
+    tc.add_argument("--memory", help='memory to reserve, like "4 GiB" (default: what it needs)')
+    tc.add_argument("--on", action="append", metavar="COMPUTER", help="run only on this computer (repeat it for several)")
+    tc.add_argument("--computers", type=_how_many, default=1, metavar="N",
+                    help="how many computers train at once, or all (default 1; more save time with long examples or a larger model)")
+    tc.add_argument("--detach", "-d", action="store_true", help="print the job ID and return at once")
+    assist = job_cmd("assist", "have one more computer work on a training that runs")
+    assist.add_argument("--on", action="append", metavar="COMPUTER", help="only this computer")
     outputs = job_cmd("outputs", "list or save a job's output files")
     outputs.add_argument("--output", "-o", metavar="FOLDER", help="save them here")
     return p
@@ -1148,7 +1424,7 @@ COMMANDS = {
     "status": cmd_status, "computers": cmd_computers, "run": cmd_run, "jobs": cmd_jobs, "show": cmd_show,
     "logs": cmd_logs, "cancel": cmd_cancel, "result": cmd_result, "outputs": cmd_outputs,
     "pipeline": cmd_pipeline, "metrics": cmd_metrics, "open": cmd_open, "stop": cmd_stop,
-    "notebook": cmd_notebook, "model": cmd_model,
+    "notebook": cmd_notebook, "model": cmd_model, "teach": cmd_teach, "assist": cmd_assist,
 }
 
 

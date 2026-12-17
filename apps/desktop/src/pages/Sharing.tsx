@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import { Button, Card, Field, Grid, inputClass, Notice, Page, Tag, Toggle } from "../components/ui";
+import { useSharing } from "../components/SharingSwitch";
 import { api, AgentError } from "../lib/api";
 import { bytes, GiB } from "../lib/format";
 import { NODE_IMAGE, PYTHON_IMAGE, PYTORCH_CPU_IMAGE } from "../lib/jobRuntimes";
-import { useAgent, useTelemetry } from "../lib/store";
+import { rebase } from "../lib/sharingState";
+import { useAgent } from "../lib/store";
 import type { SharingPolicy, StoreStatus } from "../lib/types";
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -15,7 +17,7 @@ const toMin = (s: string) => {
 
 export function Sharing() {
   const { inventory } = useAgent();
-  const { latest } = useTelemetry();
+  const { policy: live, state } = useSharing();
   const [policy, setPolicy] = useState<SharingPolicy | null>(null);
   const [saved, setSaved] = useState<SharingPolicy | null>(null);
   const [msg, setMsg] = useState<{ tone: "info" | "error"; text: string } | null>(null);
@@ -24,15 +26,19 @@ export function Sharing() {
   const [store, setStore] = useState<StoreStatus | null>(null);
 
   useEffect(() => {
-    api.sharing().then((p) => {
-      setPolicy(p);
-      setSaved(p);
-    }).catch(error => setMsg({ tone: "error", text: error instanceof Error ? error.message : String(error) }));
     api.storage().then(setStore).catch(() => setStore(null));
   }, []);
 
+  // First load, and changes made elsewhere while this page is open (the switch at the top).
+  const now = live.data;
+  useEffect(() => {
+    if (!now || (saved && now.version <= saved.version)) return;
+    setPolicy((p) => (p && saved ? rebase(p, saved, now) : now));
+    setSaved(now);
+  }, [now, saved]);
+
   if (!policy || !inventory) return <Page title="Sharing">
-    {msg?.tone === "error" ? <Notice tone="error">{msg.text}</Notice> : "Loading…"}
+    {live.error ? <Notice tone="error">{live.error.message}</Notice> : "Loading…"}
   </Page>;
   const dirty = JSON.stringify(policy) !== JSON.stringify(saved);
   const set = (f: (p: SharingPolicy) => void) =>
@@ -46,9 +52,10 @@ export function Sharing() {
     setBusy(true);
     setMsg(null);
     try {
-      const p = await api.saveSharing(policy);
+      const p = await api.saveSharing(rebase(policy, saved ?? policy, await api.sharing()));
       setPolicy(p);
       setSaved(p);
+      void live.refresh();
       setMsg({ tone: "info", text: `Saved (version ${p.version}). Limits apply on this computer immediately.` });
     } catch (e) {
       setMsg({ tone: "error", text: e instanceof AgentError ? e.message : String(e) });
@@ -70,6 +77,7 @@ export function Sharing() {
         setPolicy(p);
         setSaved(p);
       }
+      void live.refresh();
     } catch (error) {
       setMsg({ tone: "error", text: error instanceof Error ? error.message : String(error) });
     } finally {
@@ -78,7 +86,6 @@ export function Sharing() {
   };
 
   const memTotal = inventory.memory.total_bytes;
-  const admission = latest?.health.admission;
 
   return (
     <Page
@@ -105,9 +112,12 @@ export function Sharing() {
           </div>
           <Toggle label="Share this computer" checked={policy.enabled} onChange={(v) => set((p) => (p.enabled = v))} />
         </div>
-        {admission && policy.enabled && !admission.allow_new_work && (
+        {state && state.kind !== "on" && state.kind !== "off" && (
           <div className="mt-3">
-            <Notice tone="warn">Hardware health is currently blocking new work on this computer. Your limits stay in place.</Notice>
+            <Notice tone={state.kind === "battery" || state.kind === "battery-low" || state.kind === "held" ? "warn" : "info"}>
+              {state.title}. {state.detail}
+              {state.kind === "battery" && " To share now, turn on “Allow work while on battery” below."}
+            </Notice>
           </div>
         )}
       </Card>

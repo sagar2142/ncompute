@@ -21,6 +21,7 @@ mod placement;
 mod rebalance;
 mod routes;
 pub(crate) mod services;
+mod teams;
 mod updates;
 mod workspaces;
 
@@ -346,6 +347,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/v1/jobs/{id}/service/peers/{device}",
             get(crate::services::access),
         )
+        .route("/v1/jobs/{id}/team", get(crate::teams::view))
         .route("/v1/objects/{id}/held", post(crate::environments::held))
         .route(
             "/v1/jobs/{id}/objects/{name}/pin",

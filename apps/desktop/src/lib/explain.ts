@@ -7,6 +7,8 @@
  * so a new scheduler message is never hidden.
  */
 
+import { CUDA_IMAGE, imageLabel } from "./jobRuntimes";
+
 /** Who can unblock: the person submitting, the computer's owner, or nobody (it clears by itself). */
 export type Fixer = "you" | "owner" | "wait";
 
@@ -31,10 +33,21 @@ export interface WaitingExplanation {
 }
 
 const GiB = 1024 ** 3;
-const gib = (b: string) => `${(Number(b) / GiB).toFixed(1)} GB`;
-const cores = (m: string) => `${(Number(m) / 1000).toFixed(1)}`;
+/** What is free and what is asked, with enough digits to see the difference: 5.997 and 6.000, not 6.0 and 6.0. */
+const pair = (free: number, asked: number): [string, string] => {
+  let d = 1;
+  while (d < 3 && free.toFixed(d) === asked.toFixed(d)) d++;
+  return [free.toFixed(d), asked.toFixed(d)];
+};
+const lacks = (asked: string, free: string, unit: number, say: (free: string, asked: string) => string) => say(...pair(Number(free) / unit, Number(asked) / unit));
 
 type Rule = [RegExp, (m: RegExpMatchArray) => Reason];
+
+const notReady = (image: string): Reason => ({
+  text: `does not have the ${imageLabel(image).name} environment yet`,
+  fix: "It copies it from another computer of the group that is online. If none has it, its owner can download it under This PC → Engine.",
+  who: "owner",
+});
 
 const RULES: Rule[] = [
   [/^needs (an? .+) processor$/, (m) => ({ text: `does not have ${m[1]} processor, which this needs`, fix: null, who: "wait" })],
@@ -52,7 +65,9 @@ const RULES: Rule[] = [
   [/^(owner has sharing disabled|sharing is disabled by the owner)$/, () => ({ text: "has sharing paused", fix: "Its owner can turn sharing on from the top bar.", who: "owner" })],
   [/^outside the owner's availability window$/, () => ({ text: "is outside the hours its owner shares", fix: "It starts by itself when the sharing window opens.", who: "wait" })],
   [/^image (.+) not in owner allow-list$/, () => ({ text: "does not allow this job environment", fix: "Its owner can allow it under This PC → Sharing.", who: "owner" })],
-  [/^the verified PyTorch environment is not ready$/, () => ({ text: "does not have the PyTorch environment yet", fix: "Import the PyTorch archive on it (This PC → Engine), or wait for a group member to share it.", who: "owner" })],
+  [/^job environment (\S+) is not ready$/, (m) => notReady(m[1]!)],
+  // A group host older than the app names only this one.
+  [/^the verified PyTorch environment is not ready$/, () => notReady(CUDA_IMAGE)],
   [/^owner does not allow network access$/, () => ({ text: "does not allow jobs with internet access", fix: "Turn off network access for the job if it does not need it.", who: "you" })],
   [/^owner does not allow package installs$/, () => ({ text: "does not install packages for the group", fix: "Its owner can turn on package installs under This PC → Sharing.", who: "owner" })],
   [/^owner does not allow GPU workloads$/, () => ({ text: "does not share its graphics card", fix: "Its owner can turn on GPU sharing under This PC → Sharing.", who: "owner" })],
@@ -72,16 +87,16 @@ const RULES: Rule[] = [
   // Nothing left at all: others use it, or the owner's limit is zero. A smaller job would not fit either.
   [/^cpu: requested \d+m > schedulable 0m$/, () => ({ text: "has no processor cores to give right now", fix: "Wait for its other jobs to finish. If nothing runs on it, its owner can raise the limit under This PC → Sharing.", who: "owner" })],
   [/^memory: requested \d+ B > schedulable 0 B$/, () => ({ text: "has no memory to give right now", fix: "Wait for its other jobs to finish. If nothing runs on it, its owner can raise the limit under This PC → Sharing.", who: "owner" })],
-  [/^cpu: requested (\d+)m > schedulable (\d+)m$/, (m) => ({ text: `has ${cores(m[2]!)} free processor cores, the job asks for ${cores(m[1]!)}`, fix: "Ask for fewer cores, or wait for other jobs to finish.", who: "you" })],
-  [/^memory: requested (\d+) B > schedulable (\d+) B$/, (m) => ({ text: `has ${gib(m[2]!)} of memory free, the job asks for ${gib(m[1]!)}`, fix: "Ask for less memory, or wait for other jobs to finish.", who: "you" })],
-  [/^storage: requested (\d+) B > schedulable (\d+) B$/, (m) => ({ text: `has ${gib(m[2]!)} of disk shared, the job asks for ${gib(m[1]!)}`, fix: "Its owner can share more disk space.", who: "owner" })],
+  [/^cpu: requested (\d+)m > schedulable (\d+)m$/, (m) => ({ text: lacks(m[1]!, m[2]!, 1000, (free, asked) => `has ${free} free processor cores, the job asks for ${asked}`), fix: "Ask for fewer cores, or wait for other jobs to finish.", who: "you" })],
+  [/^memory: requested (\d+) B > schedulable (\d+) B$/, (m) => ({ text: lacks(m[1]!, m[2]!, GiB, (free, asked) => `has ${free} GB of memory free, the job asks for ${asked} GB`), fix: "Ask for less memory, or wait for other jobs to finish.", who: "you" })],
+  [/^storage: requested (\d+) B > schedulable (\d+) B$/, (m) => ({ text: lacks(m[1]!, m[2]!, GiB, (free, asked) => `has ${free} GB of disk shared, the job asks for ${asked} GB`), fix: "Its owner can share more disk space.", who: "owner" })],
   [/^no GPU on device$/, () => ({ text: "has no NVIDIA graphics card", fix: null, who: "wait" })],
   [/^gpu\d+ not shared by owner$/, () => ({ text: "does not share its graphics card", fix: "Its owner can turn on GPU sharing under This PC → Sharing.", who: "owner" })],
   [/^gpu\d+ held back by its health$/, () => ({ text: "has a graphics card that is slowing itself down", fix: "It takes graphics jobs again once the card recovers. The computer's page under Devices shows the reason.", who: "wait" })],
   [/^gpu\d+ slot busy$/, () => ({ text: "has its graphics card busy with another job", fix: "It starts when that job finishes.", who: "wait" })],
   [/^gpu\d+ compute capability too low or unknown$/, () => ({ text: "has a graphics card that is too old for this job", fix: null, who: "wait" })],
   [/^gpu\d+ CUDA driver too old or unknown$/, () => ({ text: "needs a newer NVIDIA driver", fix: "Its owner can update the NVIDIA driver.", who: "owner" })],
-  [/^gpu\d+ VRAM: requested (\d+) B > schedulable (\d+) B$/, (m) => ({ text: `has ${gib(m[2]!)} of graphics memory free, the job asks for ${gib(m[1]!)}`, fix: "Lower the job's graphics memory, or wait for other jobs to finish.", who: "you" })],
+  [/^gpu\d+ VRAM: requested (\d+) B > schedulable (\d+) B$/, (m) => ({ text: lacks(m[1]!, m[2]!, GiB, (free, asked) => `has ${free} GB of graphics memory free, the job asks for ${asked} GB`), fix: "Lower the job's graphics memory, or wait for other jobs to finish.", who: "you" })],
 ];
 
 export function explainReason(raw: string): Reason {

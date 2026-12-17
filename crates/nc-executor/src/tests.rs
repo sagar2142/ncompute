@@ -373,10 +373,10 @@ json.dump({"share": len(held) * 2**26 / total, "error": error}, open("/nc/out/gp
 
 /// Phase 6: a granted GPU reaches the hardened sandbox (`--gpus device=<uuid>`), CUDA works
 /// as the unprivileged user with a read-only root, and nothing else changes. Needs an NVIDIA
-/// GPU (`nvidia-smi`) and `ncompute/worker-pytorch:2.5-cu121`; skipped otherwise.
+/// GPU (`nvidia-smi`) and `ncompute/worker-pytorch:2.14.1-cu130`; skipped otherwise.
 #[tokio::test]
 async fn granted_gpu_runs_cuda_in_the_hardened_sandbox() {
-    const CUDA_IMAGE: &str = "ncompute/worker-pytorch:2.5-cu121";
+    const CUDA_IMAGE: &str = "ncompute/worker-pytorch:2.14.1-cu130";
     let Some(sb) = sandbox().await else { return };
     if !sb.has_image(CUDA_IMAGE).await {
         eprintln!("skipping: image {CUDA_IMAGE} not built (deploy/docker/worker-pytorch-cuda)");
@@ -477,7 +477,7 @@ while True:
     let conn = sb.connect_port(&cid, 8765, false).await.unwrap();
     let (mut client, server_side) = tokio::io::duplex(1 << 16);
     let (sr, sw) = tokio::io::split(server_side);
-    let relay = tokio::spawn(relay::bridge(sr, sw, conn));
+    let relay = tokio::spawn(relay::bridge(sr, sw, conn, relay::Until::ServerEnds));
     client.write_all(&payload).await.unwrap();
     client.shutdown().await.unwrap(); // half-close: the server's answer still arrives
     let mut got = Vec::new();
@@ -627,4 +627,55 @@ ncompute.result({"text": greeting.TEXT, "env_ro": refused("/nc/in/env/new"), "ro
     let bad = futures::stream::iter([bytes::Bytes::from(vec![7u8; 4096])]);
     assert!(sb.fill_volume(owner, &vol, IMAGE, bad).await.is_err());
     assert!(!sb.has_volume(&vol).await);
+}
+
+#[tokio::test]
+async fn builds_that_an_update_replaced_are_removed_unless_a_container_uses_them() {
+    let Some(sb) = sandbox().await else { return };
+    let since = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+    let run = format!("{}-{}", std::process::id(), since.as_nanos());
+    let label = format!("nc.test={run}");
+    let container = async |image: &str| {
+        let config = Config {
+            image: Some(image.to_owned()),
+            ..Default::default()
+        };
+        let made = sb.docker.create_container::<String, _>(None, config);
+        made.await.unwrap().id
+    };
+    let base = container(IMAGE).await;
+    let repo = format!("nc-test-{run}");
+    let build = async |tag: &str, version: u32| {
+        let options = bollard::image::CommitContainerOptions {
+            container: base.clone(),
+            repo: repo.clone(),
+            tag: tag.to_owned(),
+            changes: Some(format!("LABEL {label} version={version}")),
+            ..Default::default()
+        };
+        sb.docker
+            .commit_container(options, Config::<String>::default())
+            .await
+            .unwrap();
+        sb.image_id(&format!("{repo}:{tag}")).await.unwrap()
+    };
+    let replaced = build("worker", 1).await;
+    let current = build("worker", 2).await; // takes the name from the first build
+    let dropped = build("not-in-this-version", 3).await;
+    let used = build("used", 4).await;
+    let user = container(&used).await;
+
+    let keep = [current.as_str()];
+    let (removed, left) = sb.remove_old_images(&label, &keep).await.unwrap();
+    assert_eq!((removed.len(), left), (2, 1), "{removed:?}");
+    assert!(sb.has_image(&current).await && sb.has_image(&used).await);
+    assert!(!sb.has_image(&replaced).await && !sb.has_image(&dropped).await);
+    assert!(sb.has_image(IMAGE).await, "not one with this label");
+
+    // Once nothing uses it any more it goes too.
+    sb.remove(&user).await.unwrap();
+    let (removed, left) = sb.remove_old_images(&label, &keep).await.unwrap();
+    assert_eq!((removed.len(), left), (1, 0), "{removed:?}");
+    sb.remove(&base).await.unwrap();
+    assert_eq!(sb.remove_old_images(&label, &[]).await.unwrap().1, 0);
 }

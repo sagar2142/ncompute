@@ -121,7 +121,7 @@ pub async fn create(
         }
     }
     for (i, &job) in req.templates.iter().enumerate() {
-        let spec = template(&s, room, job).await?;
+        let spec = template(&s, room, job, user.account_id.0).await?;
         if req.templates.len() > 1
             && (spec.plan.is_some()
                 || spec.partitions.is_some_and(|n| n > 1)
@@ -367,16 +367,29 @@ pub async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn template(s: &AppState, room: Uuid, job: Uuid) -> Result<JobSpec, AppError> {
-    let data: serde_json::Value = sqlx::query_scalar(
-        "SELECT spec FROM jobs WHERE id=$1 AND room_id=$2 AND parent_id IS NULL",
+/// The job an automation of `owner` repeats. Somebody else's secrets do not go with it: the
+/// jobs it starts are `owner`'s, who would see them.
+async fn template(s: &AppState, room: Uuid, job: Uuid, owner: Uuid) -> Result<JobSpec, AppError> {
+    let (data, submitter): (serde_json::Value, Uuid) = sqlx::query_as(
+        "SELECT spec,submitter_id FROM jobs WHERE id=$1 AND room_id=$2 AND parent_id IS NULL",
     )
     .bind(job)
     .bind(room)
     .fetch_optional(&s.pool)
     .await?
     .ok_or_else(|| AppError::not_found("A job template is unavailable in this group."))?;
-    serde_json::from_value(data).map_err(|e| anyhow::Error::from(e).into())
+    let spec: JobSpec = serde_json::from_value(data).map_err(anyhow::Error::from)?;
+    if submitter != owner
+        && let Some((name, _)) = spec
+            .env
+            .iter()
+            .find(|(k, v)| crate::routes::jobs::is_secret(k, v))
+    {
+        return Err(AppError::forbidden(format!(
+            "That job has a secret ({name}): only who started it can schedule it."
+        )));
+    }
+    Ok(spec)
 }
 
 pub async fn run(s: Arc<AppState>) {
@@ -556,7 +569,7 @@ async fn start_step(
     jobs: &[Uuid],
 ) -> Result<(), AppError> {
     let room: Uuid = row.get("room_id");
-    let mut spec = template(s, room, templates[step]).await?;
+    let mut spec = template(s, room, templates[step], row.get("owner_id")).await?;
     let name: String = row.get("name");
     spec.name = format!("{name} · {}", spec.name)
         .chars()

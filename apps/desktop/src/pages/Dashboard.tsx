@@ -1,5 +1,7 @@
 import { api } from "../lib/api";
 import { bytes, cores, pct, temp } from "../lib/format";
+import { free } from "../lib/groupPower";
+import { batteryLabel, deviceBattery } from "../lib/sharingState";
 import { useAgent, usePoll, useTelemetry } from "../lib/store";
 import type { DeviceView, HealthState } from "../lib/types";
 import { PeerTable } from "../components/PeerTable";
@@ -18,15 +20,13 @@ export function Dashboard({ go }: { go: (p: string) => void }) {
 
   // Aggregates over this device (live) + online remote devices (last heartbeat).
   const caps = [local?.capacity, ...online.map((d) => d.capacity)].filter(Boolean) as NonNullable<DeviceView["capacity"]>[];
-  const sched = (l: { contributed: number; available: number; utilized: number; reserved: number }) =>
-    Math.max(0, Math.min(l.contributed, l.available + l.utilized) - l.reserved);
-  const cpuAvail = caps.reduce((s, c) => s + sched(c.cpu_millicores), 0);
+  const cpuAvail = caps.reduce((s, c) => s + free(c.cpu_millicores), 0);
   const cpuContrib = caps.reduce((s, c) => s + c.cpu_millicores.contributed, 0);
-  const memAvail = caps.reduce((s, c) => s + sched(c.memory_bytes), 0);
+  const memAvail = caps.reduce((s, c) => s + free(c.memory_bytes), 0);
   const memContrib = caps.reduce((s, c) => s + c.memory_bytes.contributed, 0);
   const gpus = caps.flatMap((c) => c.gpus);
   const gpusShared = gpus.filter((g) => g.shared);
-  const vramAvail = gpusShared.reduce((s, g) => s + sched(g.vram_bytes), 0);
+  const vramAvail = gpusShared.reduce((s, g) => s + free(g.vram_bytes), 0);
   const health = local?.health;
 
   return (
@@ -47,7 +47,7 @@ export function Dashboard({ go }: { go: (p: string) => void }) {
       </Grid>
 
       <Grid cols={2}>
-        <Card title="This computer" aside={health && <StatusBadge state={health.overall} />}>
+        <Card title="This computer" aside={health && <StatusBadge state={health.overall} battery={batteryLabel(local?.sample.power.on_ac, health.subsystems)} />}>
           {!local ? (
             <Empty title="Waiting for the first telemetry sample" />
           ) : (
@@ -148,7 +148,7 @@ function DeviceMiniTable({ devices, selfId }: { devices: DeviceView[]; selfId: s
                 {d.id === selfId && <span className="text-[11px] text-ink-3">this computer</span>}
               </span>
             </td>
-            <td className="py-1.5">{d.online ? <StatusBadge state={d.health as HealthState} /> : <span className="text-xs text-ink-3">offline</span>}</td>
+            <td className="py-1.5">{d.online ? <StatusBadge state={d.health as HealthState} battery={deviceBattery(d)} /> : <span className="text-xs text-ink-3">offline</span>}</td>
             <td className="num py-1.5 text-right text-ink">{d.summary ? pct(d.summary.cpu_utilization_pct) : "—"}</td>
             <td className="num py-1.5 text-right text-ink">
               {d.summary ? `${bytes(d.summary.memory_used_bytes, 0)} / ${bytes(d.summary.memory_total_bytes, 0)}` : "—"}

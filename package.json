@@ -8,6 +8,11 @@
   "engines": {
     "node": ">=22.12"
   },
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "^11.0.13"
+    }
+  },
   "scripts": {
     "desktop:dev": "npm run -w apps/desktop dev",
     "desktop:build": "npm run -w apps/desktop build",

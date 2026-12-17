@@ -7,7 +7,6 @@ use chrono::Utc;
 use nc_api::ApiError;
 use nc_api::control::*;
 use nc_api::local::{SignInRequest, SignInResponse};
-use nc_core::job::PYTORCH_CUDA_IMAGE;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::time::Duration;
@@ -119,7 +118,7 @@ fn client_with(_s: &Shared, pin: Option<&[u8]>, timeout: Duration) -> reqwest::C
         .timeout(timeout)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("nc-agent/", env!("CARGO_PKG_VERSION")));
+        .user_agent(concat!("nc-agent/", env!("NC_VERSION")));
     if let Some(pin) = pin {
         let tls = nc_transport::tls::pinned_https_client(pin).unwrap_or_else(|e| {
             tracing::error!(error = %e, "invalid saved control plane pin");
@@ -301,7 +300,7 @@ async fn enter(
     let reg = RegisterDeviceRequest {
         name: s.config.device_name.clone(),
         cert_der_b64: B64.encode(s.identity.cert_der()),
-        agent_version: env!("CARGO_PKG_VERSION").into(),
+        agent_version: env!("NC_VERSION").into(),
         inventory,
     };
     let r = http
@@ -1129,12 +1128,11 @@ fn summarize(s: &Shared) -> Option<DeviceHeartbeat> {
     let l = live.as_ref()?;
     let sm = &l.sample;
     let mut cached_images = s.executor.cached_images();
-    if s.engine.is_some() && !s.images.is_ready(PYTORCH_CUDA_IMAGE) {
-        cached_images.retain(|image| image != PYTORCH_CUDA_IMAGE);
-    }
+    // Of a pinned one, only the pinned build counts: jobs do not run in another.
+    cached_images.retain(|image| !s.images.is_pinned(image) || s.images.is_ready(image));
     Some(DeviceHeartbeat {
         at: Utc::now(),
-        agent_version: env!("CARGO_PKG_VERSION").into(),
+        agent_version: env!("NC_VERSION").into(),
         health: l.health.overall,
         health_confidence: l.health.overall_confidence,
         capacity: l.capacity.clone(),
@@ -1170,6 +1168,7 @@ fn summarize(s: &Shared) -> Option<DeviceHeartbeat> {
                 && (!s.cpu_worker || s.images.is_ready(crate::worker_cli::CPU_IMAGE)),
             job_workspaces: true,
             dataset_streaming: true,
+            teams: true,
             utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
             cached_images,
             subsystems: l.health.subsystems.iter().map(Into::into).collect(),

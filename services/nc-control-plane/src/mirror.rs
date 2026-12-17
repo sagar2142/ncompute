@@ -63,6 +63,17 @@ pub fn redacted_host(uri: &str) -> String {
         .to_string()
 }
 
+/// What to do about an error whose own words do not say it. Atlas drops the TLS handshake with
+/// an "internal error" alert when the computer's internet address is not on its access list.
+fn hint(error: &str) -> &'static str {
+    if error.contains("fatal alert: InternalError") {
+        ". MongoDB Atlas answers like this when it does not know this computer's internet \
+         address: add it in Atlas under Network Access"
+    } else {
+        ""
+    }
+}
+
 /// The `events` document for one action.
 pub fn event_doc(e: &AccountEvent, host: &str) -> Document {
     let mut d = doc! {
@@ -133,7 +144,13 @@ impl Mirror {
                     match r {
                         Ok(()) => break,
                         Err(err) => {
-                            tracing::warn!(error = %err.kind, "MongoDB copy delayed; retrying");
+                            let error = err.kind.to_string();
+                            tracing::warn!(
+                                error,
+                                retry_in_s = wait.as_secs(),
+                                "MongoDB copy delayed; retrying{}",
+                                hint(&error)
+                            );
                             tokio::time::sleep(wait).await;
                             wait = (wait * 2).min(Duration::from_secs(300));
                         }
@@ -171,6 +188,16 @@ impl Mirror {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_atlas_refusal_says_where_to_allow_this_computer() {
+        // As logged on 2026-12-16, shortened.
+        let refused = "Server selection timeout: No available servers. Topology: { Type: \
+            ReplicaSetNoPrimary, Servers: [ { Type: Unknown, Error: Kind: I/O error: received \
+            fatal alert: InternalError } ] }";
+        assert!(hint(refused).contains("Network Access"));
+        assert_eq!(hint("Server selection timeout: No available servers."), "");
+    }
 
     #[test]
     fn connection_string_secrets_never_reach_logs() {

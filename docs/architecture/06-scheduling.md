@@ -20,6 +20,9 @@ reservations. Otherwise every running job would be counted twice. Two consequenc
 - When the owner's own work grows, `available` shrinks, and Ncompute gives way. It never takes
   back resources the owner is using.
 - Reservations never exceed `contributed`, even when the machine is idle.
+- Background processor load (up to 10% of the computer, at most one core) is not taken off
+  `available`; the allowance fades above that, so the owner's own work counts in full. No computer is ever fully idle, so a job for every shared core could otherwise
+  never start on a computer that shares all its cores. Memory has no such allowance.
 
 ## 2. Sharing policy (owner-controlled, stored on the device)
 

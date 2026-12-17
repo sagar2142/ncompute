@@ -85,11 +85,13 @@ export function gpuResting(g: GpuReading): boolean {
 
 /** "49% busy · 3.5 GiB of 8.0 GiB · 55 °C". The memory shows that a model is loaded on a card
  * that has nothing to answer right now. */
-export function gpuLine(g: GpuReading): string {
+export function gpuLine(g: GpuReading, usage = true): string {
   return [
-    g.utilization_pct != null ? `${pct(g.utilization_pct)} busy` : gpuResting(g) ? "asleep" : "no usage reading",
+    g.utilization_pct != null ? (usage ? `${pct(g.utilization_pct)} busy` : null) : gpuResting(g) ? "asleep" : "no usage reading",
     g.vram_used_bytes != null && g.vram_total_bytes ? `${bytes(g.vram_used_bytes)} of ${bytes(g.vram_total_bytes)}` : null,
     // A sleeping card's driver repeats the temperature from before it fell asleep.
     g.temperature_c != null ? `${gpuResting(g) ? "last " : ""}${temp(g.temperature_c)}` : null,
   ].filter(Boolean).join(" · ");
 }
+
+export const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);

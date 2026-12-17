@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Device, TestDb, layers, register_device};
+use common::{Device, TestDb, layers, register_device, standard_images};
 use nc_api::control::*;
 use nc_control_plane::{AppState, Config, RebalanceConfig, router, spawn_background};
 use nc_core::health::{Confidence, HealthState, SubsystemDigest};
@@ -114,6 +114,7 @@ async fn heartbeat(
         policy,
         summary: TelemetrySummary {
             sandbox_available: true,
+            cached_images: standard_images(),
             subsystems: vec![SubsystemDigest {
                 subsystem: "cpu".into(),
                 state: cpu,
@@ -483,6 +484,7 @@ async fn heartbeat_mem(c: &Ctx, d: &Device, sharing: bool, mem: HealthState, sin
         },
         summary: TelemetrySummary {
             sandbox_available: true,
+            cached_images: standard_images(),
             subsystems: vec![SubsystemDigest {
                 subsystem: "memory".into(),
                 state: mem,

@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use nc_api::control::*;
 mod common;
 
-use common::{TestDb, layers};
+use common::{TestDb, layers, standard_images};
 use nc_control_plane::{
     AppState, Config, RetentionConfig, placement_pass, router, spawn_background,
 };
@@ -283,6 +283,8 @@ async fn heartbeat_custom(
         sandbox_available: true,
         job_workspaces: c.job_workspaces,
         dataset_streaming: c.dataset_streaming,
+        cached_images: standard_images(),
+        teams: true,
         ..Default::default()
     };
     edit(&mut summary);
@@ -679,7 +681,9 @@ async fn grant_renew_complete_and_fencing() {
     let c = setup(db.pool.clone()).await;
 
     // Happy path.
+    // Not from the answer: the background pass may be placing it at that moment.
     let j = submit(&c, "ok").await;
+    let j = wait_holder(&c, j.id).await;
     assert_eq!(j.state, JobState::Scheduled);
     assert_eq!(j.epoch.0, 1);
     let a = poll(&c).await;
@@ -709,6 +713,7 @@ async fn grant_renew_complete_and_fencing() {
     // window by now, and the job would wait instead of being granted.
     heartbeat(&c).await;
     let j = submit(&c, "expire").await;
+    let j = wait_holder(&c, j.id).await;
     assert_eq!(j.state, JobState::Scheduled, "{:?}", j.waiting_reason);
     assert_eq!(exec(&c, j.id, 1, "start", json!({})).await, 200);
     expire_lease(&db.pool, j.id).await;
@@ -1811,6 +1816,32 @@ async fn concurrent_placements_never_over_grant_a_device() {
     db.drop().await;
 }
 
+/// A job that ran out of memory is not tried again on the same device. With no other computer
+/// it may use it ends, with the reason, instead of waiting for ever; with one it goes there.
+#[tokio::test]
+async fn out_of_memory_ends_a_job_that_has_nowhere_else_to_go() {
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let killed = json!({ "exit_code": 137, "oom_killed": true, "error": null, "result": null, "log_lines": [], "duration_ms": 5 });
+    let j = submit(&c, "too big").await;
+    wait_holder(&c, j.id).await;
+    assert_eq!(exec(&c, j.id, 1, "complete", killed.clone()).await, 200);
+    let v = job(&c, j.id).await;
+    assert_eq!(v.state, JobState::Failed);
+    assert!(v.error.as_deref().unwrap().starts_with("out of memory"));
+
+    let j = submit(&c, "too big here").await;
+    wait_holder(&c, j.id).await;
+    let second = second_computer(&c, "second", "x86_64").await;
+    assert_eq!(exec(&c, j.id, 1, "complete", killed).await, 200);
+    let v = wait_group(&c, j.id, |v| v.lease_holder.is_some()).await;
+    assert_eq!((v.epoch.0, v.lease_holder), (2, Some(second.device)));
+    assert!(v.error.as_deref().unwrap().starts_with("out of memory"));
+    db.drop().await;
+}
+
 /// A device that turns a job down for a passing reason (here: no room right now) is not
 /// excluded: placement holds it back for the back-off (1 s in these tests), says so in the
 /// waiting reason, and then grants the job to it again. A permanent refusal still excludes.
@@ -2066,7 +2097,12 @@ async fn wait_for(c: &Ctx, mut until: impl AsyncFnMut() -> bool) {
         placement_pass(&c.state).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("condition not reached");
+    let jobs: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT name, state, waiting_reason FROM jobs ORDER BY created_at")
+            .fetch_all(&c.state.pool)
+            .await
+            .unwrap();
+    panic!("condition not reached: {jobs:#?}");
 }
 
 async fn granted_names(pool: &sqlx::PgPool, device: nc_core::DeviceId) -> Vec<String> {
@@ -3353,7 +3389,7 @@ async fn the_groups_models_are_listed_kept_for_days_and_removed() {
 
     // The Train page's list: PyTorch jobs, without services and package installs.
     let mut train = job_spec("train");
-    train["spec"]["image"] = json!("ncompute/worker-pytorch:2.5-cpu");
+    train["spec"]["image"] = json!("ncompute/worker-pytorch:2.14.1-cpu");
     submitted(&c, &c.user, &train).await;
     let mut install = train.clone();
     install["spec"]["estimate"]["class"] = json!("install");
@@ -3379,7 +3415,7 @@ async fn the_groups_models_are_listed_kept_for_days_and_removed() {
     assert_eq!(found.len(), 1);
     assert_eq!(
         found[0].image.as_deref(),
-        Some("ncompute/worker-pytorch:2.5-cpu")
+        Some("ncompute/worker-pytorch:2.14.1-cpu")
     );
 
     let m = models(c.user.clone()).await;
@@ -3498,4 +3534,480 @@ async fn the_groups_models_are_listed_kept_for_days_and_removed() {
     }
     assert!(!exists().await, "released after a week without use");
     db.drop().await;
+}
+
+/// What a model was taught cannot be made again without the examples: it is kept until someone
+/// removes it, on two computers when the group has them.
+#[tokio::test]
+async fn taught_models_are_listed_kept_and_copied_to_a_second_computer() {
+    use nc_api::control::{DeviceCommand, GroupModels, TaughtModel};
+    let Some(db) = TestDb::new("taught").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let member = add_member(&c, &db.pool, "member@example.com").await;
+    let taught = |token: String| {
+        let c = &c;
+        async move {
+            c.http
+                .get(format!("{}/v1/rooms/{}/models", c.base, c.room))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .json::<GroupModels>()
+                .await
+                .unwrap()
+                .taught
+                .expect("this host knows taught models")
+        }
+    };
+    let remove = |token: String, id: nc_core::JobId| {
+        let c = &c;
+        async move {
+            c.http
+                .delete(format!("{}/v1/rooms/{}/models/{id}", c.base, c.room))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    // As the app submits it: the download, then the job that teaches.
+    let download = submitted(&c, &c.user, &job_spec("Model download: acme/chat")).await;
+    let teach = || async {
+        let mut body = job_spec("Teach: shop helper");
+        body["spec"]["command"] = json!([
+            "/nc/in/main.py",
+            "--base",
+            "acme/chat",
+            "--name",
+            "shop helper"
+        ]);
+        body["spec"]["objects"] = json!([{ "scope": download.id, "name": "model" }]);
+        submitted(&c, &c.user, &body).await.id
+    };
+    let (first, second) = (teach().await, teach().await);
+    let list: Vec<TaughtModel> = taught(member.clone()).await;
+    assert_eq!(
+        list.iter().map(|t| t.job).collect::<Vec<_>>(),
+        [second, first],
+        "newest first"
+    );
+    let t = &list[1];
+    assert_eq!(
+        (t.name.as_str(), t.base.as_str()),
+        ("shop helper", "acme/chat")
+    );
+    assert_eq!(t.download.as_ref().map(|d| d.id), Some(download.id));
+    assert!(!t.mine && !t.can_remove && t.size_bytes.is_none() && !t.in_use);
+
+    // Both are done; this computer holds what they learned.
+    for (n, job) in [first, second].into_iter().enumerate() {
+        let (object, hash) = (uuid::Uuid::new_v4(), vec![n as u8 + 1; 32]);
+        sqlx::query(
+            "INSERT INTO objects(id,scope_job,name,manifest_hash,size_bytes,producer_job,producer_epoch)
+             VALUES($1,$2,'adapter',$3,9,$2,1)",
+        )
+        .bind(object)
+        .bind(job.0)
+        .bind(&hash)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO object_replicas(object_id,device_id,manifest_hash) VALUES($1,$2,$3)",
+        )
+        .bind(object)
+        .bind(c.device.0)
+        .bind(&hash)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    // Long ago: nothing is released for its age.
+    sqlx::query(
+        "UPDATE jobs SET state='SUCCEEDED', finished_at=now() - interval '90 days', result='{\"examples\":40}',
+                lease_holder=NULL, lease_expires_at=NULL WHERE id = ANY($1)",
+    )
+    .bind(vec![first.0, second.0])
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Another computer joins the group: it is asked to keep a copy of each, once.
+    let other = second_computer(&c, "other", "x86_64").await;
+    let asked = || async {
+        sqlx::query_as::<_, (uuid::Uuid, serde_json::Value)>(
+            "SELECT device_id, command FROM device_commands WHERE command->>'type' = 'replicate_object'",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+    };
+    wait_for(&c, async || {
+        heartbeat(&other).await;
+        asked().await.len() >= 2
+    })
+    .await;
+    for _ in 0..5 {
+        heartbeat(&other).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let commands = asked().await;
+    assert_eq!(commands.len(), 2, "not asked again");
+    for (device, command) in commands {
+        assert_eq!(device, other.device.0);
+        let DeviceCommand::ReplicateObject { holders, .. } =
+            serde_json::from_value(command).unwrap()
+        else {
+            panic!("another command");
+        };
+        assert_eq!(holders, [c.device]);
+    }
+
+    let list = taught(c.user.clone()).await;
+    assert_eq!(list.len(), 2, "kept after three months");
+    assert!(list[0].mine && list[0].can_remove && !list[0].in_use);
+    assert_eq!((list[0].size_bytes, list[0].computers.len()), (Some(9), 1));
+    assert_eq!(list[0].result.as_ref().unwrap()["examples"], 40);
+
+    // In use by a server; then removed, without the other one of the same name.
+    let mut body = job_spec("Model: shop helper");
+    body["spec"]["service"] = json!({ "port": 8000, "share": "group" });
+    body["spec"]["objects"] =
+        json!([{ "scope": download.id, "name": "model" }, { "scope": first, "name": "adapter" }]);
+    let server = submitted(&c, &c.user, &body).await;
+    assert!(taught(c.user.clone()).await[1].in_use);
+    assert_eq!(remove(c.user.clone(), first).await, 409, "in use");
+    sqlx::query("UPDATE jobs SET state='CANCELLED', finished_at=now() WHERE id=$1")
+        .bind(server.id.0)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(remove(member, first).await, 403);
+    assert_eq!(remove(c.user.clone(), first).await, 200);
+    let list = taught(c.user.clone()).await;
+    assert_eq!(list.iter().map(|t| t.job).collect::<Vec<_>>(), [second]);
+    db.drop().await;
+}
+
+/// A job goes only to a computer that has its job environment: one that does not would have to
+/// turn it down.
+#[tokio::test]
+async fn a_job_waits_for_a_computer_with_its_environment() {
+    let Some(db) = TestDb::new("environment").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let without = || {
+        heartbeat_custom(&c, vec![], |s| {
+            s.cached_images.retain(|i| !i.contains("python"));
+        })
+    };
+    without().await;
+    let j = submitted(&c, &c.user, &job_spec("needs Python")).await;
+    let mut v = job(&c, j.id).await;
+    for _ in 0..100 {
+        if v.waiting_reason.is_some() {
+            break;
+        }
+        without().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        v = job(&c, j.id).await;
+    }
+    let why = v.waiting_reason.unwrap_or_default();
+    assert!(
+        why.contains("job environment ncompute/worker-python:3.12-cpu is not ready"),
+        "{why}"
+    );
+    assert_eq!(v.state, JobState::Pending);
+    let v = wait_group(&c, j.id, |v| v.state == JobState::Scheduled).await;
+    assert_eq!(v.state, JobState::Scheduled, "{:?}", v.waiting_reason);
+}
+
+/// Passwords and tokens in a job's environment are its starter's: other members see the names
+/// only, and cannot get the values by running or scheduling that job themselves.
+#[tokio::test]
+async fn a_jobs_secrets_are_shown_to_its_starter_only() {
+    let Some(db) = TestDb::new("secrets").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let member = add_member(&c, &db.pool, "member@example.com").await;
+    let view = async |token: &str, id: nc_core::JobId| -> JobView {
+        let r = c
+            .http
+            .get(format!("{}/v1/jobs/{id}", c.base))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        r.json().await.unwrap()
+    };
+
+    let mut body = job_spec("with secrets");
+    body["spec"]["env"] = json!({
+        "HF_TOKEN": "t0p", "db-password": "t0p", "STORE": "postgres://me:t0p@db/x",
+        "LEARNING_RATE": "0.1", "TOKENIZERS_PARALLELISM": "false", "SITE": "https://example.com/a@b:c",
+    });
+    let j = submitted(&c, &c.user, &body).await;
+    assert_eq!(j.spec.env["HF_TOKEN"], "t0p");
+    assert_eq!(view(&c.user, j.id).await.spec.env["HF_TOKEN"], "t0p");
+    let seen = view(&member, j.id).await.spec.env;
+    for name in ["HF_TOKEN", "db-password", "STORE"] {
+        assert_eq!(seen[name], "(hidden)", "{name}");
+    }
+    for name in ["LEARNING_RATE", "TOKENIZERS_PARALLELISM", "SITE"] {
+        assert_eq!(seen[name], j.spec.env[name], "{name}");
+    }
+    let listed = c
+        .http
+        .get(format!("{}/v1/rooms/{}/jobs", c.base, c.room))
+        .bearer_auth(&member)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(listed.contains("(hidden)") && !listed.contains("t0p"));
+
+    // Running the copy a member sees is refused with the reason, not started without it.
+    let mut again = job_spec("again");
+    again["spec"]["env"] = json!(seen);
+    let r = submit_as(&c, &member, &again).await;
+    assert_eq!(r.status(), 400);
+    assert!(r.text().await.unwrap().contains("is hidden from you"));
+    // Nor can a schedule of the member's repeat it with the values in it.
+    let schedule = json!({
+        "id": uuid::Uuid::now_v7(), "name": "nightly", "templates": [j.id],
+        "next_at": chrono::Utc::now() + chrono::Duration::hours(1),
+    });
+    let mut wanted = Vec::new();
+    for (token, status) in [(&member, 403), (&c.user, 200)] {
+        let r = c
+            .http
+            .post(format!("{}/v1/rooms/{}/automations", c.base, c.room))
+            .bearer_auth(token)
+            .json(&schedule)
+            .send()
+            .await
+            .unwrap();
+        wanted.push((r.status().as_u16(), status));
+    }
+    assert!(wanted.iter().all(|(got, want)| got == want), "{wanted:?}");
+
+    // A notebook's address carries its token: shared with the group, the members who may open
+    // it see that one, and no other secret.
+    let mut nb = job_spec("notebook");
+    nb["spec"]["env"] = json!({ "NC_NOTEBOOK_TOKEN": "n0te", "HF_TOKEN": "t0p" });
+    nb["spec"]["service"] = json!({ "port": 8888 });
+    let mine = submitted(&c, &c.user, &nb).await;
+    nb["spec"]["service"] = json!({ "port": 8888, "share": "group" });
+    let shared = submitted(&c, &c.user, &nb).await;
+    let token = |v: JobView| v.spec.env["NC_NOTEBOOK_TOKEN"].clone();
+    assert_eq!(token(view(&member, mine.id).await), "(hidden)");
+    let seen = view(&member, shared.id).await;
+    assert_eq!(seen.spec.env["HF_TOKEN"], "(hidden)");
+    assert_eq!(token(seen), "n0te");
+    sqlx::query("UPDATE room_members SET role = 'viewer' WHERE room_id = $1 AND account_id = (SELECT id FROM accounts WHERE email = 'member@example.com')")
+        .bind(c.room.0)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(token(view(&member, shared.id).await), "(hidden)", "viewers");
+    db.drop().await;
+}
+
+/// A viewer looks: keeping a copy of an object on somebody's computer takes a member.
+#[tokio::test]
+async fn viewers_cannot_put_objects_on_computers() {
+    let Some(db) = TestDb::new("pin").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let member = add_member(&c, &db.pool, "member@example.com").await;
+    let j = submit(&c, "makes data").await;
+    let v = wait_holder(&c, j.id).await;
+    assert_eq!(exec(&c, j.id, v.epoch.0, "start", json!(null)).await, 200);
+    let object = json!({ "name": "data", "manifest_hash": "ab".repeat(32), "size_bytes": 10 });
+    let r = exec(&c, j.id, v.epoch.0, "objects", object).await;
+    assert!(r.is_success(), "{r}");
+    let pin = async || {
+        c.http
+            .post(format!("{}/v1/jobs/{}/objects/data/pin", c.base, j.id))
+            .bearer_auth(&member)
+            .json(&json!({ "device_id": c.device }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!(pin().await, 200);
+    sqlx::query("UPDATE room_members SET role = 'viewer' WHERE room_id = $1 AND account_id = (SELECT id FROM accounts WHERE email = 'member@example.com')")
+        .bind(c.room.0)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(pin().await, 403);
+    db.drop().await;
+}
+
+/// Several computers on one training (ADR-0037): helpers wait for it, run on other computers, are
+/// the only ones let in, and leave with it.
+#[tokio::test]
+async fn helpers_join_a_training_and_leave_with_it() {
+    use nc_core::job::JobState;
+    let Some(db) = TestDb::new("l").await else {
+        return;
+    };
+    let c = setup(db.pool.clone()).await;
+    let other = second_computer(&c, "other", "x86_64").await;
+    let me: uuid::Uuid = sqlx::query_scalar("SELECT owner_id FROM devices WHERE id = $1")
+        .bind(c.device.0)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let mine = fake_device(&c, &db.pool, me, true).await;
+    let member = add_member(&c, &db.pool, "member@example.com").await;
+
+    let mut body = job_spec("Teach: shop");
+    body["spec"]["team"] = json!({ "port": 8790 });
+    body["spec"]["placement"]["pin_device"] = json!(c.device);
+    let training = submitted(&c, &c.user, &body).await;
+    let help = |of: nc_core::JobId, name: &str| {
+        let mut body = job_spec(name);
+        body["spec"]["team"] = json!({ "port": 8790, "helps": of });
+        body
+    };
+
+    // Only a training of one's own can be helped, not another job, and not a helper.
+    let plain = submit(&c, "plain").await;
+    for (token, of) in [
+        (&c.user, plain.id),
+        (&c.user, nc_core::JobId(uuid::Uuid::new_v4())),
+        (&member, training.id),
+    ] {
+        assert_eq!(submit_as(&c, token, &help(of, "x")).await.status(), 400);
+    }
+    let helper = submitted(&c, &c.user, &help(training.id, "Help: shop")).await;
+    let r = submit_as(&c, &c.user, &help(helper.id, "x")).await;
+    assert_eq!(r.status(), 400);
+
+    // It waits for the training, and is never placed where that runs.
+    let v = wait_holder(&c, training.id).await;
+    let reason = async |id| job(&c, id).await.waiting_reason.unwrap_or_default();
+    wait_for(&c, async || {
+        reason(helper.id).await == "Waiting for “Teach: shop” to start"
+    })
+    .await;
+    // Before the training starts: from then on the helper may get the other computer at any moment.
+    heartbeat_custom(&other, vec![], |s| s.teams = false).await;
+    assert_eq!(
+        exec(&c, training.id, v.epoch.0, "start", json!(null)).await,
+        200
+    );
+    wait_for(&c, async || {
+        let r = reason(helper.id).await;
+        r.contains("works on this training already") || r.contains("newer version of the app")
+    })
+    .await;
+    assert_eq!(job(&c, helper.id).await.state, JobState::Pending);
+    heartbeat(&other).await;
+    let h = wait_holder(&other, helper.id).await;
+
+    // Only the computer that runs a helper is let in, and only to the training.
+    let may = async |job, device: uuid::Uuid| {
+        let (status, a) = may_connect(&c, job, device).await;
+        (status, a["allowed"] == json!(true), a["port"].as_u64())
+    };
+    assert_eq!(
+        may(training.id, other.device.0).await,
+        (200, false, None),
+        "it has not started"
+    );
+    assert_eq!(
+        exec(&other, helper.id, h.epoch.0, "start", json!(null)).await,
+        200
+    );
+    assert_eq!(
+        may(training.id, other.device.0).await,
+        (200, true, Some(8790))
+    );
+    assert_eq!(may(training.id, mine).await, (200, false, None));
+    let team = async |at: &Ctx, id: nc_core::JobId| {
+        at.http
+            .get(format!("{}/v1/jobs/{id}/team", at.base))
+            .bearer_auth(&at.device_token)
+            .send()
+            .await
+            .unwrap()
+    };
+    let view: nc_api::control::TeamView = team(&other, helper.id).await.json().await.unwrap();
+    assert_eq!((view.helps, view.holder), (training.id, Some(c.device)));
+    assert!(!team(&c, helper.id).await.status().is_success());
+    assert_eq!(team(&c, training.id).await.status(), 400);
+
+    // The training waits for a computer itself: its helpers give theirs back, as if they had
+    // never started.
+    sqlx::query(
+        "UPDATE jobs SET state = 'PENDING', lease_holder = NULL, lease_expires_at = NULL,
+                spec = jsonb_set(spec, '{placement,pin_device}', to_jsonb($2::text)) WHERE id = $1",
+    )
+    .bind(training.id.0)
+    .bind(uuid::Uuid::new_v4().to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let end_before = async |seconds: f64| {
+        sqlx::query("UPDATE job_executions SET state = 'FENCED', ended_at = now() - make_interval(secs => $2) WHERE job_id = $1")
+            .bind(training.id.0)
+            .bind(seconds)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    };
+    end_before(2.0).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        job(&c, helper.id).await.state,
+        JobState::Running,
+        "it may be back in a moment"
+    );
+    end_before(60.0).await;
+    wait_for(&c, async || {
+        job(&c, helper.id).await.state == JobState::Pending
+    })
+    .await;
+    let v = job(&c, helper.id).await;
+    assert_eq!((v.attempts, v.lease_holder), (0, None));
+    assert!(!may(training.id, other.device.0).await.1);
+    assert_eq!(
+        exec(&other, helper.id, h.epoch.0, "complete", done(json!(1), 0)).await,
+        409
+    );
+
+    // Whoever stops the training stops its helpers.
+    let r = c
+        .http
+        .post(format!("{}/v1/jobs/{}/cancel", c.base, training.id))
+        .bearer_auth(&c.user)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    wait_for(&c, async || {
+        job(&c, helper.id).await.state == JobState::Cancelled
+    })
+    .await;
+    assert_eq!(
+        job(&c, helper.id).await.error.as_deref(),
+        Some("“Teach: shop” was cancelled.")
+    );
+    let late = submit_as(&c, &c.user, &help(training.id, "late")).await;
+    assert_eq!(late.status(), 400);
 }

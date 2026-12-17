@@ -3,6 +3,7 @@ import { AnnounceSwitch } from "../components/NearbyGroups";
 import { Button, Card, Columns, Dot, Empty, Field, Grid, inputClass, Modal, Notice, Page, Stack, StatusBadge } from "../components/ui";
 import { api, AgentError } from "../lib/api";
 import { useAgent, usePoll } from "../lib/store";
+import { deviceBattery } from "../lib/sharingState";
 import type { RoomView } from "../lib/types";
 import { InviteDialog } from "./Home";
 import { Icon } from "../components/icons";
@@ -125,7 +126,7 @@ export function Rooms({ go }: { go: (p: string) => void }) {
                                 <span className="truncate text-xs text-ink-3">{d.owner_email.endsWith(".invalid") ? "joined with a code" : d.owner_email}</span>
                               </span>
                               <span className="flex shrink-0 items-center gap-2">
-                                {d.online ? <StatusBadge state={d.health} /> : <span className="text-xs text-ink-3">offline</span>}
+                                {d.online ? <StatusBadge state={d.health} battery={deviceBattery(d)} /> : <span className="text-xs text-ink-3">offline</span>}
                                 {canRemove && d.id !== status?.device_id && (
                                   <button
                                     onClick={() => setRemoving({ room: r, device: d })}

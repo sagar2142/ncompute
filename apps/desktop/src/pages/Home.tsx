@@ -1,9 +1,12 @@
 import { useState, type ReactNode } from "react";
 import { Icon } from "../components/icons";
+import { SharingSwitch, useSharing } from "../components/SharingSwitch";
 import { InviteShare } from "../components/InviteShare";
-import { Bar, Button, Card, Columns, CopyField, cx, Empty, Grid, imageLabel, Modal, Notice, Page, Progress, StatusBadge, Tag, Toggle } from "../components/ui";
+import { Bar, Button, Card, Columns, CopyField, cx, Empty, Grid, imageLabel, Modal, Notice, Page, Progress, StatusBadge, Tag } from "../components/ui";
 import { AgentError, api } from "../lib/api";
-import { bytes, duration, gpuLine, gpuResting, pct, temp } from "../lib/format";
+import { bytes, capital, duration, gpuLine, gpuResting, pct, temp } from "../lib/format";
+import { coresText, groupPower, sharesLine } from "../lib/groupPower";
+import { batteryLabel, deviceBattery } from "../lib/sharingState";
 import { useAgent, usePoll, useTelemetry } from "../lib/store";
 import type { DeviceView, JoinCodeResponse, LocalTask, Notification, RoomView, SharingPolicy } from "../lib/types";
 import { useAccountName } from "./Auth";
@@ -13,14 +16,13 @@ export function Home({ go }: { go: (p: string) => void }) {
   const { status, inventory } = useAgent();
   const { latest } = useTelemetry();
   const signedIn = !!status?.control_plane.signed_in_as;
-  const policy = usePoll(() => api.sharing(), 4000, [], "sharing");
+  const { policy, state: sharing } = useSharing();
   const engine = usePoll(() => api.engine(), 3000, [], "engine");
   const tasks = usePoll(() => api.localTasks(), 3000, [], "tasks");
   const rooms = usePoll(() => (signedIn ? api.rooms() : Promise.resolve([] as RoomView[])), 6000, [signedIn], "rooms");
   const devices = usePoll(() => (signedIn ? api.devices() : Promise.resolve([] as DeviceView[])), 5000, [signedIn], "devices");
   const notes = usePoll(() => api.notifications(), 6000, [], "notifications");
   const [inviteFor, setInviteFor] = useState<RoomView | null>(null);
-  const [sharingError, setSharingError] = useState<string | null>(null);
   const { name } = useAccountName();
 
   const p = policy.data;
@@ -32,20 +34,15 @@ export function Home({ go }: { go: (p: string) => void }) {
   const imagesReady = images.filter((i) => i.state === "ready").length;
   // Only environments on their way (or stuck): one no computer in the group has yet waits
   // quietly on This PC → Engine instead of showing an endless bar here.
-  const fetching = images.filter((i) => i.state === "preparing" || i.state === "downloading" || i.state === "loading" || i.state === "failed");
+  const fetching = images.filter((i) => i.state === "preparing" || i.state === "downloading" || i.state === "loading");
   const running = tasks.data ?? [];
   const live = new Map((devices.data ?? []).map((d) => [d.id, d]));
 
-  const toggle = async (on: boolean) => {
-    if (!p) return;
-    setSharingError(null);
-    try {
-      await api.saveSharing({ ...p, enabled: on });
-    } catch (error) {
-      setSharingError(error instanceof Error ? error.message : String(error));
-    }
-    await policy.refresh();
-  };
+  // This computer first, then the ones online.
+  const members = (room?.devices ?? [])
+    .map((d) => live.get(d.id) ?? d)
+    .sort((a, b) => Number(b.id === status?.device_id) - Number(a.id === status?.device_id) || Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
+  const power = groupPower(members);
 
   const memUsed = s ? s.memory.total_bytes - s.memory.available_bytes : null;
   return (
@@ -65,28 +62,24 @@ export function Home({ go }: { go: (p: string) => void }) {
         </>
       }
     >
-      {sharingError && <Notice tone="error">{sharingError}</Notice>}
       {/* Sharing state */}
       <section className="panel overflow-hidden">
         <div className="flex flex-wrap items-center gap-x-5 gap-y-4 px-5 py-5 @min-[640px]:px-6">
-          <div className={cx("flex size-12 shrink-0 items-center justify-center rounded-[8px]", p?.enabled ? "bg-accent text-white" : "bg-surface-3 text-ink-3")}>
-            {p?.enabled ? <Icon.Bolt size={22} /> : <Icon.Pause size={22} />}
+          <div className={cx("flex size-12 shrink-0 items-center justify-center rounded-[8px]", sharing?.active ? "bg-accent text-white" : "bg-surface-3 text-ink-3")}>
+            {sharing?.active ? <Icon.Bolt size={22} /> : sharing?.kind === "battery" || sharing?.kind === "battery-low" ? <Icon.Battery size={22} /> : <Icon.Pause size={22} />}
           </div>
           <div className="min-w-[220px] flex-1">
             <div className="flex flex-wrap items-center gap-2.5">
-              <h2 className="text-[17px] font-semibold tracking-[-0.01em] text-ink">{p?.enabled ? "Sharing is on" : "Sharing is paused"}</h2>
-              {latest && <StatusBadge state={latest.health.overall} />}
+              <h2 className="text-[17px] font-semibold tracking-[-0.01em] text-ink">{sharing?.title ?? "Sharing"}</h2>
+              {latest && <StatusBadge state={latest.health.overall} battery={batteryLabel(latest.sample.power.on_ac, latest.health.subsystems)} />}
             </div>
-            <p className="mt-1 text-[13px] text-ink-2">{p ? limits(p, gpuInfo?.name) : "…"}</p>
+            <p className="mt-1 text-[13px] text-ink-2">{p ? (sharing?.detail ?? limits(p, gpuInfo?.name)) : "…"}</p>
           </div>
           <div className="flex items-center gap-2">
             <Button variant="ghost" onClick={() => go("sharing")}>
               <Icon.Sliders size={15} /> Limits
             </Button>
-            <div className="flex h-8 items-center gap-2.5 rounded-[6px] bg-surface-3 px-2.5">
-              <span className="text-xs font-medium text-ink">{p?.enabled ? "On" : "Off"}</span>
-              <Toggle checked={!!p?.enabled} onChange={toggle} label="Share this computer" disabled={!p} />
-            </div>
+            <SharingSwitch go={go} className="bg-surface-3" />
           </div>
         </div>
         <div className="grid grid-cols-1 divide-y divide-line border-t border-line bg-surface-2/60 @min-[720px]:grid-cols-3 @min-[720px]:divide-x @min-[720px]:divide-y-0">
@@ -126,7 +119,7 @@ export function Home({ go }: { go: (p: string) => void }) {
           label="Graphics"
           value={gpuSample?.utilization_pct ?? null}
           none={gpuSample && gpuResting(gpuSample) ? "Idle" : undefined}
-          detail={gpuSample ? gpuLine(gpuSample) : "No NVIDIA GPU"}
+          detail={gpuSample ? capital(gpuLine(gpuSample, false)) : "No NVIDIA GPU"}
         />
         <Gauge
           icon={s?.power.on_ac === false ? <Icon.Battery size={14} /> : <Icon.Plug size={14} />}
@@ -157,14 +150,19 @@ export function Home({ go }: { go: (p: string) => void }) {
             </div>
           ) : (
             <>
-              <div className="border-b border-line px-5 py-2.5 text-xs text-ink-2">
-                {room.devices.filter((d) => d.online).length} of {room.devices.length} computers online · {room.members.length} {room.members.length === 1 ? "person" : "people"}
+              <div className="border-b border-line px-5 py-4">
+                <div className="grid grid-cols-3 gap-4">
+                  <Total label="Processor" value={coresText(power.shared.cpu)} detail={power.shared.cpu ? `${coresText(power.free.cpu)} free` : "none shared now"} />
+                  <Total label="Memory" value={bytes(power.shared.memory)} detail={power.shared.memory ? `${bytes(power.free.memory)} free` : "none shared now"} />
+                  <Total label="Graphics cards" value={`${power.shared.gpus}`} detail={power.shared.gpus ? `${bytes(power.shared.vram)} memory` : "none shared now"} />
+                </div>
+                <p className="mt-3 text-xs text-ink-2">
+                  Shared by {power.sharing} of {power.all} computers right now · {power.online} online · {room.members.length} {room.members.length === 1 ? "person" : "people"}
+                </p>
               </div>
               <ul className="divide-y divide-line">
-                {room.devices.map((d) => {
-                  const x = live.get(d.id) ?? d;
-                  return (
-                    <li key={d.id}>
+                {members.map((x) => (
+                    <li key={x.id}>
                       <button onClick={() => go(`devices/${x.id}`)} className="flex w-full items-center gap-3 px-5 py-3 text-left hover:bg-surface-2" title={`${x.name}: details`}>
                         <span className={cx("flex size-9 shrink-0 items-center justify-center rounded-[6px]", x.online ? "bg-accent-soft text-accent" : "bg-surface-3 text-ink-3")}>
                           <Icon.Monitor size={16} />
@@ -174,13 +172,13 @@ export function Home({ go }: { go: (p: string) => void }) {
                             <span className="truncate text-[13px] font-medium text-ink">{x.name}</span>
                             {x.id === status?.device_id && <Tag tone="accent">This computer</Tag>}
                           </div>
+                          {x.online && <div className="num mt-0.5 text-xs text-ink-2">{capital(sharesLine(x))}</div>}
                           <div className="num mt-0.5 text-[11px] text-ink-3">{conditionLine(x)}</div>
                         </div>
-                        {x.online ? <StatusBadge state={x.health} /> : <Tag>Offline</Tag>}
+                        {x.online ? <StatusBadge state={x.health} battery={deviceBattery(x)} /> : <Tag>Offline</Tag>}
                       </button>
                     </li>
-                  );
-                })}
+                ))}
               </ul>
             </>
           )}
@@ -232,6 +230,17 @@ export function Home({ go }: { go: (p: string) => void }) {
       </div>
       {inviteFor && <InviteDialog room={inviteFor} onClose={() => setInviteFor(null)} />}
     </Page>
+  );
+}
+
+/** One figure of what the group shares, with how much of it no job uses. */
+function Total({ label, value, detail }: { label: string; value: string; detail: string }) {
+  return (
+    <div className="min-w-0">
+      <div className="text-xs text-ink-3">{label}</div>
+      <div className="num mt-0.5 truncate text-[17px] font-semibold tracking-[-0.01em] text-ink">{value}</div>
+      <div className="num truncate text-[11px] text-ink-3">{detail}</div>
+    </div>
   );
 }
 
@@ -330,7 +339,7 @@ function TaskRow({ t }: { t: LocalTask }) {
 }
 
 function Activity({ n }: { n: Notification }) {
-  const tone = n.severity === "critical" ? "text-critical" : n.severity === "warning" ? "text-throttle" : "text-ink-3";
+  const tone = n.severity === "critical" ? "text-critical" : n.severity === "warning" ? "text-warm" : "text-ink-3";
   return (
     <li className="flex gap-2.5 text-xs">
       <span className={cx("mt-0.5", tone)}>{n.severity === "info" ? <Icon.Check size={13} /> : <Icon.Alert size={13} />}</span>

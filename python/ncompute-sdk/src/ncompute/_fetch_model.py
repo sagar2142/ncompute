@@ -10,6 +10,7 @@ internet). Standard library and the bundled SDK only.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import json
@@ -27,6 +28,12 @@ HUB = "https://huggingface.co"
 OUT = os.path.join(ncompute.OUT_DIR, "objects", "model")
 # Weights in other formats, or for other runtimes, are left out when safetensors exist.
 SKIP = re.compile(r"(\.(bin|pt|pth|h5|msgpack|onnx|onnx_data|gguf|ot|tflite|mlmodel|ckpt)$)|(^|/)(original|onnx|openvino|coreml)/")
+# Programs are never fetched: nothing here runs a model's own code.
+CODE = re.compile(r"\.(py[a-z]{0,2}|so|dll|dylib|exe|sh|bat|ps1|jar|ipynb)$", re.IGNORECASE)
+# With the waits between them, about ten minutes.
+TRIES = 16
+# Whole files that arrived and were not what the hub announced.
+WRONG_TRIES = 3
 MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 
 
@@ -41,18 +48,24 @@ def get(url: str, timeout: float = 60, start: int = 0):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
+def size_of(path: str) -> int:
+    return os.path.getsize(path) if os.path.exists(path) else 0
+
+
 def fetch(url: str, dest: str, size: int | None, sha256: str | None, moved=lambda have: None) -> int:
     """Download to `dest`, checking size and SHA-256. A broken transfer continues where it
     stopped (HTTP range), so a slow link does not start a large file over. `moved` hears how
-    many bytes of the file are here as they arrive."""
+    many bytes of the file are here as they arrive.
+
+    Gives up after TRIES failures in a row that brought nothing new: a job that fails starts the
+    whole model over, so a server that is out of order for some minutes is worth waiting for."""
     part = dest + ".part"
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    for attempt in range(8):
+    failed = wrong = 0
+    while True:
+        before = size_of(part)
         try:
-            have = os.path.getsize(part) if os.path.exists(part) else 0
-            if size is not None and have > size:
-                os.remove(part)
-                have = 0
+            have = before
             with get(url, timeout=120, start=have) as r:
                 if have and r.status != 206:  # the server sent the whole file again
                     have = 0
@@ -63,8 +76,11 @@ def fetch(url: str, dest: str, size: int | None, sha256: str | None, moved=lambd
                             break
                         f.write(b)
                         moved(f.tell())
-            n = os.path.getsize(part)
+            n = size_of(part)
             if size is not None and n != size:
+                if n > size:
+                    os.remove(part)
+                    wrong += 1
                 raise OSError(f"got {n} bytes, expected {size}")
             if sha256:
                 h = hashlib.sha256()
@@ -73,13 +89,21 @@ def fetch(url: str, dest: str, size: int | None, sha256: str | None, moved=lambd
                         h.update(b)
                 if h.hexdigest() != sha256:
                     os.remove(part)
+                    wrong += 1
                     raise OSError("checksum mismatch")
             os.replace(part, dest)
             return n
-        except OSError as e:
-            print(f"{os.path.basename(dest)}: {e}; retrying", file=sys.stderr, flush=True)
-            time.sleep(min(30, 2 * (attempt + 1)))
-    sys.exit(f"could not download {url}")
+        except (OSError, http.client.HTTPException) as e:
+            # Waiting does not help when the file is not there for us, or there is no room for it.
+            if (isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404, 410)
+                    or isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT)):
+                sys.exit(f"could not download {url}: {e}")
+            failed = 1 if size_of(part) > before else failed + 1
+            if failed >= TRIES or wrong >= WRONG_TRIES:
+                sys.exit(f"could not download {url}: {e}")
+            wait = min(60, 5 * failed)
+            print(f"{os.path.basename(dest)}: {e}; trying again in {wait} s", file=sys.stderr, flush=True)
+            time.sleep(wait)
 
 
 def model_info(url: str, attempts: int = 5, wait: float = 10) -> dict:
@@ -93,7 +117,7 @@ def model_info(url: str, attempts: int = 5, wait: float = 10) -> dict:
         except urllib.error.HTTPError as e:
             if e.code in (401, 403, 404):
                 sys.exit(f"the hub answered {e.code} {e.reason}: check the model's name and revision; "
-                         "a private or gated model needs HF_TOKEN")
+                         "private models, and models whose licence must be accepted first, cannot be shared")
             error: Exception = e
         except (OSError, http.client.HTTPException, ValueError) as e:
             error = e
@@ -123,7 +147,7 @@ def main(argv: list[str]) -> int:
     has_safetensors = any(n.endswith(".safetensors") for n in names)
     wanted = [s for s in files
               if not (has_safetensors and SKIP.search(s["rfilename"]))
-              and safe_name(s["rfilename"])]
+              and not CODE.search(s["rfilename"]) and safe_name(s["rfilename"])]
     if not any(n["rfilename"] == "config.json" for n in wanted):
         sys.exit(f"{model} has no config.json: not a Transformers model")
     total = sum(int(s.get("size") or 0) for s in wanted)

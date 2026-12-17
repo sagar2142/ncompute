@@ -66,7 +66,7 @@ describe("models", () => {
 
   it("lets a computer run models without letting it download", () => {
     const strict = policy({ allowed_images: ["ncompute/worker-python:*"] });
-    expect(missingRights("no eligible device among 1: desk (image ncompute/worker-pytorch:2.5-cpu not in owner allow-list)")).toEqual({ run: true, download: false });
+    expect(missingRights("no eligible device among 1: desk (image ncompute/worker-pytorch:2.14.1-cpu not in owner allow-list)")).toEqual({ run: true, download: false });
     expect(missingRights("no eligible device among 1: desk (cpu: requested 2000m > schedulable 0m)")).toEqual({ run: false, download: false });
     expect(rightsOf(strict)).toEqual({ run: false, download: false });
     const ran = giveRights(strict, { run: true, download: false });
@@ -75,7 +75,7 @@ describe("models", () => {
     expect(giveRights(ran, { run: true, download: true }).workloads.allowed_images).toHaveLength(2);
     expect(rightsOf(giveRights(strict, { run: true, download: true }))).toEqual({ run: true, download: true });
     // One exact image is not every PyTorch environment a model may need.
-    expect(rightsOf(policy({ allowed_images: ["ncompute/worker-pytorch:2.5-cpu"] })).run).toBe(false);
+    expect(rightsOf(policy({ allowed_images: ["ncompute/worker-pytorch:2.14.1-cpu"] })).run).toBe(false);
     expect(rightsOf(policy({ allowed_images: ["ncompute/worker-*"] })).run).toBe(true);
   });
 });

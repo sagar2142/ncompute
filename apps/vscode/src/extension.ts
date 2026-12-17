@@ -344,6 +344,12 @@ async function startNotebook() {
 
 /** A model download of the group that succeeded and whose files are still held. */
 async function earlierDownload(group: Group, model: string): Promise<{ id: string; size: number | null } | null> {
+  // The group host lists its copies; only one from before that list needs the history, which reaches back 100 jobs.
+  const listed = await agent.request<{ copies: { model: string; download: string; size_bytes: number; computers: string[] }[] }>("GET", `/v1/rooms/${group.id}/models`).catch(() => null);
+  if (listed) {
+    const copy = listed.copies.find((c) => c.model === model && c.computers.length > 0);
+    return copy ? { id: copy.download, size: copy.size_bytes } : null;
+  }
   const recent = await agent.request<{ id: string; name: string; state: string }[]>("GET", `/v1/rooms/${group.id}/job-history?limit=100`);
   for (const j of recent) {
     if (j.name !== `Model download: ${model}` || j.state !== "SUCCEEDED") continue;

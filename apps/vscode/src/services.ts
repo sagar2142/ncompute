@@ -5,7 +5,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { CPU_IMAGE, GPU_IMAGE, type JobSpec, type JobView, parseBytes, type Placement, PYTORCH_CPU_IMAGE } from "./project";
 
 export const NOTEBOOK_PACKAGES = "jupyterlab==4.6.7";
-export const MODEL_PACKAGES = "transformers==4.57.6";
+export const MODEL_PACKAGES = "transformers==5.27.1";
 export const NOTEBOOK_PORT = 8888;
 export const MODEL_PORT = 8000;
 export const DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct";

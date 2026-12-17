@@ -75,16 +75,9 @@ foreach ($f in @("nc-desktop.exe", "nc-agent.exe", "nc-control-plane.exe") + $re
     New-Item -ItemType Directory -Force $to | Out-Null
     try { Copy-Item -LiteralPath "$bin\$f" -Destination $to -Recurse -Force -ErrorAction Stop } catch { Fail "could not copy ${f}: $_" }
 }
-# Rust programs name the source files they were built from, under this user's folder. Blank the
-# Windows user name, keeping the length (Latin-1 maps every byte to one character and back).
-$latin1 = [Text.Encoding]::GetEncoding(28591)
-$user = Split-Path -Leaf $env:USERPROFILE
-foreach ($exe in Get-ChildItem "$stage\*.exe") {
-    $text = $latin1.GetString([IO.File]::ReadAllBytes($exe.FullName))
-    $clean = [regex]::Replace($text, "(?i)(?<=:[\\/]Users[\\/])$([regex]::Escape($user))(?=[\\/])", "x" * $user.Length)
-    if ($clean.Length -ne $text.Length) { Fail "$($exe.Name) changed its size" }
-    [IO.File]::WriteAllBytes($exe.FullName, $latin1.GetBytes($clean))
-}
+$programs = (Get-ChildItem "$stage\*.exe").FullName
+& "$repo\scripts\blank-user-name.ps1" @programs
+if ($LASTEXITCODE -ne 0) { Fail "could not blank the user name" }
 Remove-Item "$out\$name" -ErrorAction SilentlyContinue
 # Windows' own tar writes ZIP files (-a: by the file name).
 & "$env:SystemRoot\System32\tar.exe" -a -c -f "$out\$name" -C $out Ncompute
@@ -105,7 +98,7 @@ $Notes
 1. Close Ncompute if it is open on this PC (also in the tray, next to the clock).
 2. Download ``$name`` below, right-click it, choose *Extract All*.
 3. Open the ``Ncompute`` folder and start ``nc-desktop.exe``. Windows may warn about an unknown publisher: *More info* -> *Run anyway*.
-4. When Windows asks about network access for ``nc-agent``, allow it.
+4. When Windows asks about network access for "Ncompute background service" or "Ncompute group host", allow it.
 
 Needs Windows 10/11, 64-bit. To remove it, close it and delete the folder; the job engine goes with ``wsl --unregister ncompute-engine``.
 

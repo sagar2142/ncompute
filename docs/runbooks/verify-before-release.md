@@ -9,10 +9,15 @@ and update `docs/capabilities.md` in the same commit.
 pre-release, so no installed app is updated to it (`releasing-updates.md`). This list still stands
 before 0.6.0.
 
-**Left as of 2026-12-15** (GPU laptop done with what it can run alone): the installer (section 3),
-the VS Code extension (section 1), everything that needs a second PC (section 2), and the owner's
-decisions (section 4). Added the same day: the AI menu in the real app and larger models
-(section 3).
+**2026-12-17: the owner ordered the release of 0.6.0** (and said that nobody had installed the app so
+far). The update key was replaced at the same time (`releasing-updates.md`), and the rebuilt job
+images go up with the release. These were still open then, to do after it:
+
+- On the second PC, by hand: the invite link, following the host to a new address, backup host
+  takeover, the relay (section 2), and **AI → Models** and **AI → Train** by clicking (section 3).
+- Across NAT, with the second PC on a phone hotspot (section 2).
+- One teaching on two real laptops over Wi-Fi: how much time it saves (section 3).
+- The owner's decisions (section 4).
 
 Status as of 2026-12-13. The first development laptop (Intel graphics, 16 GB, busy with other
 programs, often on battery) could not finish the long jobs. Continue on a Windows PC with an
@@ -68,12 +73,13 @@ Docker Desktop on WSL 2, and an NVIDIA driver recent enough for CUDA 13.
 Baseline (all must pass before anything else):
 
 ```powershell
-$env:NC_TEST_DATABASE_URL = "postgres://ncompute:ncompute@localhost:55432/ncompute"
-cargo test -j 4
-pytest python/ncompute-sdk -q
-npm test -w apps/desktop
-npm test -w apps/vscode
+.\scripts\check.ps1 -Linux     # what GitHub checks at a push; with -System -Gpu also every scenario
 ```
+
+GitHub's own checks need minutes in the account (**Billing & plans**). Without them nothing starts
+there, and this command is the check. It does not cover the desktop app on Linux and the licenses of
+the packages. **2026-12-17, GPU laptop:** all passed, 319 Rust tests on Windows and the same crates
+without the app on Linux; no known hole in 1,057 public packages.
 
 Job images with the current SDK baked in (the release must ship these):
 
@@ -85,6 +91,12 @@ Job images with the current SDK baked in (the release must ship these):
       `torch.cuda.is_available()` True on the RTX 3050 Laptop GPU, a matrix multiply on `cuda` ran.
       **Rebuilt 2026-12-14** with `TORCH_DISABLE_NATIVE_JIT=1` (the GPU model fix in section 1)
       and the fixed notebook script: `sha256:364e0a0fe300…`, archive rewritten and pinned.
+      **Changed 2026-12-17 for `torch.compile` (ADR-0037):** the image brings Triton's
+      driver. Built as `2.14.1-cu130` and pinned the same evening with `.\scripts\build-ai-runtime.ps1`
+      (`sha256:4622a2052be3…`, with the final SDK): no release has carried the old one, so nobody
+      downloads it twice
+- [ ] after that, a training with the released image on two laptops: its log says "built programs for
+      this card"
 - [x] Python, Node and egress-proxy images: built by `.\scripts\build-desktop.ps1` (read it
       first: it also builds the installer)
       — 2026-12-13, GPU laptop: built with that script's three `docker build` lines (the
@@ -94,10 +106,21 @@ Job images with the current SDK baked in (the release must ship these):
       after the notebook fix: Python `sha256:b1f1a97f605c…`, Node `sha256:9e3f8cf19709…`;
       egress `sha256:a461fb6f48e1…` (all from cache: its Dockerfile is unchanged since
       2026-11-26). `images.lock.json` still names the 12-13 IDs; step 4's `build-desktop.ps1`
-      rewrites it.
+      rewrites it. **Rebuilt 2026-12-16** by `build-desktop.ps1` and pinned in
+      `images.lock.json`: Python `sha256:c6e9765850a4…`, Node `sha256:834befb7a825…`, egress
+      `sha256:629ace451afb…`. **Rebuilt and pinned 2026-12-17** (transformers 5, limits on what a
+      helper may send): Python `sha256:6072946587e3…`, Node `sha256:c71777ace3fc…`, PyTorch for the
+      processor `sha256:274e42507696…`; egress unchanged.
 - [x] CPU PyTorch image: `deploy/docker/worker-pytorch`
       — 2026-12-13, GPU laptop: `worker-pytorch:2.5-cpu` `sha256:42968be14c7b…`, current SDK
       (byte-identical). **Rebuilt 2026-12-14** after the notebook fix: `sha256:cf9102a7c704…`.
+      **Replaced 2026-12-16** by `worker-pytorch:2.14.1-cpu` `sha256:a474b3eed639…`, the PyTorch
+      version of the CUDA image (2.5 could run code from a checkpoint, CVE-2025-32434).
+
+  The images of 2026-12-16 passed, in the e2e group on the GPU laptop with real readings: `16`,
+  `19`, `24`, `26` and `28`, and `25` on its second run (121 s). Its first run failed because
+  Hugging Face answered 502 for five minutes; `_fetch_model.py` now waits about ten minutes and
+  continues. That file is also in the images, so `release.ps1` builds them once more.
 
 ## 1. One-PC checks (GPU laptop)
 
@@ -112,8 +135,8 @@ compiles first, then starts the control plane on 127.0.0.1:47700 and agents A an
 | [x] | Notebook | `node tests\e2e\26-notebook.mjs` | token required, JupyterLab page, kernel over websocket, terminal, notebook saved by `ncompute stop ID -o DIR`. **2026-12-13, GPU laptop, real readings:** first run FAILED, two bugs in `_serve_notebook.py`, both fixed with tests: (1) every start crashed with `OSError: [Errno 30] Read-only file system: '/nonexistent'` (the sandbox user's `HOME` from the image's `/etc/passwd`, kept by `setdefault`, on the read-only root), so all 3 attempts failed; (2) then `POST /api/terminals` was 404, because the terminals extension's switch-on file from `pip --target` (`etc/jupyter/jupyter_server_config.d/`) was not on `JUPYTER_CONFIG_PATH`. After the fixes: all 10 lines VERIFIED, exit 0, 146 s (JupyterLab already installed for the group; the first install took ~27 min through the Windows bind mount). **2026-12-15, after ADR-0033:** first start with the install 93 s; with JupyterLab installed the notebook answers after 7 s; all lines VERIFIED, 18 s |
 | [x] | Model on the GPU | `python -m ncompute model --gpu --group e2e --on agent-a` | its log says it loaded on `cuda`; `ncompute open ID` then a chat request answers. **2026-12-13, GPU laptop:** first run FAILED: loaded on `cuda`, but every chat request answered 500 `generation failed: [Errno 30] Read-only file system: '/nonexistent'`. PyTorch 2.14 sends the rotary embeddings' outer product to a Triton kernel compiled on first use, which the sandbox cannot do (read-only root with `HOME=/nonexistent`, noexec `/tmp`, no C compiler). Fixed: `TORCH_DISABLE_NATIVE_JIT=1` in `deploy/docker/worker-pytorch-cuda/Dockerfile` (image rebuilt, `sha256:364e0a0fe300…`), and scenario 16 now checks that op in the sandbox (it failed with the same error before the fix). After: `loaded Qwen/Qwen2.5-0.5B-Instruct on cuda in 80.3s`; `ncompute open bc797637` → `http://127.0.0.1:8000/`; two chat requests answered HTTP 200 "The capital of France is Paris." (1.9 s, 0.6 s); `ncompute metrics` shows 27.25 tokens/s |
 | [x] | Notebook on the GPU | `python -m ncompute notebook --gpu --group e2e --on agent-a` | in the notebook, `torch.cuda.is_available()` is `True`. **2026-12-13, GPU laptop** (with `--no-browser`; the fixed CUDA image and notebook script): ready in 1779 s, nearly all of it JupyterLab's first install for the CUDA image. In a kernel (uid 65534, torch 2.14.1+cu130): `torch.cuda.is_available(): True`, device `NVIDIA GeForce RTX 3050 Laptop GPU`, an outer product ran on `cuda:0`. Stopped with `ncompute stop b54f8792 -o DIR` |
-| [ ] | VS Code extension in real VS Code | `npm run build -w apps/vscode`, then `node apps\vscode\test\integration\run.mjs C:\dev\ncompute-e2e\agent-a\agent.json` | every line VERIFIED. Uses the installed VS Code with a throwaway profile; do not download a portable VS Code |
-| [x] | Whole suite | `node tests\e2e\run-all.mjs` (1–2 h) | all pass; includes `20-fair-share` (needs a full rerun) and the new `27-health-stop-comes-back`. **2026-12-13/14, GPU laptop, `NC_E2E_GPU=1`, real readings, on AC:** every scenario passed, but not in one clean run. The full run (78 min) passed 22: 01, 02, 03, 05–13, 15, 16 (282 s, with the new CUDA-runtime check), 17, 18, 20 (140 s), 21 (435 s), 22, 23, 24, 27 (60 s; its 120 °C is the scenario's own SIMULATED reading). It FAILED 5, each fixed and rerun: **19**, a test bug (it compared the first 8 characters of the ID; short IDs are the last 8): passed (29 s). **25** and **26** hit the 1200 s limit while a fresh group installed their packages (~15 and ~27 min through the Windows bind mount): `run-all` now gives them 5400 s. **04** and **14**: a test-harness bug from 631c51e. `controlPlane.waitDown` read through `get()`, which retries a 502 three times, 2 s apart; with Windows' ~2 s per refused connect it saw the outage only after ~15 s, so the "5 s" outage lasted ~20 s and the 15 s lease expired (job LOST; migration "source lease expired"). It now reads once (`probe`): the outage measures ~8 s. Reruns: 04 passed (127 s), 14 passed (47 s, interruption 637 ms, bitwise identical, `NC_E2E_REF` from the full run's 05). A rerun of 25 and 26 overnight FAILED only because the laptop came off mains power (agent log: `power is WARM: on battery`): placed jobs waited. On AC again: 26 passed (269 s), 25 found a real bug: the group's copy of the model was deleted 1 h after its download, under a waiting start (object retention; fixed in the control plane with a test). With the fix, 25 passed all 16 lines (630 s, tokens/s 23.1 and 24.6) |
+| [x] | VS Code extension in real VS Code | `npm run build -w apps/vscode`, then `node apps\vscode\test\integration\run.mjs C:\dev\ncompute-e2e\agent-a\agent.json` | every line VERIFIED. Uses the installed VS Code with a throwaway profile; do not download a portable VS Code. **2026-12-16: not run.** VS Code refused to start a second window ("Code is currently being updated") until the open one is restarted; unit tests 25 passed. **2026-12-17, after the PC was restarted:** all 9 lines VERIFIED |
+| [x] | Whole suite | `node tests\e2e\run-all.mjs` (1–2 h) | all pass; includes `20-fair-share` (needs a full rerun) and the new `27-health-stop-comes-back`. **2026-12-13/14, GPU laptop, `NC_E2E_GPU=1`, real readings, on AC:** every scenario passed, but not in one clean run. The full run (78 min) passed 22: 01, 02, 03, 05–13, 15, 16 (282 s, with the new CUDA-runtime check), 17, 18, 20 (140 s), 21 (435 s), 22, 23, 24, 27 (60 s; its 120 °C is the scenario's own SIMULATED reading). It FAILED 5, each fixed and rerun: **19**, a test bug (it compared the first 8 characters of the ID; short IDs are the last 8): passed (29 s). **25** and **26** hit the 1200 s limit while a fresh group installed their packages (~15 and ~27 min through the Windows bind mount): `run-all` now gives them 5400 s. **04** and **14**: a test-harness bug from 631c51e. `controlPlane.waitDown` read through `get()`, which retries a 502 three times, 2 s apart; with Windows' ~2 s per refused connect it saw the outage only after ~15 s, so the "5 s" outage lasted ~20 s and the 15 s lease expired (job LOST; migration "source lease expired"). It now reads once (`probe`): the outage measures ~8 s. Reruns: 04 passed (127 s), 14 passed (47 s, interruption 637 ms, bitwise identical, `NC_E2E_REF` from the full run's 05). A rerun of 25 and 26 overnight FAILED only because the laptop came off mains power (agent log: `power is WARM: on battery`): placed jobs waited. On AC again: 26 passed (269 s), 25 found a real bug: the group's copy of the model was deleted 1 h after its download, under a waiting start (object retention; fixed in the control plane with a test). With the fix, 25 passed all 16 lines (630 s, tokens/s 23.1 and 24.6). **2026-12-17, GPU laptop, `NC_E2E_GPU=1`, `NC_E2E_MOVE=1`, real readings, on AC, transformers 5.27.1:** all 32 scenarios passed, 28 in the full run and 4 after a fix. **23** found a real bug: a job that ended while its computer was sending a lease renewal lost the points and log lines in it (fixed in the agent with a test; then passed 4 times in a row). **29** and **30** refused images rebuilt that day, rightly: `images.lock.json` still pinned the old ones; run `scripts\image-lock.ps1` after building images by hand. **32** was a test too short for a graphics card: the training ended before its helper was back; it now has more to learn (248 steps; the helpers did 20 % of the work, and the training moved at step 91) |
 
 Run `python -m ncompute` with `NC_AGENT_ENDPOINT=C:\dev\ncompute-e2e\agent-a\agent.json` and
 `PYTHONPATH=python\ncompute-sdk\src`, as the e2e scenarios do.
@@ -144,12 +167,28 @@ only seen in a browser.
 
 **2026-12-15, GPU laptop: the installer could not be built.** Tauri needs the NSIS plugin
 `nsis_tauri_utils` 0.6.1; Windows Defender quarantines it as `Trojan:Win32/Suschil!rfn`, and the
-owner cannot allow it on this PC. The boxes below were checked in the release build of the app
-(`npx tauri build --no-bundle --config src-tauri/tauri.bundle.json`), started from
+owner cannot allow it on this PC. The boxes dated 2026-12-15 were checked in the release build of
+the app (`npx tauri build --no-bundle --config src-tauri/tauri.bundle.json`), started from
 `target\release`, **not installed**, through WebView2's debugging port: real clicks in the real
-window. No outlined controls and no console errors on any of the screens.
+window. No outlined controls and no console errors on any of the screens. On 2026-12-16 Defender let
+the plugin through and the installer was built.
 
-- [ ] the installer: build it, install it, open the app from the Start menu, uninstall
+- [x] the installer: build it, install it, open the app, uninstall — 2026-12-16, built with
+      `-ReleaseUrl` as `release.ps1` does (924 s, 226.7 MB): installed into a test folder, the
+      installed copy passed every step of `desktop-first-job.mjs` (`NC_DESKTOP_TEST_ADVANCED=1`; AC
+      power SIMULATED by the test); the app opened with its engine running after 4 s and, closed,
+      stopped both programs; uninstalling removed the folder, the engine, the Start menu entry and the
+      `ncompute://` link, and kept the settings. Both windows show the app's logo. Signed with the
+      old update key, so not for publishing
+      — 2026-12-18, the published 0.6.0 (`release.ps1 -NoPublish`, tried, then `-Built`): the signature
+      checked with the key inside the app; no user name, e-mail address or key in the three programs
+      and the environments; installed, it passed `desktop-first-job.mjs` as above (112 s); Node.js and
+      PyTorch (processor) loaded from the files of the release page and ran a job. Every page opened in
+      the real window, dark and light, without console errors or outlined controls; **Check now** said
+      "up to date"; closed, all its programs ended. Published at 01:51: the installer from the public
+      page is the same file; the installed app downloaded Node.js (20 s) and PyTorch for the processor
+      (51 s) from the page and ran a job with each; the two parts for NVIDIA cards have the right
+      checksums there (not downloaded again: 3 GB)
 - [x] invite QR code and link — 2026-12-15: the QR code read from a screenshot decodes to the
       `ncompute://join/…` link of a real HTTPS host; joined with it (section 2)
 - [x] Notebook and Shared AI model start screens — 2026-12-15: a notebook started there was ready
@@ -174,6 +213,15 @@ window. No outlined controls and no console errors on any of the screens.
       **Close**; the copy removed. Found and fixed: the form said "Fits" while nobody allowed the
       packages it needs
 - [ ] **Train** in the app window: submit a sweep and a training in rounds
+- [ ] **Teach a model** in the app window, on SHREYAS's RTX 4060 and with a list of some hundred
+      examples: choose a file, **Teach it**, then **Chat**. Passes when **What it learned** shows
+      answers like the examples and Chat gives them. (2026-12-17: passed in a browser against a real
+      agent on the RTX 3050, 40 examples)
+- [ ] **Teach a model** on two laptops: some thousand examples, **Several at once**, SHREYAS and the
+      GPU laptop, plugged in, on their usual Wi-Fi. Passes when the line says "with SHREYAS", it
+      is done sooner than on SHREYAS alone, and it goes on when SHREYAS is closed in the middle.
+      Write the minutes of both into `docs/benchmarks/two-laptops.md`. (2026-12-17: passed with two
+      agents on one laptop, scenario `32-teach-on-two-computers`; the speed is only SIMULATED)
 - [ ] a larger model with the memory the app works out: `Qwen/Qwen2.5-1.5B-Instruct` on the
       processor and on the RTX 3050. Passes when it answers and is not stopped for memory. Needs
       about 10 GB free on the disk
@@ -189,10 +237,7 @@ project, recipes, dataset, workflow, group restore).
 
 ## 4. Decisions for the owner (do not decide them yourself)
 
-- Whether the two fixes in section 3 (engine stuck on "starting", group restore and takeover) go
-  out in an early update, before the rest of this list is ticked.
 - An optional API key for the shared model (threat model T32).
-- Shipping the rebuilt job images with the release.
 - Installer code signing (SmartScreen warns on the test build).
 
 ## Pitfalls seen on the first laptop

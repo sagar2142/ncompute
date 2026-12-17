@@ -29,7 +29,7 @@ for (const t0 = Date.now(); !cId; await sleep(1000)) {
 
 const script = readFileSync(new URL("./train.py", import.meta.url), "utf8");
 const trainSpec = spec("train-failover-c", script, {
-  image: "ncompute/worker-pytorch:2.5-cpu",
+  image: "ncompute/worker-pytorch:2.14.1-cpu",
   resources: { cpu_millicores: 1000, memory_bytes: 1024 * 2 ** 20, storage_bytes: 0, gpu: null },
   checkpoint: { adapter: "pytorch", interval_seconds: 5, replicas: 2 },
   placement: { prefer_device: cId, avoid_devices: [], pin_device: null },

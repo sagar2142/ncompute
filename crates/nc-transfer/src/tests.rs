@@ -336,6 +336,45 @@ async fn a_tracked_fetch_says_how_far_it_is() {
     assert_eq!(done, all);
 }
 
+/// A holder vouches for nothing: it may offer too much, or a small size and many chunks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_holder_cannot_fill_the_disk() {
+    let n = mesh(&["a", "b"]).await;
+    let holders = [n[0].info.device_id];
+    let (_src, honest, data) = tree(16, &[&n[0]]);
+    let limit = |max_bytes| FetchOptions {
+        max_bytes,
+        ..FetchOptions::default()
+    };
+    let e = fetch_with(
+        &n[1].fabric,
+        &n[1].cas,
+        &holders,
+        &honest,
+        limit(data.len() as u64 - 1),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("are offered"), "{e}");
+
+    let mut m = n[0]
+        .cas
+        .get_manifest(&nc_core::Hash32::from_hex(&honest).unwrap())
+        .unwrap();
+    m.files[0].size = 5 << 20;
+    let lying = n[0].cas.put_manifest(&m).unwrap().to_hex();
+    let e = fetch(&n[1].fabric, &n[1].cas, &holders, &lying)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("more than the manifest says"), "{e}");
+
+    let exact = limit(data.len() as u64);
+    fetch_with(&n[1].fabric, &n[1].cas, &holders, &honest, exact)
+        .await
+        .unwrap();
+    assert_eq!(restored(&n[1], &honest), data);
+}
+
 /// `cargo test -p nc-transfer --release -- --ignored --nocapture fetch_throughput`
 /// Loopback, so it measures the receive pipeline (QUIC + BLAKE3 verify + fsync'd writes),
 /// not a WAN link.

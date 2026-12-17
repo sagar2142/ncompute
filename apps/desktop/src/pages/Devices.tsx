@@ -4,6 +4,8 @@ import { LineChart, type Point } from "../components/LineChart";
 import { Bar, Button, Card, Columns, cx, Empty, Grid, imageLabel, KV, Notice, Page, Stack, Stat, StatusBadge, TableWrap, Tag, td, th } from "../components/ui";
 import { api } from "../lib/api";
 import { ago, bytes, cores, pct, shortId, temp, watts } from "../lib/format";
+import { coresText, groupPower, sharesLine } from "../lib/groupPower";
+import { deviceBattery } from "../lib/sharingState";
 import { useAgent, usePoll, useTelemetry } from "../lib/store";
 import type { DeviceView, HealthState, Layers } from "../lib/types";
 
@@ -46,7 +48,6 @@ function record(devices: DeviceView[]) {
 
 // ------------------------------------------------------------------ helpers
 
-const schedulable = (l: Layers) => Math.max(0, Math.min(l.contributed, l.available + l.utilized) - l.reserved);
 const inUse = (l: Layers) => l.utilized + l.reserved;
 
 function plainGpu(name: string): string {
@@ -115,10 +116,7 @@ export function Devices({ go }: { go: (p: string) => void }) {
 
   if (current) return <ComputerDetail d={current} me={me} back={() => setSelected(null)} />;
 
-  const online = list.filter((d) => d.online && !d.revoked);
-  const sharedCores = online.reduce((n, d) => n + (d.capacity ? schedulable(d.capacity.cpu_millicores) : 0), 0);
-  const sharedMem = online.reduce((n, d) => n + (d.capacity ? schedulable(d.capacity.memory_bytes) : 0), 0);
-  const gpus = online.reduce((n, d) => n + (d.capacity?.gpus.filter((g) => g.shared).length ?? 0), 0);
+  const power = groupPower(list);
 
   return (
     <Page title="Computers" subtitle="Computers and headless workers in your groups, with their live conditions." actions={<Button onClick={() => go("rooms")}><Icon.Link size={15} /> Invite a device</Button>}>
@@ -129,10 +127,10 @@ export function Devices({ go }: { go: (p: string) => void }) {
       ) : (
         <>
           <Grid cols={4}>
-            <Stat label="Online" icon={<Icon.Devices size={14} />} value={`${online.length} of ${list.length}`} sub="devices in your groups" />
-            <Stat label="Shared processors" icon={<Icon.Chip size={14} />} value={`${cores(sharedCores)} cores`} sub="free for jobs now" />
-            <Stat label="Shared memory" icon={<Icon.Memory size={14} />} value={bytes(sharedMem)} sub="free for jobs now" />
-            <Stat label="Graphics cards" icon={<Icon.Gpu size={14} />} value={gpus} sub={gpus === 1 ? "shared for GPU jobs" : "shared for GPU jobs"} />
+            <Stat label="Online" icon={<Icon.Devices size={14} />} value={`${power.online} of ${power.all}`} sub={`${power.sharing} sharing right now`} />
+            <Stat label="Shared processors" icon={<Icon.Chip size={14} />} value={coresText(power.shared.cpu)} sub={`${coresText(power.free.cpu)} free for jobs now`} />
+            <Stat label="Shared memory" icon={<Icon.Memory size={14} />} value={bytes(power.shared.memory)} sub={`${bytes(power.free.memory)} free for jobs now`} />
+            <Stat label="Graphics cards" icon={<Icon.Gpu size={14} />} value={power.shared.gpus} sub={power.shared.gpus ? `${bytes(power.shared.vram)} of graphics memory shared` : "none shared right now"} />
           </Grid>
           <div className="grid grid-cols-1 gap-5 @min-[960px]:grid-cols-2">
             {sorted.map((d) => (
@@ -162,7 +160,7 @@ function Head({ d, me }: { d: DeviceView; me: string | null | undefined }) {
         </div>
         <div className="mt-0.5 text-xs text-ink-2 [overflow-wrap:anywhere]">{[d.os, arch, owner(d)].filter(Boolean).join(" · ")}</div>
       </div>
-      <div className="shrink-0">{d.revoked ? <Tag tone="warn">Removed</Tag> : d.online ? <StatusBadge state={d.health} /> : <Tag>Offline · {ago(d.last_seen_at)}</Tag>}</div>
+      <div className="shrink-0">{d.revoked ? <Tag tone="warn">Removed</Tag> : d.online ? <StatusBadge state={d.health} battery={deviceBattery(d)} /> : <Tag>Offline · {ago(d.last_seen_at)}</Tag>}</div>
     </div>
   );
 }
@@ -185,7 +183,6 @@ function ComputerCard({ d, me, open }: { d: DeviceView; me: string | null | unde
   const gi = inv?.gpus[0];
   const power = powerLine(d);
   const link = d.id === me ? null : linkTo(d, me);
-  const c = d.capacity;
   // Offline: the last conditions it reported, dimmed (the tag says how old they are).
   const live = !!s;
   return (
@@ -223,11 +220,7 @@ function ComputerCard({ d, me, open }: { d: DeviceView; me: string | null | unde
       <div className="mt-auto flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-line bg-surface-2/50 px-5 py-3 text-xs text-ink-2">
         <span className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1">
           <span className="truncate">
-            Shares{" "}
-            <b className="font-medium text-ink">
-              {c ? `${cores(c.cpu_millicores.contributed)} cores · ${bytes(c.memory_bytes.contributed)}` : "nothing"}
-              {c?.gpus.some((x) => x.shared) ? " · GPU" : ""}
-            </b>
+            {d.online ? <b className="font-medium text-ink">{sharesLine(d).replace(/^./, (x) => x.toUpperCase())}</b> : "Offline"}
           </span>
           {link && (
             <span className="flex items-center gap-1.5">
@@ -298,7 +291,7 @@ function ComputerDetail({ d, me, back }: { d: DeviceView; me: string | null | un
           <Icon.Back size={14} /> All computers
         </button>
       }
-      actions={d.revoked ? <Tag tone="warn">Removed</Tag> : d.online ? <StatusBadge state={d.health} size="md" /> : <Tag>Offline</Tag>}
+      actions={d.revoked ? <Tag tone="warn">Removed</Tag> : d.online ? <StatusBadge state={d.health} battery={deviceBattery(d)} size="md" /> : <Tag>Offline</Tag>}
     >
       <Grid cols={4}>
         <Stat label="Processor" icon={<Icon.Chip size={14} />} value={s ? pct(s.cpu_utilization_pct) : "—"} sub={s?.cpu_temperature_c != null ? `busy · ${temp(s.cpu_temperature_c)}` : "busy"} />

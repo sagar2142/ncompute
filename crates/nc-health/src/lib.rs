@@ -627,7 +627,7 @@ fn eval_power(s: &TelemetrySample, policy: &SharingPolicy) -> Evaluation {
             (Some(false), pct) => {
                 let pct_v = pct.unwrap_or(0);
                 if !policy.power.allow_on_battery {
-                    reasons.push("on battery; owner does not allow sharing on battery".into());
+                    reasons.push("on battery, and shares only while plugged in".into());
                     if pct_v < policy.power.min_battery_pct {
                         (Critical, Confidence::High)
                     } else {
@@ -707,16 +707,25 @@ fn transition_actions(
     } else {
         format!(": {}", reasons.join("; "))
     };
+    // For the owner: the part by its everyday name, and what it means for shared work.
+    let part = match sub {
+        Subsystem::Cpu => "Processor".to_string(),
+        Subsystem::Gpu { index: 0, .. } => "Graphics card".to_string(),
+        Subsystem::Gpu { index, .. } => format!("Graphics card {}", index + 1),
+        Subsystem::Memory => "Memory".to_string(),
+        Subsystem::Power => "Power".to_string(),
+        Subsystem::Agent => "Ncompute".to_string(),
+    };
     let mut out = Vec::new();
     match to {
         Healthy => out.push(HealthAction::Notify {
             severity: Severity::Info,
-            message: format!("{sub} recovered ({from} → HEALTHY)"),
+            message: format!("{part}: back to normal"),
         }),
         Warm => {
             out.push(HealthAction::Notify {
                 severity: Severity::Warning,
-                message: format!("{sub} is WARM{why}"),
+                message: format!("{part}: only light shared work for now{why}"),
             });
             if from < Warm {
                 out.push(HealthAction::ReduceConcurrency { by: 1 });
@@ -725,7 +734,7 @@ fn transition_actions(
         Throttling => {
             out.push(HealthAction::Notify {
                 severity: Severity::Warning,
-                message: format!("{sub} is THROTTLING{why}"),
+                message: format!("{part}: no new shared work for now{why}"),
             });
             out.push(HealthAction::EvaluateCheckpoint {
                 subsystem: sub.clone(),
@@ -738,7 +747,7 @@ fn transition_actions(
         Unavailable => {
             out.push(HealthAction::Notify {
                 severity: Severity::Warning,
-                message: format!("{sub} telemetry UNAVAILABLE{why}"),
+                message: format!("{part}: no readings, so no new shared work{why}"),
             });
             out.push(HealthAction::EvaluateCheckpoint {
                 subsystem: sub.clone(),
@@ -747,7 +756,7 @@ fn transition_actions(
         Critical => {
             out.push(HealthAction::Notify {
                 severity: Severity::Critical,
-                message: format!("{sub} is CRITICAL{why}"),
+                message: format!("{part}: shared work stopped{why}"),
             });
             out.push(HealthAction::StopWorkloads {
                 subsystem: sub.clone(),

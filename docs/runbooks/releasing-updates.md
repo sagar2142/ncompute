@@ -31,17 +31,31 @@ Set-ExecutionPolicy -Scope Process Bypass -Force
   (about 10 minutes), uploads the release to GitHub, and also puts it on your group host.
 - When it prints **"Released 0.1.5 online"**, it is live: installed apps update within 4 hours.
 - `-NoGitHub` releases to your group host only; `-NoPublish` only builds.
+- A published release cannot be changed, so try a larger one first. Build it, install it from
+  `release\0.1.5\`, use it, then publish the same files with `-Built`:
+  ```powershell
+  .\scripts\release.ps1 -Version 0.1.5 -NoPublish
+  .\scripts\release.ps1 -Version 0.1.5 -Built -Notes "What changed, in one or two sentences"
+  ```
+  If it needs a fix, set the version in `apps\desktop\src-tauri\tauri.conf.json` back and build again.
 
-For an optional NVIDIA runtime release, run `scripts/build-ai-runtime.ps1 -ReleaseParts`
-before packaging the installer so its image lock contains the matching checksum. Then pass all
-the numbered parts to `release.ps1`, which uploads them with the installer:
+### Job environments on the release page
 
-```powershell
-.\scripts\release.ps1 -Version 0.6.0 -Notes "..." -ExtraFiles (Get-ChildItem release\ai-runtime\*.tar.0*).FullName
-```
+The installer carries the Python environment only. PyTorch (for the processor and for NVIDIA cards)
+and Node.js come from a computer of the group that has them; a group where none has them downloads
+them in the app (**This PC → Engine → Download**). So `release.ps1` uploads them with the release:
 
-Users download the parts to one folder and select the first part under
-**This PC → Engine → Import PyTorch archive**.
+- It exports each one to `release\ai-runtime` and writes its address and checksum into the app. The
+  one for NVIDIA cards is 3.1 GB and goes up in two parts, because GitHub takes files under 2 GB.
+- `deploy/docker/published.json` records which release has which build. A build that has not changed
+  is not uploaded again; later versions of the app download it from that release. The script updates
+  the file: commit it. Never delete a release this file names.
+- Changing a Dockerfile or the Python SDK gives the processor and Node.js environments a new build.
+  The one for NVIDIA cards changes only when you run `scripts/build-ai-runtime.ps1`.
+  Anything else leaves them as they are: the build scripts leave out Docker's build record, whose
+  time would give an unchanged environment a new number, and with it a new download everywhere.
+- A computer without Internet access: download the files elsewhere, then **Import from a file** on
+  the same page (for parts, keep them in one folder and choose `.tar.001`).
 
 ## Preview for your own test computers
 
@@ -70,7 +84,7 @@ mistake or by someone with a stolen GitHub token:
 
 - **Immutable releases.** Once published, a release's files cannot be added, replaced or
   deleted, and its tag cannot move. Its title and notes can still be edited. So every file goes
-  up with the release (`-ExtraFiles` above), never afterwards. To fix a bad release, publish a
+  up with the release (more files: `-ExtraFiles`), never afterwards. To fix a bad release, publish a
   new version.
 - **Ruleset "Protect release tags".** `v*` tags cannot be deleted or moved.
 - **Ruleset "Protect main".** The `main` branch cannot be deleted or force-pushed.
@@ -102,10 +116,29 @@ update, checks your signature, moves running jobs to other computers, installs a
 - **Never commit it or send it to anyone.** Whoever has key and password can push software
   to every computer running Ncompute. A GitHub account takeover alone cannot: apps refuse
   releases not signed with this key.
-- If it is lost: installed apps can no longer be updated; everyone installs a build with a
-  new key by hand once.
-- Key history: the first key (`759CD7E6CA90C90A`) signed 0.1.7 to 0.3.0 and was lost when this
-  PC was set up again. The current key (`6427FEBC14FA80B4`, made 2026-12-04) signs 0.4.0 and later.
+- If it is lost or replaced: installed apps can no longer be updated; everyone installs a build with
+  the new key by hand once. Make one with `npx tauri signer generate`, put its public half into
+  `tauri.conf.json` (`plugins.updater.pubkey`), and publish with `release.ps1 -NewKey`.
+- `scripts\release.ps1` stops before it builds when this PC's key is not the one built into the
+  app, and again if the finished installer's signature is not from it
+  (`scripts\check-update-key.ps1`, which you can also run on its own).
+- Key history: `759CD7E6CA90C90A` signed 0.1.1 to 0.3.0 (deleted 2026-12-17). `6427FEBC14FA80B4`
+  signed 0.4.0 and 0.5.0. The current key, `4B4E5ADA15621583` (made 2026-12-17 on the GPU laptop),
+  signs 0.6.0 and later. It was replaced while nobody outside the group used the app, so every
+  computer with an earlier version installs 0.6.0 by hand once.
+
+### Release from another PC
+
+The key must be copied there by you, by hand (USB drive or password manager, not mail or chat):
+
+1. On the PC that has the current key: copy `ncompute-updater.key` and `ncompute-updater.key.pub`
+   to the USB drive, and put the password into your password manager with the command above.
+2. On the other PC: if `%USERPROFILE%\.ncompute\updater` holds an older key, move its three files
+   into a subfolder. Then copy the two files from the USB drive into the folder.
+3. There, save the password for that Windows account. It asks, and shows nothing:
+   `Read-Host "Update key password" -AsSecureString | ConvertFrom-SecureString | Set-Content "$env:USERPROFILE\.ncompute\updater\ncompute-updater.key.password.dpapi"`
+4. `.\scripts\check-update-key.ps1` must say `update key: 4B4E5ADA15621583, the one installed apps
+   accept`. Delete the key from the USB drive, unless it is your backup.
 
 ## Accounts in your MongoDB
 
@@ -117,6 +150,11 @@ collections `users` and `events`; never passwords). To set or change the connect
 .\scripts\set-mongodb.ps1        # paste it when asked; it is stored encrypted for your Windows user
 .\scripts\lan-host.ps1           # restart the group host to use it
 ```
+
+`MongoDB copy delayed` with `received fatal alert: InternalError` in `C:\dev\ncompute-lan\logs\cp.log`
+means that Atlas does not accept connections from this PC's internet address, which changes from time
+to time: in Atlas, **Network Access → Add IP address → Add current IP address**. The host keeps
+working and copies what is waiting once it gets through.
 
 `.\scripts\set-mongodb.ps1 -Remove` stops the copy. In Atlas, allow your laptop's address under
 **Network Access**, and give the database user only `readWrite` on `ncompute`.

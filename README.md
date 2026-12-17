@@ -112,6 +112,9 @@ A job can keep serving a port until you stop it. You reach it from any computer 
 ncompute notebook --gpu                       # JupyterLab on a computer with a GPU, opened here
 ncompute model                                # a shared AI model with an OpenAI-compatible API
 ncompute model Qwen/Qwen2.5-1.5B-Instruct --gpu
+ncompute teach faq.csv --name "Shop helper"   # teach a model your questions and answers
+ncompute teach big.csv --name "Expert" --computers 2   # on two computers at once
+ncompute model "Shop helper" --gpu            # then share it like any other
 ncompute run app.py --serve 8080 --share group   # your own web app or API
 ncompute open last                            # forward a local port to it and open the browser
 ncompute stop last -o results/                # stop it and keep its files
@@ -119,6 +122,8 @@ ncompute stop last -o results/                # stop it and keep its files
 
 - **Notebook** (start gallery, or `ncompute notebook`) starts JupyterLab with a fresh token that only you get. Extra packages (`--packages "pandas scikit-learn"`) are installed once for the group. Notebooks are saved in the job's folder, and **Stop and keep files** gives them back.
 - **Shared AI model** (**AI → Models**, or `ncompute model [NAME]`) downloads a Hugging Face chat model once for the group, on a computer whose owner allows network access. The download is pinned to one commit and each file is checked against its SHA-256. The model is then served from a computer with a GPU, or on processors only, with memory worked out from its size. Talk to it under **AI → Chat**, or point any OpenAI client at it: `base_url="http://127.0.0.1:8000/v1"` (`/v1/chat/completions` and `/v1/completions`, with streaming, and `/v1/models`). Starting it again uses the group's copy, which is kept for 7 days after its last use. A model answers one question at a time, in order, and holds its memory until someone stops it. Conversations in the app are stored only on your computer; the computer that runs the model reads them while it answers. The API has no key of its own: only the group's computers can reach it, and each member reaches it from their own computer.
+- **Teach a model** (**AI → Train**, or `ncompute teach EXAMPLES --name NAME`) starts from a ready chat model and practises with your own questions and answers. Write them in the app, or choose files: a table with the columns `question` and `answer`, JSONL or JSON (also conversations exported from chat tools), or text with `Q:` and `A:` lines. 20 examples or more work best, with the same question asked in different words. A graphics card with 2 GB to share teaches a model of 0.5 billion numbers in about a minute, and one with 4 GB up to 3 billion; without a card it takes many times longer. From 10 examples on, some are kept aside to check that it learned the meaning, and the version that answers those best is kept. Read its answers under **What it learned** before you rely on them: small models still make things up. The examples stay with the job, where members of the group can see them.
+- **Teach on several computers**: choose **Several at once** next to **Computers**, or `--computers 2` (or `all`). Every computer does a part of each step, as large as it is fast. It saves time with long examples (texts of several hundred words) or a larger model; with short questions and the smallest model one computer is about as fast. **Add a computer** (or `ncompute assist JOB`) does it for a training that already runs. A helper can be closed at any time; the training goes on without it.
 - **Your own service**: a script that listens on `127.0.0.1:<port>` runs with `--serve PORT`, or with **Serves a port** in the job editor. `--share me` (the default) lets only your own computers connect, and `--share group` lets every member who runs jobs connect (viewers cannot). Access is checked when a connection opens. A connection is cut within about a minute after access ends, for example when a member leaves or a computer is removed.
 - **Open** in the app, `ncompute open JOB` or the VS Code extension forwards the port. A forward lasts until you close it or the service ends. **Stop and keep files** (`ncompute stop JOB -o FOLDER`) ends a service like a finished job: its files and result are kept.
 
@@ -137,8 +142,8 @@ The extension in [apps/vscode](apps/vscode) works with the Ncompute app on the s
 
 ### GPU jobs and multi-PC training
 
-1. On a computer with an NVIDIA Turing GPU or newer and a driver that supports CUDA 13.0, turn on GPU sharing under **This PC → Sharing**. Download all PyTorch archive parts to the same folder. Open **This PC → Engine → Import PyTorch archive** and select the file ending in `.tar.001`. The engine also accepts the complete `.tar` if you have it. Other eligible computers can acquire the verified environment from the computer that imported it.
-2. Open **AI → Train** and select **PyTorch on a GPU**. Set the memory needed by one worker. Try the inline example or choose a Python project. **Compare settings** runs independent PyTorch trials and **Run over many files** runs independent inputs. A batch path prefix can select the data files while keeping model weights and other dataset files available.
+1. On a computer with an NVIDIA Turing GPU or newer and a driver that supports CUDA 13.0, turn on GPU sharing under **This PC → Sharing**. The PyTorch environment (about 3 GB) is copied from a computer of your group that has it. If none has it, open **This PC → Engine** and press **Download** next to **PyTorch with CUDA**; the other computers then get it from yours. Without Internet access, download the files from the release page on another computer, put them in one folder and choose the one ending in `.tar.001` with **Import from a file**.
+2. To teach a ready chat model, see **Teach a model** above. For your own training code open **AI → Train** and select **PyTorch on a GPU**. Set the memory needed by one worker. Try the inline example or choose a Python project. **Compare settings** runs independent PyTorch trials and **Run over many files** runs independent inputs. A batch path prefix can select the data files while keeping model weights and other dataset files available.
 3. Choose **Multi-PC training** to train one model on two or more computers with NVIDIA cards. Select the computers and the number of rounds. In every round each computer trains on its share of the data, and the first one combines the results into the model the next round starts from. The example trains 200 steps per round and averages the models; change the model, the data and the number of steps. More steps per round means less waiting for the network. Your own scripts can use `ncompute.training.run_round`.
 4. Follow a training run under **AI → Train**. Open a completed round, expand the `training-state` shared artifact under **Run files**, and download `model.pt` or `state.pt`. **Retry round** resumes with the last completed round's model and optimizer state when its artifact is available.
 
@@ -148,7 +153,7 @@ Multi-PC training synchronizes through the job scheduler and artifact transfers.
 
 A PyTorch job gets no more graphics memory than its computer's owner shares under **This PC → Sharing**. A job that needs more stops with PyTorch's "out of memory". AMD and Intel cards are not used.
 
-For packaging, run `scripts/build-ai-runtime.ps1` before building the app. It prepares the separately distributed runtime archive and its matching image lock. Share the archive with the installer built using that lock.
+For packaging, run `scripts/build-ai-runtime.ps1` before building the app. `scripts/release.ps1` uploads the environment with the release, where the app finds it.
 
 ## Prerequisites
 
@@ -206,11 +211,8 @@ other directly over pinned mutual-TLS QUIC. The **My group → Capacity → Netw
 ## Checks
 
 ```powershell
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-$env:NC_TEST_DATABASE_URL = "postgres://ncompute:ncompute@127.0.0.1:55432/ncompute"
-cargo test --workspace
-npm run -w apps/desktop typecheck
+.\scripts\check.ps1           # what GitHub checks at a push, without needing its minutes
+.\scripts\check.ps1 -System   # and the system tests (1-2 hours)
 ```
 
 ## Engineering principles

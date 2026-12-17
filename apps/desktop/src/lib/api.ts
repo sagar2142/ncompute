@@ -16,7 +16,6 @@ export class AgentError extends Error {
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 export const isDesktop = inTauri;
-export { CUDA_IMAGE as PYTORCH_CUDA_IMAGE } from "./jobRuntimes";
 
 async function desktopFile(command: string, args: Record<string, unknown> = {}): Promise<boolean> {
   const { invoke } = await import("@tauri-apps/api/core");
@@ -72,7 +71,10 @@ async function call<T>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, 
 }
 
 export const api = {
-  importCuda: () => desktopFile("import_cuda_runtime"),
+  /** A job environment from a file of the release page. */
+  importEnvironment: () => desktopFile("import_environment"),
+  /** Download a job environment from the release page (the agent checks it). */
+  getEnvironment: (reference: string) => call<void>("POST", "/v1/images/get", { reference }),
   saveJobFile: (job: string, object: string | null, index: number, name: string) => desktopFile("save_job_file", { job, object, index, name }),
   artifactFiles: (job: string, name: string) => call<import("./types").JobFileInfo[]>("GET", `/v1/jobs/${job}/artifacts/${name}/files`),
   /** Whether a join code is for the group host this computer is signed in to now (no network). */
@@ -141,9 +143,9 @@ export const api = {
     call<JobView>("POST", `/v1/rooms/${roomId}/workspace-jobs`, { spec, files, request_id }),
   jobHistory: (roomId: string, before?: string) =>
     call<JobHistoryItem[]>("GET", `/v1/rooms/${roomId}/job-history?limit=31${before ? `&before=${before}` : ""}`),
-  /** Jobs in the PyTorch environments, newest first (nothing from a group host that cannot tell). */
+  /** Jobs in the PyTorch environments, newest first (nothing from a group host that cannot tell); taught models have their own list. */
   pytorchJobs: (roomId: string) =>
-    call<JobHistoryItem[]>("GET", `/v1/rooms/${roomId}/job-history?limit=12&pytorch=true`).then((jobs) => jobs.filter((j) => j.image?.includes("/worker-pytorch"))),
+    call<JobHistoryItem[]>("GET", `/v1/rooms/${roomId}/job-history?limit=12&pytorch=true`).then((jobs) => jobs.filter((j) => j.image?.includes("/worker-pytorch") && !j.name.startsWith("Teach: "))),
   models: (roomId: string) => call<GroupModels>("GET", `/v1/rooms/${roomId}/models`),
   removeModel: (roomId: string, download: string) => call<void>("DELETE", `/v1/rooms/${roomId}/models/${download}`),
   workspaceFiles: (jobId: string) => call<WorkspaceFiles>("GET", `/v1/jobs/${jobId}/files`),

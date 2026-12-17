@@ -153,3 +153,78 @@ A second agent on Device A, against the host over pinned HTTPS, with the join co
 | password change | ✅ |
 | 5 wrong passwords, then the right one | 401 × 5, then 429 "Too many attempts. Try again in 15 minutes." |
 | owner removes the test members | ✅ 204; their computer left the group with them |
+
+## One model split over both graphics cards, 2026-12-16
+
+`Qwen/Qwen2.5-7B-Instruct-GPTQ-Int8` (revision `6711f2b6fc95`): 8.86 GB, 28 layers. It fits on neither card. Asked for
+all of it, the RTX 3050 (4.29 GB) ran out after 2.85 GB, and the RTX 4060 (8.59 GB, its owner shares 6 GiB) after 6.37 GB.
+
+Two GPU service jobs each held a part and the weights went straight into the cards' memory, not to the disk
+(`tests/bench/split-model`: `stage.py` runs in the jobs, `client.py` on the host, outside the sandbox).
+
+| | RTX 3050 (A) | RTX 4060 (SHREYAS) |
+|---|---|---|
+| Layers | 1 to 8, word embeddings | 9 to 28, output layer |
+| Graphics memory used by the weights | 2.99 GB | 5.84 GB |
+
+Loading took 17 min (74 Mbit/s from Hugging Face, with SHREYAS's part passing over the Wi-Fi twice). Two questions
+(53 and 200 tokens, the second cut at the limit): 2.74 and 2.78 tokens/s, 94 % of the time on the cards and 6 % for the
+Wi-Fi and the forwarding. Both answers made sense. Most of the time goes into unpacking 8-bit weights for every token.
+
+This is a test script on top of services, not a feature of the app: **AI → Models** still runs a model on one computer.
+
+```powershell
+python -m ncompute run tests\bench\split-model\stage.py --gpu "3.5 GiB" --memory "3 GiB" --serve 8080 --on <A> --detach
+python -m ncompute run tests\bench\split-model\stage.py --gpu "5.9 GiB" --memory "4 GiB" --serve 8080 --on <B> --detach
+python -m ncompute open <job> --no-browser      # for each: its local address
+python tests\bench\split-model\client.py Qwen/Qwen2.5-7B-Instruct-GPTQ-Int8 <address A>=0-7 <address B>=8-27
+```
+
+### A bigger one, partly in normal memory
+
+`Qwen/Qwen2.5-14B-Instruct-GPTQ-Int8`: 16.65 GB, 48 layers. Both cards together (4 and 8 GB, of which SHREYAS shares 6) do
+not hold it either. So 16 layers and the two word tables stayed in the laptops' normal memory, for their processors.
+
+| | RTX 3050 (A) | A's processor | RTX 4060 (SHREYAS) |
+|---|---|---|---|
+| Layers | 1 to 11 | 12 to 21 | 22 to 48: 21 on the card, 6 in normal memory |
+| Graphics memory used by the weights | 3.15 GB | none | 5.98 GB |
+| Seconds a token, rehearsed | 0.20 | 0.24 | 0.52 |
+| Seconds a token, measured | 0.20 | 0.86 | 0.54 |
+
+Loading took 33 min (67 Mbit/s). Three questions (7, 93 and 160 tokens, the last cut at the limit): 0.48, 0.60 and 0.61
+tokens/s, 7 to 9 s until the first token, 95 to 97 % of the time computing. The answers made sense.
+
+- The first version ran at 0.16 tokens/s. It turned the weights into 32-bit numbers before multiplying, in new memory each
+  time. PyTorch's 8-bit kernel takes 4.5 ms for a matrix that took 40.8 ms, with a rounding difference of 0.25 %.
+- A's processor was still 3.5 times slower than rehearsed. Windows had 4 GB free and was reading part of the Docker machine's
+  memory back from the disk, and the processor ran at half its clock.
+- A third laptop, ARJUN (RTX 3050, 4 GB), was meant to take layers 12 to 21 on its card. It **did not take part**: its
+  processor was at 70 to 100 °C with nothing from the group running, so its health rules kept the job waiting for about an hour.
+  At 68 °C it took the job, but its own programs left 1.3 of 7.4 GB of memory; at 98 % used its agent stopped the part.
+
+`+N` after a part keeps N of its layers in normal memory, `--head-in-ram` the word table at the end (the one at the start
+always stays there), and `--rehearse` says in seconds whether each part fits and how fast it is, before the gigabytes travel.
+`-- 4` gives `stage.py` four processor threads.
+
+```powershell
+python tests\bench\split-model\client.py Qwen/Qwen2.5-14B-Instruct-GPTQ-Int8 <A, card>=0-10 <A, processor>=11-20+10 <B>=21-47+6 --head-in-ram --rehearse
+```
+
+### Faster layers, 2026-12-17
+
+Both results above are from before this change. `stage.py` now computes a layer with its own small programs for the card, which
+PyTorch builds when the part starts. They multiply with the packed weights as they are, and do a layer in 8 steps instead of
+about 45 (starting a step takes about 55 µs under Windows). One layer of the 14B model's size, random weights, 300 words of
+context, on the RTX 3050 on mains power:
+
+| | Before | Now | Difference in the result |
+|---|---|---|---|
+| 8-bit layer on the card | 18.9 ms | 1.96 ms | 0.04 % |
+| 4-bit layer on the card | 29.3 ms | 1.32 ms | 0.03 % |
+| 8-bit layer in normal memory | | 20.8 ms | 0.24 % from the card |
+
+With real weights, `Qwen2.5-0.5B-Instruct-GPTQ-Int4` on this one card answered correctly at 28 tokens/s.
+
+**Not measured yet:** a model split over both laptops with this code. The mains power failed before the run, and SHREYAS does not
+share on battery. `Qwen/Qwen2.5-14B-Instruct-GPTQ-Int4` (9.99 GB) should fit on the two cards, without normal memory.

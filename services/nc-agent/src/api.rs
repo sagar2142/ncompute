@@ -147,7 +147,8 @@ pub fn router(state: Shared, port: u16) -> Router {
         .route("/v1/peers/{device_id}/verify", post(verify_peer))
         .route("/v1/peers/{device_id}/ping", post(ping_peer))
         .route("/v1/workloads/local", get(local_workloads))
-        .route("/v1/images/import-cuda", post(crate::images::import_cuda))
+        .route("/v1/images/import", post(crate::images::import))
+        .route("/v1/images/get", post(crate::images::get))
         .route("/v1/rooms/{room_id}/jobs", get(room_jobs).post(submit_job))
         .route("/v1/rooms/{room_id}/jobs/estimate", post(estimate_job))
         .route(
@@ -279,7 +280,7 @@ async fn status(State(s): State<Shared>) -> ApiResult<StatusResponse> {
     let last_email = control::last_email(&s).await;
     let local_host = s.host.is_local(c.url.as_deref());
     Ok(Json(StatusResponse {
-        agent_version: env!("CARGO_PKG_VERSION").into(),
+        agent_version: env!("NC_VERSION").into(),
         protocol_version: nc_core::PROTOCOL_VERSION.into(),
         device_name: s.config.device_name.clone(),
         device_id: c.device_id,

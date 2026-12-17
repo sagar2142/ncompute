@@ -1,0 +1,28 @@
+{
+    "images":  [
+                   {
+                       "reference":  "ncompute/worker-pytorch:2.14.1-cpu",
+                       "id":  "sha256:67e19fcfd29f7f9d85fb48a230693c8c95b9fab6676780daaf684dd95cf3eb63",
+                       "gpu":  false,
+                       "size":  308403200,
+                       "archive_sha256":  "5dc136de5b7095556bec788b31989a0dad7459ff7e42eabe77a26e9771522d2d",
+                       "url":  "https://github.com/sagar2142/ncompute-releases/releases/download/v0.6.0/Ncompute-PyTorch_2.14.1-cpu.tar"
+                   },
+                   {
+                       "reference":  "ncompute/worker-node:26",
+                       "id":  "sha256:a8fce6a02ed2327e15ce9ec62f4bbef728fbd5308c594aed97b825792cfa1bb9",
+                       "gpu":  false,
+                       "size":  97414144,
+                       "archive_sha256":  "fcbfd5feb04d50a71252cfcc508071a340f5e09fbd1382d081ada68d508e9f80",
+                       "url":  "https://github.com/sagar2142/ncompute-releases/releases/download/v0.6.0/Ncompute-Nodejs_26.tar"
+                   },
+                   {
+                       "reference":  "ncompute/worker-pytorch:2.14.1-cu130",
+                       "id":  "sha256:4622a2052be3dfa905d390b81e565ae45548d2767058eb0b76d6082f0177e1cb",
+                       "gpu":  true,
+                       "size":  3134006784,
+                       "archive_sha256":  "6308c62a785cb37e46d37ec2066a0173fcd7d4a708b58c09e06aa404c297e35e",
+                       "url":  "https://github.com/sagar2142/ncompute-releases/releases/download/v0.6.0/Ncompute-PyTorch_2.14.1-cu130.tar"
+                   }
+               ]
+}

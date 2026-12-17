@@ -171,7 +171,7 @@ json.dump(r, open("/nc/out/probe.json", "w"))
     assert_eq!(probe["network"], false);
     assert_eq!(probe["windows_drive_visible"], false);
 
-    // GPU (optional): NC_ENGINE_TEST_GPU_IMAGE = docker save of ncompute/worker-pytorch:2.5-cu121.
+    // GPU (optional): NC_ENGINE_TEST_GPU_IMAGE = docker save of ncompute/worker-pytorch:2.14.1-cu130.
     if let Ok(gpu_tar) = std::env::var("NC_ENGINE_TEST_GPU_IMAGE")
         && started.gpu
     {
@@ -182,7 +182,7 @@ json.dump(r, open("/nc/out/probe.json", "w"))
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
             .expect("nvidia-smi lists a GPU");
-        let gpu_image = "ncompute/worker-pytorch:2.5-cu121";
+        let gpu_image = "ncompute/worker-pytorch:2.14.1-cu130";
         let t2 = std::time::Instant::now();
         sb.load_image(Path::new(&gpu_tar)).await.unwrap();
         eprintln!("loaded {gpu_image} in {:?}", t2.elapsed());

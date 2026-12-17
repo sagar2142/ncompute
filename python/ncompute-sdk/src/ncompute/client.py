@@ -19,6 +19,11 @@ from typing import Any
 __all__ = ["Agent", "AgentError", "default_endpoint_file"]
 
 
+# Straight to this computer: a proxy set for the web (HTTP_PROXY, Windows' settings) cannot reach
+# 127.0.0.1 here, and would be handed the token.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 class AgentError(RuntimeError):
     """The Ncompute app refused a request or could not be reached."""
 
@@ -71,7 +76,7 @@ class Agent:
         if data is not None:
             req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as r:
+            with _DIRECT.open(req, timeout=self._timeout) as r:
                 raw = r.read()
         except urllib.error.HTTPError as e:
             try:

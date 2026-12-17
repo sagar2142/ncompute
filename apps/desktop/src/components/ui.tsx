@@ -23,8 +23,8 @@ const STATUS: Record<HealthState, { label: string; fg: string; bg: string; icon:
 };
 
 /** Status is never color alone: icon + label, always. A tinted tag with no outline. */
-export function StatusBadge({ state, size = "sm" }: { state: HealthState | null | undefined; size?: "sm" | "md" }) {
-  const s = STATUS[state ?? "UNAVAILABLE"];
+export function StatusBadge({ state, battery, size = "sm" }: { state: HealthState | null | undefined; /** Its owner does not share on battery: say that, it is not a fault (batteryLabel). */ battery?: string | null; size?: "sm" | "md" }) {
+  const s = battery ? { ...STATUS.WARM, label: battery, icon: <Icon.Battery size={size === "sm" ? 12 : 14} /> } : STATUS[state ?? "UNAVAILABLE"];
   return (
     <span
       className={cx(
@@ -59,7 +59,7 @@ export function ConfidenceNote({ c }: { c: Confidence }) {
 
 /** Small square status marker. */
 export function Dot({ tone }: { tone: "ok" | "na" | "critical" | "warn" }) {
-  const c = tone === "ok" ? "bg-ok" : tone === "critical" ? "bg-critical" : tone === "warn" ? "bg-throttle" : "bg-na";
+  const c = tone === "ok" ? "bg-ok" : tone === "critical" ? "bg-critical" : tone === "warn" ? "bg-warm" : "bg-na";
   return <span className={cx("inline-block size-2 shrink-0 rounded-[2px]", c)} aria-hidden />;
 }
 
@@ -164,7 +164,7 @@ export function Stat({ label, value, sub, tone, icon }: { label: string; value: 
 /** Horizontal bar (2px corners). */
 export function Bar({ value, max = 100, tone = "series", height = 6 }: { value: number | null; max?: number; tone?: "series" | "accent" | "ok" | "warn" | "critical"; height?: number }) {
   const f = value === null || max <= 0 ? 0 : Math.min(1, Math.max(0, value / max));
-  const fill = { series: "bg-[var(--series)]", accent: "bg-accent", ok: "bg-ok", warn: "bg-throttle", critical: "bg-critical" }[tone];
+  const fill = { series: "bg-[var(--series)]", accent: "bg-accent", ok: "bg-ok", warn: "bg-warm", critical: "bg-critical" }[tone];
   return (
     <div className="w-full overflow-hidden rounded-[2px] bg-surface-3" style={{ height }} role="meter" aria-valuenow={Math.round(f * 100)} aria-valuemin={0} aria-valuemax={100}>
       {/* No sliding to the new value: it made the app draw 100 frames a second for half of every two seconds. */}
@@ -495,12 +495,4 @@ export function Modal({ title, onClose, children, footer, width = 520 }: { title
   );
 }
 
-/** Friendly names for the standard job environments. */
-export function imageLabel(ref: string): { name: string; detail: string } {
-  if (ref.includes("cu1")) return { name: "PyTorch with CUDA", detail: "GPU jobs" };
-  if (ref.includes("worker-pytorch")) return { name: "PyTorch", detail: "CPU machine learning" };
-  if (ref.includes("worker-python")) return { name: "Python", detail: "Python and Bash jobs" };
-  if (ref.includes("worker-node")) return { name: "Node.js", detail: "JavaScript jobs" };
-  if (ref.includes("egress-proxy")) return { name: "Network gate", detail: "Filters internet access for jobs" };
-  return { name: ref, detail: "" };
-}
+export { imageLabel } from "../lib/jobRuntimes";

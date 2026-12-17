@@ -3,7 +3,9 @@
 //! A device needs the standard job images in its engine before it can run work, and a new
 //! device has neither a registry account nor, necessarily, fast Internet. The installer
 //! supplies CPU Python and its egress proxy so a new group has a runnable environment. Additional images come
-//! from devices it already shares a room with, over the pinned peer fabric.
+//! from devices it already shares a room with, over the pinned peer fabric. Where no device of
+//! the group has one, its owner downloads it from the release page, in the app (`get`) or by hand
+//! (`import`).
 //!
 //! - The desktop app ships `images.lock.json`: every standard image's reference and image
 //!   id (a content digest) from the release build. Only exactly those images are accepted.
@@ -17,7 +19,6 @@
 
 use crate::environments::{DISK_RESERVE, free_space};
 use crate::state::{AppState, Shared};
-use nc_core::job::PYTORCH_CUDA_IMAGE;
 use nc_core::{DeviceId, Hash32};
 use nc_proto::v1;
 use parking_lot::Mutex;
@@ -25,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -53,6 +55,19 @@ pub struct LockedImage {
     pub size: u64,
     #[serde(default)]
     pub archive_sha256: Option<String>,
+    /// Where the release page has the archive. One of more than `RELEASE_PART_BYTES` is there in
+    /// parts: `<url>.001`, `<url>.002`, …
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+impl LockedImage {
+    /// An archive that arrives as a file can only be checked with its checksum and size.
+    fn archive(&self) -> Option<&str> {
+        (1..=MAX_ARCHIVE_BYTES)
+            .contains(&self.size)
+            .then_some(self.archive_sha256.as_deref())?
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +88,11 @@ impl ImageLock {
             anyhow::ensure!(
                 i.id.starts_with("sha256:") && i.id.len() == 71,
                 "{}: bad image id",
+                i.reference
+            );
+            anyhow::ensure!(
+                i.url.as_deref().is_none_or(web_address),
+                "{}: bad download address",
                 i.reference
             );
         }
@@ -109,6 +129,8 @@ pub struct ImageView {
     pub reference: String,
     pub gpu: bool,
     pub size: u64,
+    /// Can be downloaded from the release page (`get`).
+    pub download: bool,
     #[serde(flatten)]
     pub state: ImageState,
 }
@@ -131,6 +153,15 @@ enum Export {
 /// it arrives, the checked file, and the engine's copy, packed and unpacked (the CUDA image of
 /// 3.1 GB unpacks to about twice that).
 const FETCH_SPACE: u64 = 5;
+
+/// The most a computer of the group may send for `img`. Its archive need not be the release
+/// page's to the byte, but nothing about it can be checked before all of it is here.
+fn most(img: &LockedImage) -> u64 {
+    match img.size {
+        0 => MAX_ARCHIVE_BYTES,
+        size => size.saturating_mul(2).min(MAX_ARCHIVE_BYTES),
+    }
+}
 
 fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
@@ -158,6 +189,8 @@ pub struct Images {
     failed_at: Mutex<HashMap<String, Instant>>,
     pub wake: tokio::sync::Notify,
     install: Arc<tokio::sync::Mutex<()>>,
+    /// The engine holds no builds that an update replaced.
+    tidy: AtomicBool,
 }
 
 impl Images {
@@ -178,11 +211,19 @@ impl Images {
             failed_at: Mutex::new(HashMap::new()),
             wake: tokio::sync::Notify::new(),
             install: Arc::default(),
+            tidy: AtomicBool::new(false),
         }
     }
 
     fn set(&self, reference: &str, st: ImageState) {
         self.states.lock().insert(reference.to_string(), st);
+    }
+
+    /// Whether this app version names the exact build of this image.
+    pub fn is_pinned(&self, reference: &str) -> bool {
+        self.lock
+            .as_ref()
+            .is_some_and(|l| l.images.iter().any(|i| i.reference == reference))
     }
 
     pub fn is_ready(&self, reference: &str) -> bool {
@@ -200,6 +241,7 @@ impl Images {
                 reference: i.reference.clone(),
                 gpu: i.gpu,
                 size: i.size,
+                download: i.url.is_some() && i.archive().is_some(),
                 state: states
                     .get(&i.reference)
                     .cloned()
@@ -366,11 +408,11 @@ fn scratch(tmp: &Path) -> std::io::Result<PathBuf> {
 
 /// Fetching side: keep the locked images this device needs present in its engine.
 pub async fn sync_loop(s: Shared, cancel: CancellationToken) {
-    if s.images.lock.is_none() {
-        return;
-    }
     loop {
-        if let Err(e) = sync_once(&s).await {
+        if s.images.lock.is_none() {
+            // Docker for development: jobs use what is there, and it changes with every build.
+            s.executor.look_for_images().await;
+        } else if let Err(e) = sync_once(&s).await {
             tracing::debug!(error = %e, "job image sync");
         }
         tokio::select! {
@@ -413,6 +455,19 @@ async fn sync_once(s: &Shared) -> anyhow::Result<()> {
         }
         return Ok(());
     };
+    // First, because it makes room for the new builds. In Docker Desktop they are the owner's.
+    if s.engine.is_some() && !s.images.tidy.load(Ordering::Relaxed) {
+        let keep: Vec<&str> = lock.images.iter().map(|i| i.id.as_str()).collect();
+        match sb.remove_old_images(nc_executor::LABEL_OURS, &keep).await {
+            Ok((removed, left)) => {
+                if !removed.is_empty() {
+                    tracing::info!(images = ?removed, left, "removed job environments of an earlier version");
+                }
+                s.images.tidy.store(left == 0, Ordering::Relaxed);
+            }
+            Err(e) => tracing::debug!(error = %e, "could not look for old job environments"),
+        }
+    }
     let mut missing = Vec::new();
     for i in &lock.images {
         if sb.image_id(&i.reference).await.as_deref() == Some(i.id.as_str()) {
@@ -536,7 +591,7 @@ async fn sync_once(s: &Shared) -> anyhow::Result<()> {
         // most of them offer.
         let mut by_manifest: HashMap<String, Vec<(DeviceId, String)>> = HashMap::new();
         for (p, n, o) in &list {
-            if !o.preparing && !o.manifest_hash.is_empty() {
+            if !o.preparing && !o.manifest_hash.is_empty() && o.size <= most(img) {
                 by_manifest
                     .entry(o.manifest_hash.clone())
                     .or_default()
@@ -560,7 +615,7 @@ async fn sync_once(s: &Shared) -> anyhow::Result<()> {
             .iter()
             .find(|(_, _, o)| o.manifest_hash == manifest)
             .map_or(img.size, |(_, _, o)| o.size);
-        let got = match too_little_space(size * FETCH_SPACE, free_space(s)) {
+        let got = match too_little_space(size.saturating_mul(FETCH_SPACE), free_space(s)) {
             Some(problem) => Err(anyhow::anyhow!(problem)),
             None => fetch_and_load(s, &sb, img, &manifest, &holders, size).await,
         };
@@ -584,116 +639,253 @@ async fn sync_once(s: &Shared) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-pub struct ImportCuda {
-    path: PathBuf,
-}
+const RELEASE_PART_BYTES: u64 = 1900 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-const CUDA_RELEASE_PART_BYTES: u64 = 1900 * 1024 * 1024;
-const CUDA_MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-
-fn cuda_archive_sources(first: &Path, size: u64, part_bytes: u64) -> Vec<(PathBuf, u64)> {
-    if first.extension() != Some(std::ffi::OsStr::new("001")) {
-        return vec![(first.to_owned(), size)];
+/// The names and sizes of the files an archive of `size` bytes comes in: the archive itself, or
+/// its parts. `name` is the archive's, without a part number.
+fn release_files(name: &str, size: u64, part_bytes: u64) -> Vec<(String, u64)> {
+    if size <= part_bytes {
+        return vec![(name.to_owned(), size)];
     }
     (0..size.div_ceil(part_bytes))
-        .map(|index| {
-            let path = first.with_extension(format!("{:03}", index + 1));
-            let expected = (size - index * part_bytes).min(part_bytes);
-            (path, expected)
+        .map(|i| {
+            let bytes = (size - i * part_bytes).min(part_bytes);
+            (format!("{name}.{:03}", i + 1), bytes)
         })
         .collect()
 }
 
-pub async fn import_cuda(
-    axum::extract::State(s): axum::extract::State<Shared>,
-    axum::Json(req): axum::Json<ImportCuda>,
+/// Files that are one archive together, in order, with the size each must have.
+type ArchiveFiles = Vec<(PathBuf, u64)>;
+
+/// The files to read when the owner picked `picked` for an image of `size` bytes: the archive in
+/// one piece, or all parts next to the first. `None`: an archive of this size has no parts.
+fn picked_files(picked: &Path, size: u64, part_bytes: u64) -> Option<ArchiveFiles> {
+    if picked.extension() != Some(std::ffi::OsStr::new("001")) {
+        return Some(vec![(picked.to_owned(), size)]);
+    }
+    let parts = release_files("", size, part_bytes);
+    (parts.len() > 1).then(|| {
+        parts
+            .into_iter()
+            .map(|(part, bytes)| (picked.with_extension(part.trim_start_matches('.')), bytes))
+            .collect()
+    })
+}
+
+/// HTTPS, or a server on this computer (tests).
+fn web_address(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https" || (u.scheme() == "http" && u.host_str() == Some("127.0.0.1"))
+    })
+}
+
+/// An archive put together from files or downloads: its size and checksum are known beforehand.
+struct Assembly {
+    file: tokio::fs::File,
+    digest: ring::digest::Context,
+    done: u64,
+}
+
+impl Assembly {
+    async fn create(path: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            file: tokio::fs::File::create(path).await?,
+            digest: ring::digest::Context::new(&ring::digest::SHA256),
+            done: 0,
+        })
+    }
+
+    /// Append what belongs to a part that ends at `end`, never more.
+    async fn add(&mut self, bytes: &[u8], end: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            bytes.len() as u64 <= end - self.done,
+            "The file is larger than expected."
+        );
+        tokio::io::AsyncWriteExt::write_all(&mut self.file, bytes).await?;
+        self.digest.update(bytes);
+        self.done += bytes.len() as u64;
+        Ok(())
+    }
+
+    async fn finish(mut self, sha256: &str) -> anyhow::Result<()> {
+        tokio::io::AsyncWriteExt::flush(&mut self.file).await?;
+        self.file.sync_all().await?;
+        anyhow::ensure!(
+            hex::encode(self.digest.finish()) == sha256,
+            "The archive's checksum does not match this app version."
+        );
+        Ok(())
+    }
+}
+
+/// Where an archive comes from that no computer of the group has.
+enum Source {
+    Files(ArchiveFiles),
+    Web(String),
+}
+
+/// Put the archive together at `dest` and check it.
+async fn assemble(
+    source: Source,
+    size: u64,
+    sha256: &str,
+    dest: &Path,
+    progress: impl Fn(u64),
+) -> anyhow::Result<()> {
+    let mut archive = Assembly::create(dest).await?;
+    match source {
+        Source::Files(files) => {
+            let mut buffer = vec![0; 1024 * 1024];
+            for (path, bytes) in files {
+                let end = archive.done + bytes;
+                let mut file = tokio::fs::File::open(path).await?;
+                loop {
+                    match tokio::io::AsyncReadExt::read(&mut file, &mut buffer).await? {
+                        0 => break,
+                        n => archive.add(&buffer[..n], end).await?,
+                    }
+                }
+                anyhow::ensure!(archive.done == end, "The file changed while reading it.");
+            }
+        }
+        Source::Web(url) => {
+            let http = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(20))
+                .read_timeout(Duration::from_secs(60))
+                .https_only(url.starts_with("https:"))
+                .user_agent("ncompute")
+                .build()?;
+            for (file, bytes) in release_files(&url, size, RELEASE_PART_BYTES) {
+                let end = archive.done + bytes;
+                download(&http, &file, end - bytes, end, &mut archive, &progress).await?;
+            }
+        }
+    }
+    archive.finish(sha256).await
+}
+
+/// How often a download goes on where it broke off without getting any further: about three
+/// minutes without a connection. One that never began says so within seconds.
+const DOWNLOAD_TRIES: u32 = 14;
+const DOWNLOAD_TRIES_TO_BEGIN: u32 = 3;
+
+/// Append the file at `url`, which holds the bytes `start..end` of the archive.
+async fn download(
+    http: &reqwest::Client,
+    url: &str,
+    start: u64,
+    end: u64,
+    archive: &mut Assembly,
+    progress: &impl Fn(u64),
+) -> anyhow::Result<()> {
+    let mut tries = 0;
+    while archive.done < end {
+        let before = archive.done;
+        let from = before - start;
+        let got: anyhow::Result<()> = async {
+            let mut r = http.get(url);
+            if from > 0 {
+                r = r.header("range", format!("bytes={from}-"));
+            }
+            let mut r = r.send().await?.error_for_status()?;
+            anyhow::ensure!(
+                from == 0 || r.status() == reqwest::StatusCode::PARTIAL_CONTENT,
+                "the server cannot go on with a download"
+            );
+            while let Some(chunk) = r.chunk().await? {
+                archive.add(&chunk, end).await?;
+                progress(archive.done);
+            }
+            Ok(())
+        }
+        .await;
+        tries = if archive.done > before { 1 } else { tries + 1 };
+        let (e, again) = match got {
+            Ok(()) if archive.done == end => break,
+            Ok(()) => (anyhow::anyhow!("it ended early"), true),
+            // What the server refuses and a full disk stay so; a broken connection does not.
+            Err(e) => {
+                let broken = e
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|e| !e.status().is_some_and(|s| s.is_client_error()));
+                (e, broken)
+            }
+        };
+        let enough = if archive.done == 0 {
+            DOWNLOAD_TRIES_TO_BEGIN
+        } else {
+            DOWNLOAD_TRIES
+        };
+        if !again || tries >= enough {
+            anyhow::bail!("Could not download it: {e}");
+        }
+        tracing::info!(error = %e, at = archive.done, "job image download broke off, going on");
+        tokio::time::sleep(Duration::from_secs(u64::from(tries) * 2)).await;
+    }
+    Ok(())
+}
+
+/// Get `img` from `source` in the background. Its state tells how it goes.
+fn install_from(
+    s: Shared,
+    img: LockedImage,
+    source: Source,
 ) -> Result<axum::http::StatusCode, crate::api::AppError> {
     use crate::api::AppError;
-    let img = s
-        .images
-        .lock
-        .as_ref()
-        .and_then(|lock| {
-            lock.images
-                .iter()
-                .find(|i| i.reference == PYTORCH_CUDA_IMAGE && i.gpu)
-        })
-        .cloned()
-        .ok_or_else(|| AppError::invalid("This app build does not have a pinned CUDA runtime."))?;
     let sb = s.executor.sandbox().ok_or_else(|| {
-        AppError::unavailable("Start the job engine before importing the runtime.")
+        AppError::unavailable("Start the job engine before getting a job environment.")
     })?;
-    let expected = img.archive_sha256.clone().ok_or_else(|| {
-        AppError::invalid("This build needs the checksum for its matching CUDA archive.")
-    })?;
-    if !req.path.is_absolute() || !(1..=CUDA_MAX_ARCHIVE_BYTES).contains(&img.size) {
+    let sha256 = img
+        .archive()
+        .ok_or_else(|| AppError::invalid("This app version has no archive of it."))?
+        .to_owned();
+    if s.images.is_ready(&img.reference) {
         return Err(AppError::invalid(
-            "Select the matching Ncompute CUDA runtime archive.",
+            "This computer already has this job environment.",
         ));
     }
-    let sources = cuda_archive_sources(&req.path, img.size, CUDA_RELEASE_PART_BYTES);
-    for (path, expected_bytes) in &sources {
-        if !tokio::fs::metadata(path)
-            .await
-            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == *expected_bytes)
-        {
-            return Err(AppError::invalid(format!(
-                "Missing or incomplete runtime file: {}. Keep all downloaded parts in the same folder.",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            )));
-        }
+    if let Some(problem) = too_little_space(img.size * FETCH_SPACE, free_space(&s)) {
+        return Err(AppError::unavailable(format!("There is {problem}.")));
     }
     let installing = s.images.install.clone().try_lock_owned().map_err(|_| {
         AppError::unavailable(
             "The engine is already preparing a job environment. Try again when it finishes.",
         )
     })?;
-    s.images.set(&img.reference, ImageState::Loading);
+    let web = matches!(source, Source::Web(_));
+    let shown = move |s: &Shared, img: &LockedImage, done: u64| {
+        s.images.set(
+            &img.reference,
+            if web {
+                ImageState::Downloading {
+                    done,
+                    total: img.size,
+                    from: vec!["the release page".into()],
+                }
+            } else {
+                ImageState::Loading
+            },
+        );
+    };
+    shown(&s, &img, 0);
     tokio::spawn(async move {
         let _installing = installing;
         let result: anyhow::Result<()> = async {
             tokio::fs::create_dir_all(&s.images.tmp).await?;
             let temp = tempfile::tempdir_in(&s.images.tmp)?;
-            let staged = temp.path().join("runtime.tar");
-            let mut dest = tokio::fs::File::create(&staged).await?;
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-            let mut buffer = vec![0; 1024 * 1024];
-            for (path, expected_bytes) in sources {
-                let mut source = tokio::fs::File::open(path).await?.take(expected_bytes + 1);
-                let mut written = 0u64;
-                loop {
-                    let read = source.read(&mut buffer).await?;
-                    if read == 0 {
-                        break;
-                    }
-                    written += read as u64;
-                    anyhow::ensure!(
-                        written <= expected_bytes,
-                        "The runtime file grew while reading it."
-                    );
-                    digest.update(&buffer[..read]);
-                    dest.write_all(&buffer[..read]).await?;
-                }
-                anyhow::ensure!(
-                    written == expected_bytes,
-                    "The runtime file changed while reading it."
-                );
-            }
-            anyhow::ensure!(
-                hex::encode(digest.finish()) == expected,
-                "The runtime archive checksum does not match this app build."
-            );
-            dest.sync_all().await?;
-            drop(dest);
+            let staged = temp.path().join(ARCHIVE);
+            let progress = |done| shown(&s, &img, done);
+            assemble(source, img.size, &sha256, &staged, progress).await?;
+            s.images.set(&img.reference, ImageState::Loading);
             load_verified_image(&sb, &staged, &img).await
         }
         .await;
         match result {
             Ok(()) => image_loaded(&s, &img),
             Err(error) => {
-                tracing::warn!(image = %img.reference, %error, "runtime archive import failed");
+                tracing::warn!(image = %img.reference, %error, "could not install a job image");
                 s.images
                     .failed_at
                     .lock()
@@ -710,7 +902,93 @@ pub async fn import_cuda(
     Ok(axum::http::StatusCode::ACCEPTED)
 }
 
+#[derive(Deserialize)]
+pub struct Import {
+    path: PathBuf,
+}
+
+/// The pinned image an owner's file is for: the one with exactly these sizes. `Err`: the name of
+/// a part that is missing or incomplete.
+fn image_of_file<'a>(
+    lock: &'a ImageLock,
+    path: &Path,
+    part_bytes: u64,
+) -> Result<Option<(&'a LockedImage, ArchiveFiles)>, String> {
+    let is = |p: &Path, bytes| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == bytes);
+    for img in lock.images.iter().filter(|i| i.archive().is_some()) {
+        let Some(files) = picked_files(path, img.size, part_bytes) else {
+            continue;
+        };
+        if !is(&files[0].0, files[0].1) {
+            continue;
+        }
+        return match files.iter().find(|(p, bytes)| !is(p, *bytes)) {
+            Some((p, _)) => Err(p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()),
+            None => Ok(Some((img, files))),
+        };
+    }
+    Ok(None)
+}
+
+/// `POST /v1/images/import`: a job environment from a file of the release page.
+pub async fn import(
+    axum::extract::State(s): axum::extract::State<Shared>,
+    axum::Json(req): axum::Json<Import>,
+) -> Result<axum::http::StatusCode, crate::api::AppError> {
+    use crate::api::AppError;
+    let Some(lock) = s.images.lock.as_ref() else {
+        return Err(AppError::invalid(
+            "This app build pins no job environments.",
+        ));
+    };
+    let other = || {
+        AppError::invalid(
+            "This file is not a job environment of this app version. Choose a .tar or .tar.001 file from the release page.",
+        )
+    };
+    if !req.path.is_absolute() {
+        return Err(other());
+    }
+    let found = image_of_file(lock, &req.path, RELEASE_PART_BYTES).map_err(|part| {
+        AppError::invalid(format!(
+            "Missing or incomplete file: {part}. Keep all downloaded parts in the same folder."
+        ))
+    })?;
+    let (img, files) = found.ok_or_else(other)?;
+    let img = img.clone();
+    install_from(s, img, Source::Files(files))
+}
+
+#[derive(Deserialize)]
+pub struct Get {
+    reference: String,
+}
+
+/// `POST /v1/images/get`: download a job environment from the release page. Only its owner starts
+/// this, and only the address, size and checksum built into this app version are used.
+pub async fn get(
+    axum::extract::State(s): axum::extract::State<Shared>,
+    axum::Json(req): axum::Json<Get>,
+) -> Result<axum::http::StatusCode, crate::api::AppError> {
+    let found = s.images.lock.as_ref().and_then(|lock| {
+        let img = lock.images.iter().find(|i| i.reference == req.reference)?;
+        Some((img.clone(), img.url.clone()?))
+    });
+    let Some((img, url)) = found else {
+        return Err(crate::api::AppError::invalid(
+            "This job environment cannot be downloaded.",
+        ));
+    };
+    install_from(s, img, Source::Web(url))
+}
+
 fn image_loaded(s: &Shared, img: &LockedImage) {
+    // Another build may just have lost its name to this one.
+    s.images.tidy.store(false, Ordering::Relaxed);
     s.images.set(&img.reference, ImageState::Ready);
     s.images.failed_at.lock().remove(&img.reference);
     s.executor.mark_image(&img.reference);
@@ -769,7 +1047,11 @@ async fn fetch_and_load(
         })
     };
     let t0 = Instant::now();
-    let fetched = nc_transfer::fetch(&fabric, &s.cas, &ids, manifest_hex).await;
+    let limits = nc_transfer::FetchOptions {
+        max_bytes: most(img),
+        ..Default::default()
+    };
+    let fetched = nc_transfer::fetch_with(&fabric, &s.cas, &ids, manifest_hex, limits).await;
     // Wait for the progress task to be gone, or its last update could land after the
     // state below and show "downloading" while the image loads.
     progress.abort();
@@ -918,6 +1200,7 @@ fn read_tar_members<R: Read, const N: usize>(
         } else {
             u64::from_str_radix(field(124, 136).trim(), 8).unwrap_or(0)
         };
+        anyhow::ensure!(size <= MAX_ARCHIVE_BYTES, "not a job environment archive");
         let typ = header[156];
         let prefix = field(345, 500);
         let mut name = field(0, 100);
@@ -962,19 +1245,128 @@ mod tests {
     use super::*;
 
     #[test]
-    fn runtime_parts_follow_the_locked_size() {
+    fn large_archives_come_in_parts() {
+        let parts = |names: &[&str]| -> Vec<(PathBuf, u64)> {
+            names.iter().map(PathBuf::from).zip([4, 4, 2]).collect()
+        };
         assert_eq!(
-            cuda_archive_sources(Path::new("runtime.tar.001"), 10, 4),
-            vec![
-                (PathBuf::from("runtime.tar.001"), 4),
-                (PathBuf::from("runtime.tar.002"), 4),
-                (PathBuf::from("runtime.tar.003"), 2),
-            ]
+            picked_files(Path::new("x.tar.001"), 10, 4).unwrap(),
+            parts(&["x.tar.001", "x.tar.002", "x.tar.003"])
         );
         assert_eq!(
-            cuda_archive_sources(Path::new("runtime.tar"), 10, 4),
-            vec![(PathBuf::from("runtime.tar"), 10)]
+            picked_files(Path::new("x.tar"), 10, 4).unwrap(),
+            [(PathBuf::from("x.tar"), 10)]
         );
+        assert!(picked_files(Path::new("x.tar.001"), 4, 4).is_none());
+        let on_the_web = release_files("https://example.com/x.tar", 10, 4);
+        assert_eq!(on_the_web[2], ("https://example.com/x.tar.003".into(), 2));
+        assert_eq!(release_files("x.tar", 4, 4), [("x.tar".into(), 4)]);
+    }
+
+    #[test]
+    fn a_picked_file_is_matched_to_its_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: usize| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, vec![0; bytes]).unwrap();
+            path
+        };
+        let image = |name: &str, size| LockedImage {
+            reference: name.into(),
+            size,
+            archive_sha256: Some("0".repeat(64)),
+            ..locked()
+        };
+        let lock = ImageLock {
+            version: 1,
+            images: vec![locked(), image("small", 3), image("large", 10)],
+        };
+        let find = |path: &Path| {
+            let found = image_of_file(&lock, path, 4)?;
+            Ok::<_, String>(found.map(|(i, files)| (i.reference.clone(), files.len())))
+        };
+        assert_eq!(find(&file("a.tar", 3)), Ok(Some(("small".into(), 1))));
+        assert_eq!(find(&file("b.tar", 10)), Ok(Some(("large".into(), 1))));
+        assert_eq!(find(&file("c.tar", 5)), Ok(None));
+        let first = file("d.tar.001", 4);
+        file("d.tar.002", 4);
+        assert_eq!(find(&first), Err("d.tar.003".into()));
+        file("d.tar.003", 2);
+        assert_eq!(find(&first), Ok(Some(("large".into(), 3))));
+    }
+
+    /// A download that breaks off goes on where it stopped; a file that is not the pinned one is
+    /// refused.
+    #[tokio::test]
+    async fn a_download_survives_a_broken_connection_and_is_checked() {
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::IntoResponse;
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let sent = data.clone();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let app = axum::Router::new().route(
+            "/image.tar",
+            axum::routing::get(move |headers: HeaderMap| async move {
+                let range = headers
+                    .get(header::RANGE)
+                    .map(|r| r.to_str().unwrap().to_owned());
+                let from = range.as_deref().map_or(0, |r| {
+                    r.trim_start_matches("bytes=")
+                        .trim_end_matches('-')
+                        .parse::<usize>()
+                        .unwrap()
+                });
+                seen.lock().push(from);
+                let rest = sent[from..].to_vec();
+                if from > 0 {
+                    return (StatusCode::PARTIAL_CONTENT, rest).into_response();
+                }
+                // The first answer stops half way.
+                let half = futures::stream::unfold(0, move |n| {
+                    let half = rest[..100_000].to_vec();
+                    async move {
+                        if n == 0 {
+                            return Some((Ok(half), 1));
+                        }
+                        // Not before the first half has left.
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        Some((Err(std::io::Error::other("cut")), 2))
+                    }
+                });
+                axum::body::Body::from_stream(half).into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("got.tar");
+        let right = hex::encode(ring::digest::digest(&ring::digest::SHA256, &data));
+        let size = data.len() as u64;
+        let web = |path: &str| Source::Web(format!("{base}{path}"));
+        let last = std::sync::atomic::AtomicU64::new(0);
+        let progress = |done| last.store(done, std::sync::atomic::Ordering::Relaxed);
+        assemble(web("/image.tar"), size, &right, &dest, progress)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        assert_eq!(last.into_inner(), size);
+        {
+            let asked = asked.lock();
+            assert!(asked.len() >= 2 && asked[1] > 0, "{asked:?}");
+        }
+
+        let wrong = "0".repeat(64);
+        let e = assemble(web("/image.tar"), size, &wrong, &dest, |_| ()).await;
+        assert!(e.unwrap_err().to_string().contains("checksum"));
+        // A missing file is reported at once, a longer one is not written past the pinned size.
+        let e = assemble(web("/other.tar"), size, &right, &dest, |_| ()).await;
+        assert!(e.unwrap_err().to_string().contains("404"));
+        let e = assemble(web("/image.tar"), 50_000, &right, &dest, |_| ()).await;
+        assert!(e.is_err());
+        assert!(std::fs::metadata(&dest).unwrap().len() <= 50_000);
     }
 
     fn tar_with(entries: &[(&str, &[u8])]) -> tempfile::NamedTempFile {
@@ -1004,6 +1396,7 @@ mod tests {
             gpu: false,
             size: 0,
             archive_sha256: None,
+            url: None,
         }
     }
 
@@ -1073,6 +1466,29 @@ mod tests {
         assert!(verify_archive(t.path(), &img).is_err());
     }
 
+    /// A size that is negative as a file position once led back to the same header, for ever.
+    #[test]
+    fn an_archive_with_an_impossible_size_is_refused() {
+        let t = tar_with(&[("blobs/sha256/aaaa", b"layer bytes")]);
+        let mut bytes = std::fs::read(t.path()).unwrap();
+        bytes[124..136].copy_from_slice(&[
+            0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x00,
+        ]);
+        std::fs::write(t.path(), bytes).unwrap();
+        let e = archive_index(t.path()).unwrap_err();
+        assert!(e.to_string().contains("not a job environment"), "{e}");
+    }
+
+    #[test]
+    fn a_computer_of_the_group_may_not_send_much_more_than_the_image() {
+        let mut img = locked();
+        assert_eq!(most(&img), MAX_ARCHIVE_BYTES);
+        img.size = 100;
+        assert_eq!(most(&img), 200);
+        img.size = u64::MAX;
+        assert_eq!(most(&img), MAX_ARCHIVE_BYTES);
+    }
+
     #[test]
     fn lock_file_is_validated() {
         let dir = tempfile::tempdir().unwrap();
@@ -1089,5 +1505,19 @@ mod tests {
         )
         .unwrap();
         assert!(ImageLock::load(&p).is_err());
+        for (url, ok) in [
+            ("https://example.com/x.tar", true),
+            ("http://127.0.0.1:8000/x.tar", true),
+            ("http://example.com/x.tar", false),
+            ("file:///C:/x.tar", false),
+        ] {
+            let image = LockedImage {
+                url: Some(url.into()),
+                ..locked()
+            };
+            let lock = serde_json::json!({"version": 1, "images": [image]});
+            std::fs::write(&p, lock.to_string()).unwrap();
+            assert_eq!(ImageLock::load(&p).is_ok(), ok, "{url}");
+        }
     }
 }

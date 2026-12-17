@@ -19,6 +19,14 @@ describe("explainWaiting", () => {
     expect(e.devices[2]!.reasons[0]!.text).toContain("warm");
   });
 
+  it("names the job environment a computer does not have, and how it gets it", () => {
+    const e = explainWaiting("no eligible device among 2: desk (job environment ncompute/worker-node:26 is not ready); tower (job environment ncompute/worker-pytorch:2.14.1-cpu is not ready)");
+    expect(e.devices.map((d) => d.reasons[0]!.text)).toEqual(["does not have the Node.js environment yet", "does not have the PyTorch environment yet"]);
+    expect(e.devices[0]!.reasons[0]!.fix).toContain("This PC → Engine");
+    // An older group host knows only the one for NVIDIA cards.
+    expect(explainReason("the verified PyTorch environment is not ready").text).toBe("does not have the PyTorch with CUDA environment yet");
+  });
+
   it("counts computers left out of the summary", () => {
     const e = explainWaiting("no eligible device among 5: a (offline); b (offline); c (offline); 2 more");
     expect(e.more).toBe(2);
@@ -36,6 +44,11 @@ describe("explainWaiting", () => {
     const e = explainWaiting("no eligible device among 1: desk (memory: requested 17179869184 B > schedulable 8589934592 B)");
     expect(e.devices[0]!.reasons[0]).toMatchObject({ who: "you", text: "has 8.0 GB of memory free, the job asks for 16.0 GB" });
     expect(e.headline).toMatch(/change to the job/);
+  });
+
+  it("shows enough digits when only a little is missing", () => {
+    expect(explainReason("gpu0 VRAM: requested 6442450944 B > schedulable 6439305216 B").text).toBe("has 5.997 GB of graphics memory free, the job asks for 6.000 GB");
+    expect(explainReason("cpu: requested 4000m > schedulable 3980m").text).toBe("has 3.98 free processor cores, the job asks for 4.00");
   });
 
   it("names only the cause when a computer shares nothing", () => {

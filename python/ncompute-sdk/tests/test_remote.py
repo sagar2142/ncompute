@@ -2,6 +2,7 @@
 
 import json
 import math
+import socket
 
 import pytest
 from fake_agent import TOKEN, FakeAgent
@@ -58,6 +59,19 @@ def test_runs_the_function_in_the_group_and_returns_its_value(agent):
     assert json.loads(spec["inline_files"]["args.json"]) == {"args": [100], "kwargs": {}}
     assert "import math" in spec["inline_files"]["main.py"]
     assert set(agent.auth) == {f"Bearer {TOKEN}"}
+
+
+def test_the_token_never_goes_to_a_proxy(agent, monkeypatch):
+    """With a proxy set for the web, requests to the app on this computer went there instead."""
+    with socket.create_server(("127.0.0.1", 0)) as proxy:
+        for name in ("http_proxy", "HTTP_PROXY", "all_proxy"):
+            monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.getsockname()[1]}")
+        for name in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        assert Agent(agent.endpoint, timeout=5).groups()[0]["id"] == "g1"
+        proxy.settimeout(0.2)
+        with pytest.raises(TimeoutError):
+            proxy.accept()
 
 
 def test_none_is_a_value_and_map_starts_one_job_each(agent):

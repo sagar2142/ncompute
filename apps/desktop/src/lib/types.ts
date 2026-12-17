@@ -264,6 +264,8 @@ export interface TelemetrySummary {
   cached_images?: string[];
   cpu_perf_factor?: number | null;
   sandbox_available?: boolean;
+  /** What its health allows (computers on 0.4 or newer). */
+  admission?: AdmissionPolicy | null;
   /** The computer's app can host a group, so it can be the backup host (ADR-0027). */
   can_host?: boolean;
 }
@@ -394,6 +396,11 @@ export interface JobSpec {
    * stopped. Members open it through their own computer's app, which forwards a local port.
    */
   service?: ServiceSpec | null;
+  /**
+   * Several computers on one training: it listens for helpers on this port of its sandbox.
+   * `helps`: this job is such a helper, of that training. It ends with it.
+   */
+  team?: { port: number; helps?: string | null } | null;
 }
 
 /** Pipelines: steps submitted together, each after the steps it names (by key). */
@@ -526,6 +533,60 @@ export interface GroupModels {
   /** Running, waiting to start, or failed to start within the last hour; newest first. */
   servers: ModelServer[];
   copies: ModelCopy[];
+  /** Models taught from members' examples, newest first. Absent: the group host is too old to keep them. */
+  taught?: TaughtModel[];
+}
+
+/** A model taught from examples, or being taught: what it learned is the object `adapter` of its job. */
+export interface TaughtModel {
+  name: string;
+  base: string;
+  job: string;
+  state: JobState;
+  progress: JobProgress | null;
+  waiting_reason: string | null;
+  error: string | null;
+  download: ModelServer["download"];
+  taught_by: string;
+  mine: boolean;
+  can_remove: boolean;
+  device_name: string | null;
+  /** The other computers that work on it now. Absent: the group host is too old to share a training. */
+  helpers?: string[];
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  size_bytes: number | null;
+  computers: string[];
+  in_use: boolean;
+  result: TeachReport | null;
+}
+
+/** What the training reports when it is done (_finetune_model.py). */
+export interface TeachReport {
+  base: string;
+  revision: string | null;
+  examples: number;
+  kept_aside: number;
+  left_out: number;
+  cut: number;
+  passes: number;
+  steps: number;
+  kept_step: number;
+  check_before: number | null;
+  check_after: number | null;
+  /** The share of the words of the examples kept aside that it says itself, and how many it answers word for word. */
+  right_before: number | null;
+  right_after: number | null;
+  exact: number | null;
+  seconds: number;
+  tokens_per_second: number;
+  bits: number;
+  /** The other computers that worked on it, and the share of the work each did. */
+  helpers?: Record<string, number>;
+  /** PyTorch made programs for this model and card first (torch.compile). */
+  built?: boolean;
+  answers: { ask: string; wanted: string | null; before: string; after: string }[];
 }
 
 export interface ModelServer {
@@ -824,7 +885,7 @@ export type ImageState =
   | { state: "loading" }
   | { state: "failed"; detail: string };
 
-export type ImageView = { reference: string; gpu: boolean; size: number } & ImageState;
+export type ImageView = { reference: string; gpu: boolean; size: number; /** It is on the release page. */ download: boolean } & ImageState;
 
 export interface EngineView {
   kind: "ncompute" | "docker";

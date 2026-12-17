@@ -41,7 +41,7 @@ for (let i = 0; (await A.get("/v1/telemetry/latest")).health.overall !== "HEALTH
 
 const trainSpec = (name, extra = {}) =>
   spec(name, script, {
-    image: "ncompute/worker-pytorch:2.5-cpu",
+    image: "ncompute/worker-pytorch:2.14.1-cpu",
     env: { TRAIN_STEP_SLEEP_S: "0.25" },
     resources: { cpu_millicores: 1000, memory_bytes: 1024 * 2 ** 20, storage_bytes: 0, gpu: null },
     // REPLICAS=1 makes the destination pull the checkpoint (exercises the measured-link cost).

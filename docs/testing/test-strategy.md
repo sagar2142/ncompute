@@ -9,7 +9,7 @@
 | Component | one crate against real IO: CAS on a temp dir, QUIC between two endpoints on loopback, sandbox runner against Docker | `crates/*/tests` | QUIC + CAS yes; Docker on Linux runners |
 | Service integration | control plane with a real Postgres; agent with a real SQLite | `services/*/tests` | yes (Postgres service container) |
 | Engine (Windows) | the Ncompute engine end to end: install into WSL, start, mutual TLS, load an image, hardened job (no drives, no network, uid 65534), CUDA through CDI, remove | `crates/nc-engine` `engine_end_to_end` (`--ignored`, needs WSL 2 and the engine bundle) | no (Windows + WSL only); run before releases |
-| System (multi-agent) | control plane + 2 agents on one host with distinct data dirs and ports; job submit → run → checkpoint → migrate → complete | `tests/e2e` (`scripts/e2e-up.*`, `tests/e2e/run-all.mjs`) | nightly (`.github/workflows/nightly-e2e.yml`, Linux runner) |
+| System (multi-agent) | control plane + 2 agents on one host with distinct data dirs and ports; job submit → run → checkpoint → migrate → complete | `tests/e2e` (`scripts/e2e-up.*`, `tests/e2e/run-all.mjs`) | on demand (`.github/workflows/nightly-e2e.yml`, Linux runner); on a PC `scripts/check.ps1 -System` |
 | Real-device | two machines on separate networks (Device A: Windows + RTX 3050; Device B: Windows laptop, no GPU) | runbook `docs/runbooks/two-device-test.md` | manual, results recorded |
 
 ## Fault injection (system level)

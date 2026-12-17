@@ -140,6 +140,9 @@ pub struct TelemetrySummary {
     pub job_workspaces: bool,
     #[serde(default)]
     pub dataset_streaming: bool,
+    /// This agent connects a helper job to the training it helps (ADR-0037).
+    #[serde(default)]
+    pub teams: bool,
     /// Device-local UTC offset, for evaluating the owner's availability windows.
     #[serde(default)]
     pub utc_offset_minutes: i32,
@@ -449,6 +452,46 @@ pub struct GroupModels {
     pub servers: Vec<ModelServer>,
     /// Downloaded models the group keeps.
     pub copies: Vec<ModelCopy>,
+    /// Models taught from members' examples, and those being taught; newest first. Absent
+    /// from a group host that does not know them (it would not keep them either).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taught: Option<Vec<TaughtModel>>,
+}
+
+/// A model taught from examples (`ncompute teach`, the app's Train page): what it learned is
+/// the object `adapter` of its job, used together with the model it started from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaughtModel {
+    pub name: String,
+    /// The model it started from, like `Qwen/Qwen2.5-0.5B-Instruct`.
+    pub base: String,
+    /// The job that teaches it (or did).
+    pub job: JobId,
+    pub state: JobState,
+    pub progress: Option<JobProgress>,
+    pub waiting_reason: Option<String>,
+    pub error: Option<String>,
+    /// The job that downloads the model it starts from (or did).
+    pub download: Option<ModelDownload>,
+    /// Display name of the member who teaches it.
+    pub taught_by: String,
+    pub mine: bool,
+    pub can_remove: bool,
+    pub device_name: Option<String>,
+    /// Names of the computers whose helper jobs work on it now.
+    #[serde(default)]
+    pub helpers: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    /// What it learned, once it is done.
+    pub size_bytes: Option<u64>,
+    /// Names of the computers that hold it.
+    pub computers: Vec<String>,
+    /// A running model uses it.
+    pub in_use: bool,
+    /// The job's report: examples, steps, scores, answers before and after.
+    pub result: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -795,6 +838,14 @@ pub struct ServiceAccess {
     /// The job's port and who it is shared with, when allowed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+}
+
+/// The training a helper job helps, and the computer it runs on now (asked by the device that runs
+/// the helper). No `holder`: it does not run at the moment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamView {
+    pub helps: JobId,
+    pub holder: Option<DeviceId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

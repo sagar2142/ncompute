@@ -5,7 +5,40 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-18
+
+The update key was replaced (nobody outside the group used the app yet). **Computers with an earlier
+version or a preview install 0.6.0 by hand once**; they refuse it as an update. After that, updates
+come by themselves again.
+
 ### Added
+- **Teach a model** (**AI → Train**, or `ncompute teach faq.csv --name "Shop helper"`): start from a
+  ready chat model, give it questions with the answers you want, and it practises with them on one of
+  the group's computers (fine-tuning, LoRA). Write the examples in the app or choose files (CSV, JSONL,
+  JSON, or text with `Q:` and `A:`). On a graphics card with 4 GB a list of 40 takes about a minute
+  with the smallest model. The page shows how far it is, answers from before and after, and how much
+  better it answers questions it never practised. Then **Chat** starts it. What a model learned is
+  small and kept until someone removes it, with a copy on a second computer. It answers on the card it
+  was taught on, also where the whole model has no room (then held in 4 bits, and slower). The group
+  host must be on this version (ADR-0036).
+- **Teach on several computers at once**: choose **Several at once** next to **Computers**, or
+  `ncompute teach ... --computers 2`. Every computer does a part of each step, as large as it is
+  fast. **Add a computer** (or `ncompute assist JOB`) does it for a training that already runs. A
+  helper may be closed at any time; the training goes on without it, and when the training's own
+  computer is closed, it goes on from its checkpoint on another one. What is sent is small enough
+  for Wi-Fi. It saves time with long examples or a larger model; with short questions and the
+  smallest model one computer is about as fast (ADR-0037).
+- `torch.compile` works in jobs with the PyTorch image for NVIDIA cards: PyTorch builds programs for
+  this model and this card. **Teach a model** uses it by itself when the training takes longer than
+  some minutes. Needs the new image.
+- The starter script for **PyTorch on a GPU** computes in half precision (`torch.autocast`) and records
+  its loss.
+- **Home** shows what the group's computers share together right now (processor cores, memory and
+  graphics cards, and how much of it no job uses), and under it what each computer shares, or why
+  it shares nothing. **Computers** and **Groups & invites** say the same.
+- On battery, the sharing switch is off when your settings share only while plugged in. Pressing it
+  says why and offers **Share on battery**. Before, it said "Sharing is on" next to "Throttling"
+  while the group got nothing.
 - A computer stays awake while it runs a job for the group. Windows counts only the owner's
   keyboard and mouse, so a laptop left alone used to go to sleep in the middle of a long job.
   **This PC → Sharing → Stay awake while sharing** (off by default) keeps it awake between jobs
@@ -123,6 +156,10 @@ versioning: SemVer (pre-1.0, minor bumps may break).
   at over 3,000 MB/s (before: 8 MB/s when memory-mapped, as models are).
 - The example for training one model on several computers now trains 200 steps on each computer per
   round and averages the models, instead of one step per round. It learns much more per round.
+- PyTorch jobs on a processor run on PyTorch 2.14.1 (before: 2.5.1), like those on a graphics card:
+  environment `ncompute/worker-pytorch:2.14.1-cpu`.
+- A job is given only to a computer that has its job environment. Until one has it, the job says
+  which environment is missing and what to do about it.
 - A model's download shows its progress inside large files too. Before, the bar stayed at 0% until
   a whole file was there.
 - Storing and copying out job files, results and checkpoints uses several processor cores: 3,000
@@ -145,8 +182,18 @@ versioning: SemVer (pre-1.0, minor bumps may break).
   a download is cut short on a slow or unreliable connection, instead of failing the jobs that
   wait for them. A package or version that does not exist still fails at once. Fetching npm for
   a Node.js install also tries again.
+- The installer and the uninstaller show Ncompute's logo. Before, the uninstaller showed the
+  picture of the tool it is built with.
+- Task Manager and the Windows firewall call the programs behind the app "Ncompute background
+  service" and "Ncompute group host", with Ncompute's icon. Before, they were `nc-agent.exe` and
+  `nc-control-plane.exe`.
+- A computer on battery that shares only while plugged in is marked **On battery** in the group
+  instead of "Throttling". Messages about a computer's condition say in plain words what happened.
 
 ### Fixed
+- `ncompute model` and the VS Code extension looked for the group's copy of a model among its last 100
+  jobs only. In a busy group they downloaded it again, 3 GB for a model of 1.5 billion numbers. They now
+  ask the group host for its copies, as the app does.
 - Two computers with the same name in a group: `ncompute run --on`, `@ncompute.remote(computers=...)`
   and the VS Code extension now list both ids, and which one is online, so that one can be chosen.
 - A graphics card in trouble no longer keeps processor jobs away from its computer. The scheduler
@@ -207,8 +254,83 @@ versioning: SemVer (pre-1.0, minor bumps may break).
   not allow (read-only root, no C compiler). Most chat models use one in every reply. The runtime
   now uses PyTorch's built-in kernels for them (`TORCH_DISABLE_NATIVE_JIT=1`); the fix comes with
   the rebuilt runtime image.
+- A job that asked for every core a computer shares could wait forever: the few percent of the
+  processor that Windows itself always uses counted against it ("requested 2000m > schedulable
+  1940m"). Background work of up to a tenth of the processor (at most one core) no longer does.
+- A job that ended while its computer was just reporting to the group host lost the last seconds of its
+  charts and log.
+- When the group host was away for a moment (an update, its computer asleep), the log lines and
+  metrics a job sent just then were lost. They are sent again once it is back. Of a burst of more
+  than 100 log lines, the newest are now shown, not the oldest.
+- A pipeline with steps like `a-b` and `a_b` gave one of them the other's result in `$NC_AFTER_A_B`.
+  It is now refused with the reason.
+- A group whose computers all run the installed app could not get the PyTorch and Node.js
+  environments, so JavaScript jobs, PyTorch and the AI chat did not start there: the installer
+  carries Python only, and the others came only from a computer that already had them. **This PC →
+  Engine** now has a **Download** button for an environment that no computer of the group has. It
+  gets it from the Ncompute release page, goes on after a broken connection and checks it before
+  use. **Import from a file** takes every environment now, not only PyTorch for NVIDIA cards.
+- `ncompute model` with a private model, or one whose licence must be accepted first, asked for a
+  token that could not be given. It now says that such models cannot be shared.
+- **Save changes** on the **Sharing** page could undo what you had changed with the sharing switch
+  at the top, or when a model asked for permission, while the page was open.
+- Every computer said "agent v0.1.0", whatever version of Ncompute it had. It is the app's version
+  now, so a group can see which computers are out of date.
+- The app showed an old logo while it started and during the first setup.
+- A model download waits up to ten minutes for a server that is out of order and then continues where
+  it stopped, and says why when it gives up. Before, it gave up after about a minute and started the
+  whole model over, then failed.
+- A laptop left alone went to sleep in the second its last job ended, so the next job or the next step
+  found it gone. A plugged-in computer now stays awake for ten minutes after a job.
+- A job that ran out of memory on the only computer it may use waited for ever, as "no eligible device".
+  It now ends and says "out of memory".
+- A waiting job names the computers it may use first, not others that were never meant for it.
+- A waiting job that lacks only a little says how much: "has 5.997 GB of graphics memory free, the job asks
+  for 6.000 GB", not 6.0 and 6.0. `ncompute` says it in GiB and cores too, instead of bytes.
+  `ncompute show` also says why the last try ended.
+- The first setup said that nothing runs on battery. It does when you allow it.
+- The group host says what to do when MongoDB Atlas refuses its copy of the accounts because this
+  computer's internet address is not on the access list.
+- `scripts\release.ps1` stops when this PC's update key is not the one installed apps accept.
+  Before, it would have published a release that every installed app refuses.
+- Job environments that an update replaces are removed from Ncompute's engine. Before, every old
+  build stayed on the disk, the PyTorch one with several GB. With Docker Desktop nothing is removed.
 
 ### Security
+- Passwords, tokens and keys in a job's settings (`HF_TOKEN`, `DB_PASSWORD`, an address with a
+  password in it) are shown only to the person who started the job. Every member of the group,
+  viewers included, could read them, and with them a notebook's token. Others now see "(hidden)";
+  they cannot get the values by running or scheduling that job themselves either. Values under a
+  name that does not say so are still visible to the group. Needs the new version on the group host.
+- Websites can no longer use a shared model through the address a member opened for their own
+  programs: the model's server answers only to this computer's own names (`127.0.0.1`,
+  `localhost`) and refuses requests that come from a website's page.
+- The Python SDK and the `ncompute` command talk to the app on this computer directly. With a proxy
+  set for the web, their requests, with the app's access token, went to the proxy.
+- A computer that runs another member's service "for me only" could open that service from its own
+  app. It now needs the same permission as any other computer.
+- PyTorch 2.5.1 in the environment for processors could run code hidden in a model file, even when
+  it was loaded with `weights_only=True` (CVE-2025-32434). It stayed inside the job's sandbox. The
+  environment now has PyTorch 2.14.1.
+- A job environment under Ncompute's name that a computer did not have was looked up on Docker Hub,
+  where that name is not ours: whoever publishes a program under it there would have decided what
+  runs. It would have run inside the job's sandbox. These environments now come only with the
+  app, from the group or from the release page.
+- Shared and taught models run on transformers 5.27.1 (before: 4.57.6). In the old version a model's
+  settings file could run code (CVE-2026-4372), and it had further known holes. It stayed inside the
+  job's sandbox, which has no network. A model's own program files are no longer downloaded either.
+- A computer of the group could answer a request for a job environment with any amount of data and
+  fill the disk of the one that asked: it was checked only once all of it had arrived. At most twice
+  the size of the environment is accepted now, and from no computer more than its list says. An
+  archive with an impossible size in it, which kept the app's background service busy for ever, is
+  refused.
+- `vite` 8.4.4 (from 6.4.5) in the app's test tools: a website open on a developer's computer could
+  run code through its development server (GHSA-p4f5-76q4-ffq7). It is not part of the app.
+- The installed programs no longer contain the Windows user name of the computer they were built on.
+- Viewers can no longer have the group's computers store copies of shared objects.
+- One computer can keep at most 48 connections to the services on another, so it cannot use up
+  the streams that file transfers between them need.
+- `minimatch` 11.0.13, used only to package the VS Code extension (2 moderate alerts).
 - `serde_with` 3.21 (from 3.17), used by the Docker client, MongoDB driver and Tauri: a map
   entry with no values could crash serialization (GHSA, moderate). The workspace now states the
   Rust version it already needs (1.88).

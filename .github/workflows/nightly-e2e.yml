@@ -1,11 +1,14 @@
 name: nightly-e2e
 
 # System tests (tests/e2e): a real control plane, two agents on one runner, real Docker
-# sandboxes and PyTorch workloads. Too slow for every push; runs nightly and on demand.
+# sandboxes and PyTorch workloads. Over an hour each time: every night, it used up the minutes GitHub
+# gives a private repository, and then the checks of a push do not start either. So only on demand
+# (Actions > nightly-e2e > Run workflow). On a PC: scripts/check.ps1 -System.
 on:
-  schedule:
-    - cron: "30 2 * * *"
   workflow_dispatch: {}
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -42,7 +45,7 @@ jobs:
       - name: Sandbox images
         run: |
           docker build -f deploy/docker/worker-python/Dockerfile  -t ncompute/worker-python:3.12-cpu .
-          docker build -f deploy/docker/worker-pytorch/Dockerfile -t ncompute/worker-pytorch:2.5-cpu .
+          docker build -f deploy/docker/worker-pytorch/Dockerfile -t ncompute/worker-pytorch:2.14.1-cpu .
           docker build -f deploy/docker/egress-proxy/Dockerfile   -t ncompute/egress-proxy:1 .
           docker build -f deploy/docker/worker-node/Dockerfile    -t ncompute/worker-node:26 .
       - name: Environment (control plane + agents A and B)

@@ -1019,7 +1019,7 @@ pub(crate) async fn retention_sweep(s: &AppState) -> Result<u64, AppError> {
     // morning without downloading it again.
     let o = sqlx::query(
         "DELETE FROM objects o USING (
-             SELECT x.id, p.room_id, p.state, p.finished_at,
+             SELECT x.id, p.room_id, p.name, p.state, p.finished_at,
                     CASE WHEN x.name = $5 AND starts_with(p.name, $3) THEN make_interval(days => $4)
                          ELSE make_interval(secs => $1) END AS linger
              FROM objects x JOIN jobs p ON p.id = x.scope_job
@@ -1031,6 +1031,8 @@ pub(crate) async fn retention_sweep(s: &AppState) -> Result<u64, AppError> {
                                 OR k.finished_at > now() - j.linger))
            AND NOT EXISTS (SELECT 1 FROM environments e WHERE e.install_job = o.scope_job
                            AND e.last_used_at > now() - make_interval(days => $2))
+           -- What a model was taught is kept until a member removes it (crate::models::remove).
+           AND NOT (o.name = $7 AND j.state = 'SUCCEEDED' AND starts_with(j.name, $6))
            AND NOT (o.name = 'training-state' AND EXISTS (
                SELECT 1 FROM automations a WHERE a.room_id=j.room_id AND a.training IS NOT NULL
                  AND (o.scope_job = a.jobs[a.step+1] OR (a.status <> 'succeeded' AND o.scope_job = a.jobs[a.step]))
@@ -1041,6 +1043,8 @@ pub(crate) async fn retention_sweep(s: &AppState) -> Result<u64, AppError> {
     .bind(crate::models::DOWNLOAD)
     .bind(crate::models::KEEP_UNUSED_DAYS as i32)
     .bind(crate::models::OBJECT)
+    .bind(crate::models::TEACH)
+    .bind(crate::models::TAUGHT)
     .execute(&s.pool)
     .await?
     .rows_affected();

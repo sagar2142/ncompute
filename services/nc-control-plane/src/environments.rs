@@ -352,6 +352,7 @@ pub fn install_spec(
         installs: Some(p.kind),
         after: vec![],
         service: None,
+        team: None,
     };
     spec.validate()?;
     Ok(spec)

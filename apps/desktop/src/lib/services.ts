@@ -2,13 +2,14 @@
 // a web app). The launchers are the Python SDK's, sent with the job as its main.py, so the
 // app and `ncompute notebook` / `ncompute model` start the same thing.
 import fetchModel from "../../../../python/ncompute-sdk/src/ncompute/_fetch_model.py?raw";
+import lora from "../../../../python/ncompute-sdk/src/ncompute/_lora.py?raw";
 import serveModel from "../../../../python/ncompute-sdk/src/ncompute/_serve_model.py?raw";
 import serveNotebook from "../../../../python/ncompute-sdk/src/ncompute/_serve_notebook.py?raw";
 import { CUDA_IMAGE, PYTHON_IMAGE, PYTORCH_CPU_IMAGE } from "./jobRuntimes";
-import type { JobSpec, JobView, PipelineRequest, ServiceShare } from "./types";
+import type { JobSpec, JobView, ModelCopy, PipelineRequest, ServiceShare, TaughtModel } from "./types";
 
 export const NOTEBOOK_PACKAGES = "jupyterlab==4.6.7";
-export const MODEL_PACKAGES = "transformers==4.57.6";
+export const MODEL_PACKAGES = "transformers==5.27.1";
 export const NOTEBOOK_PORT = 8888;
 export const MODEL_PORT = 8000;
 export const DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct";
@@ -58,10 +59,10 @@ function randomToken(): string {
 
 interface Where { placement: JobSpec["placement"] }
 
-function serviceSpec(o: {
+export function serviceSpec(o: {
   name: string; image: string; program: string; args: string[]; port: number; share: ServiceShare;
   cpu: number; memoryGiB: number; gpuMiB: number | null; where: Where; env?: Record<string, string>;
-  packages: string[]; objects?: { scope: string; name: string }[]; outputs: boolean;
+  packages: string[]; objects?: { scope: string; name: string }[]; outputs: boolean; modules?: Record<string, string>;
 }): JobSpec {
   return {
     name: o.name,
@@ -82,7 +83,7 @@ function serviceSpec(o: {
     max_retries: 2,
     network: false,
     partitions: null,
-    inline_files: { "main.py": o.program },
+    inline_files: { "main.py": o.program, ...o.modules },
     objects: o.objects ?? [],
     collect_outputs: o.outputs,
     service: { port: o.port, share: o.share },
@@ -109,25 +110,40 @@ export interface ModelOptions {
   memoryGiB: number;
   share: ServiceShare;
   where: Where;
+  /** A taught model on a card without room for all of it: held in 4 bits. */
+  small?: boolean;
 }
 
-/** The job that serves a model (with `objects` empty, good for an estimate). */
+/** A model someone taught: its name, the job that taught it, and the version of the model it started from. */
+export interface Taught { name: string; job: string; revision: string | null }
+export const taughtOf = (t: TaughtModel): Taught => ({ name: t.name, job: t.job, revision: t.result?.revision ?? null });
+
+/** The group's copy of a model; for a taught one, of the version it started from (others do not fit it). */
+export const copyOf = (copies: ModelCopy[], model: string, revision?: string | null) =>
+  copies.find((c) => c.model === model && (!revision || !c.revision || c.revision === revision));
+
+/** The job that serves a model (with `objects` empty, good for an estimate), or a taught one. */
 export function serveSpec(model: string, o: ModelOptions,
-  objects: { scope: string; name: string }[]): JobSpec {
+  objects: { scope: string; name: string }[], taught?: Taught): JobSpec {
+  const name = taught?.name ?? model;
   return serviceSpec({
-    name: `Model: ${model}`, image: o.vramMiB != null ? CUDA_IMAGE : PYTORCH_CPU_IMAGE, program: serveModel,
-    args: ["--model", "/nc/in/objects/model", "--name", model, "--port", String(MODEL_PORT),
-      "--threads", String(Math.max(1, Math.floor(o.cpu)))],
+    name: `Model: ${name}`, image: o.vramMiB != null ? CUDA_IMAGE : PYTORCH_CPU_IMAGE, program: serveModel,
+    args: ["--model", "/nc/in/objects/model", "--name", name, "--port", String(MODEL_PORT),
+      "--threads", String(Math.max(1, Math.floor(o.cpu))), ...(taught ? ["--adapter", "/nc/in/objects/adapter", ...(o.small ? ["--bits", "4"] : [])] : [])],
+    ...(taught && { modules: LORA }),
     port: MODEL_PORT, share: o.share, cpu: o.cpu, memoryGiB: o.memoryGiB, gpuMiB: o.vramMiB, where: o.where,
-    packages: [MODEL_PACKAGES], objects, outputs: false,
+    packages: [MODEL_PACKAGES], objects: taught ? [...objects, { scope: taught.job, name: "adapter" }] : objects, outputs: false,
   });
 }
 
+/** What the jobs that teach a model, or serve a taught one, need next to their main.py. */
+export const LORA = { "_lora.py": lora };
+
 /** The job that downloads a model for the group; it needs a computer that allows network access. */
-export function downloadSpec(model: string): JobSpec {
+export function downloadSpec(model: string, revision?: string | null): JobSpec {
   const spec: JobSpec = {
     ...serviceSpec({
-      name: `Model download: ${model}`, image: PYTHON_IMAGE, program: fetchModel, args: [model], port: MODEL_PORT,
+      name: `Model download: ${model}`, image: PYTHON_IMAGE, program: fetchModel, args: revision ? [model, revision] : [model], port: MODEL_PORT,
       share: "me", cpu: 1, memoryGiB: 0.5, gpuMiB: null,
       where: { placement: { prefer_device: null, avoid_devices: [], pin_device: null } }, packages: [], outputs: false,
     }),
@@ -143,15 +159,15 @@ export function downloadSpec(model: string): JobSpec {
  * A shared model: downloaded once by a computer that allows network access (published as the
  * object `model`), then served. With an earlier download of the group, only the server.
  */
-export function modelRequest(model: string, o: ModelOptions, earlier: string | null): { job: JobSpec } | { pipeline: PipelineRequest } {
-  if (earlier) return { job: serveSpec(model, o, [{ scope: earlier, name: "model" }]) };
+export function modelRequest(model: string, o: ModelOptions, earlier: string | null, taught?: Taught): { job: JobSpec } | { pipeline: PipelineRequest } {
+  if (earlier) return { job: serveSpec(model, o, [{ scope: earlier, name: "model" }], taught) };
   return {
     pipeline: {
-      name: `model ${model}`.slice(0, 120),
+      name: `model ${taught?.name ?? model}`.slice(0, 80),
       request_id: crypto.randomUUID(),
       steps: [
-        { key: "download", spec: downloadSpec(model), after: [], objects: [] },
-        { key: "serve", spec: serveSpec(model, o, []), after: [], objects: [{ step: "download", name: "model" }] },
+        { key: "download", spec: downloadSpec(model, taught?.revision), after: [], objects: [] },
+        { key: "serve", spec: serveSpec(model, o, [], taught), after: [], objects: [{ step: "download", name: "model" }] },
       ],
     },
   };

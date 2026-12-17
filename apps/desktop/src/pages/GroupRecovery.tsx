@@ -3,7 +3,8 @@ import { Icon } from "../components/icons";
 import { Button, Card, cx, Field, inputClass, Modal, Notice } from "../components/ui";
 import { api } from "../lib/api";
 import { backupCandidates } from "../lib/backupHost";
-import { ago } from "../lib/format";
+import { ago, capital } from "../lib/format";
+import { sharesLine } from "../lib/groupPower";
 import { base64, saveJobFile } from "../lib/jobWorkspace";
 import { useAgent, usePoll } from "../lib/store";
 import type { RoomView } from "../lib/types";
@@ -37,7 +38,7 @@ export function GroupHealth({ rooms, onEngine }: { rooms: RoomView[]; onEngine: 
         <span>{device.name}</span>
         <span className="text-ink-2">{!device.summary?.sandbox_available ? "Engine unavailable" :
           device.health === "CRITICAL" ? "Paused for hardware safety" :
-          (device.capacity?.cpu_millicores.contributed ?? 0) > 0 ? "CPU sharing enabled" : "CPU sharing paused"}</span>
+          capital(sharesLine(device))}</span>
       </p>)}
     </div>}
   </Card>;
