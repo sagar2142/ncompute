@@ -185,9 +185,10 @@ subscription before granting access. The desktop account card only displays acco
 ## The website
 
 The website is the `site` folder, online at https://ncompute.pages.dev (Cloudflare Pages, project
-`ncompute`, in the owner's Cloudflare account). Its Download buttons always lead to the newest
-release on GitHub, but the line under them names the version: after a release, change
-"Version 0.6.0" in `site/index.html` and upload with:
+`ncompute`, in the owner's Cloudflare account). Its Download buttons download the installer of the
+version named on the page straight from GitHub. After a release, change "Version 0.6.0" and the
+installer's size ("227 MB") in `site/index.html` and upload with the line below: it points the
+buttons at the new installer, and stops if that release is not published yet.
 
 ```powershell
 .\scripts\deploy-site.ps1

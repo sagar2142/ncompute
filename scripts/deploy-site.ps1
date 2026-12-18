@@ -33,6 +33,12 @@ function Get-ProjectLine {
 python "$PSScriptRoot\site-data.py"
 if ($LASTEXITCODE -ne 0) { throw "Could not rebuild the site's structured data" }
 
+# The Download buttons link straight to the installer of the version on the page: it must exist.
+$installer = [regex]::Match((Get-Content "$site\index.html" -Raw), 'https://github\.com/[^"]+_x64-setup\.exe').Value
+try { Invoke-WebRequest $installer -Method Head -UseBasicParsing -TimeoutSec 30 | Out-Null }
+catch { throw "The Download buttons point to $installer, which is not there. Publish that release first." }
+Write-Host "Download buttons: $installer"
+
 # Only website files: a stray file here would be public.
 $allowed = '\.(html|css|js|svg|png|jpe?g|webp|ico|txt|xml|mp4|webm|m3u8|m4s)$|^_headers$|^_redirects$'
 $odd = Get-ChildItem $site -Recurse -File | Where-Object { $_.Name -notmatch $allowed }

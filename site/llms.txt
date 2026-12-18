@@ -28,6 +28,6 @@ Sharing is off until the owner turns it on. Jobs run in a locked engine (WSL 2) 
 ## Links
 
 - [Website](https://ncompute.pages.dev/)
-- [Download for Windows](https://github.com/sagar2142/ncompute-releases/releases/latest)
+- [Download for Windows](https://github.com/sagar2142/ncompute-releases/releases/download/v0.6.0/Ncompute_0.6.0_x64-setup.exe)
 - [All versions](https://github.com/sagar2142/ncompute-releases/releases)
 - [One-minute video](https://ncompute.pages.dev/video/ncompute-in-one-minute.mp4)
