@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Ncompute</title>
+  <defs>
+    <linearGradient id="nc-tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2b7c5b"/>
+      <stop offset="1" stop-color="#133c2d"/>
+    </linearGradient>
+    <mask id="nc-holes" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect width="1024" height="1024" fill="#fff"/>
+      <circle cx="316" cy="708" r="38" fill="#000"/>
+      <circle cx="316" cy="316" r="38" fill="#000"/>
+      <circle cx="708" cy="708" r="38" fill="#000"/>
+    </mask>
+  </defs>
+  <rect width="1024" height="1024" rx="232" fill="url(#nc-tile)"/>
+  <g mask="url(#nc-holes)" fill="#fff">
+    <path d="M316 708V316L708 708V316" fill="none" stroke="#fff" stroke-width="84" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="316" cy="708" r="96"/>
+    <circle cx="316" cy="316" r="96"/>
+    <circle cx="708" cy="708" r="96"/>
+  </g>
+  <circle cx="708" cy="316" r="96" fill="#e5aa50"/>
+</svg>

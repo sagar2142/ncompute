@@ -181,3 +181,16 @@ the user's group. Pass `-AccountServer` in later releases to keep the option ena
 Deploy the account service and provision accounts before enabling the option for users. When
 adding a paid hosted operation, have the server validate the account session and look up the
 subscription before granting access. The desktop account card only displays account status.
+
+## The website
+
+The website is the `site` folder, online at https://ncompute.pages.dev (Cloudflare Pages, project
+`ncompute`, in the owner's Cloudflare account). Its Download buttons always lead to the newest
+release on GitHub, but the line under them names the version: after a release, change
+"Version 0.6.0" in `site/index.html` and upload with:
+
+```powershell
+.\scripts\deploy-site.ps1
+```
+
+The first time on a PC, the script asks the owner to allow it in the browser with a short code.

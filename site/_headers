@@ -1,0 +1,9 @@
+# Cloudflare Pages sends these with every file of the website.
+# The page runs only its own script file (site.js), plays its own video and loads nothing from
+# other sites: keep it that way, or widen Content-Security-Policy on purpose.
+/*
+  Content-Security-Policy: default-src 'none'; script-src 'self'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), interest-cohort=()
+  X-Frame-Options: DENY
