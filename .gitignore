@@ -63,3 +63,6 @@ apps/desktop/src-tauri/resources/
 *.vsix
 # Copied from the repository root when packaging
 apps/vscode/LICENSE
+
+# Cloudflare upload tool (scripts/deploy-site.ps1)
+.wrangler/
