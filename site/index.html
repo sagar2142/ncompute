@@ -3,26 +3,193 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Ncompute</title>
-<meta name="claude:search" content="Product website for Ncompute, a Windows app that joins your own computers and your friends' into a private group to chat with AI models, teach a model your own answers and run heavy jobs. Deep green page with real screenshots of the app, a one-minute video, a download button and plain answers to common questions.">
-<meta name="description" content="Ncompute joins the Windows PCs you and your friends already own into a private group. Chat with AI models, teach one your own answers, and run Python or PyTorch on whichever computer has room.">
-<meta property="og:title" content="Ncompute: your computers, working together">
-<meta property="og:description" content="Chat with AI, teach a model your own answers and run heavy jobs on the computers you already own. Windows, early version.">
+<title>Ncompute: run AI and PyTorch on the PCs you already own</title>
+<meta name="claude:search" content="Product website for Ncompute, a Windows app that joins your own computers and your friends' into a private group to chat with AI models, fine-tune them, train PyTorch and run heavy jobs. Black page with real screenshots of the app, a one-minute video, a download button and plain answers to common questions.">
+<meta name="description" content="Join your Windows PCs into a private group. Chat with open AI models, fine-tune them with LoRA, and run PyTorch on whichever computer has a free GPU.">
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
+<meta property="og:site_name" content="Ncompute">
+<meta property="og:title" content="Ncompute: run AI and PyTorch on the PCs you already own">
+<meta property="og:description" content="Chat with open AI models, fine-tune them with LoRA and train PyTorch on the graphics cards you and your friends already own. Windows, early version.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://ncompute.pages.dev/">
 <meta property="og:image" content="https://ncompute.pages.dev/img/teach.png">
 <meta property="og:image:alt" content="The Ncompute app showing a model's answers before and after it was taught">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="canonical" href="https://ncompute.pages.dev/">
+<meta name="theme-color" content="#000000">
 <link rel="icon" href="img/icon.svg" type="image/svg+xml">
+<link rel="icon" href="img/icon-256.png" sizes="256x256" type="image/png">
+<link rel="apple-touch-icon" href="img/icon-256.png">
+<script type="application/ld+json">
+{
+ "@context": "https://schema.org",
+ "@graph": [
+  {
+   "@type": "WebSite",
+   "@id": "https://ncompute.pages.dev/#website",
+   "url": "https://ncompute.pages.dev/",
+   "name": "Ncompute",
+   "inLanguage": "en",
+   "publisher": {
+    "@id": "https://ncompute.pages.dev/#org"
+   }
+  },
+  {
+   "@type": "Organization",
+   "@id": "https://ncompute.pages.dev/#org",
+   "name": "Ncompute",
+   "url": "https://ncompute.pages.dev/",
+   "logo": "https://ncompute.pages.dev/img/icon-256.png"
+  },
+  {
+   "@type": "SoftwareApplication",
+   "@id": "https://ncompute.pages.dev/#app",
+   "name": "Ncompute",
+   "url": "https://ncompute.pages.dev/",
+   "description": "A Windows app that joins the computers you and your friends already own into one private group, to chat with open AI models, fine-tune them with LoRA, and run Python and PyTorch jobs on whichever computer has a free processor or graphics card.",
+   "applicationCategory": "DeveloperApplication",
+   "applicationSubCategory": "Distributed computing for AI and machine learning",
+   "operatingSystem": "Windows 10, Windows 11 (64-bit)",
+   "softwareVersion": "0.6.0",
+   "downloadUrl": "https://github.com/sagar2142/ncompute-releases/releases/latest",
+   "installUrl": "https://github.com/sagar2142/ncompute-releases/releases/latest",
+   "publisher": {
+    "@id": "https://ncompute.pages.dev/#org"
+   },
+   "image": "https://ncompute.pages.dev/img/teach.png",
+   "screenshot": [
+    "https://ncompute.pages.dev/img/teach.png",
+    "https://ncompute.pages.dev/img/chat.png",
+    "https://ncompute.pages.dev/img/limits.png"
+   ],
+   "featureList": [
+    "Chat with Hugging Face models such as Qwen2.5 and SmolLM2 on a computer of your group",
+    "OpenAI-compatible API for your own programs",
+    "Fine-tuning with LoRA from CSV, JSON or text, with 4-bit loading on small graphics cards",
+    "PyTorch 2.14 and CUDA 13 training on NVIDIA graphics cards of the group",
+    "One PyTorch model trained on 2 to 8 computers in rounds",
+    "Hyperparameter sweeps with charts and early stopping",
+    "Batch inference over files and CSV rows",
+    "JupyterLab notebooks on a group computer",
+    "Jobs in a locked sandbox with no access to the owner's files",
+    "Per-computer limits for cores, memory and graphics card, game mode and a stop button"
+   ]
+  },
+  {
+   "@type": "VideoObject",
+   "@id": "https://ncompute.pages.dev/#video",
+   "name": "Ncompute in one minute",
+   "description": "Idle computers become one pool: each owner stays in control, jobs go where they finish first, and the work carries on when a machine drops out.",
+   "thumbnailUrl": "https://ncompute.pages.dev/img/video-poster.jpg",
+   "uploadDate": "2026-12-18",
+   "duration": "PT1M",
+   "contentUrl": "https://ncompute.pages.dev/video/ncompute-in-one-minute.mp4",
+   "embedUrl": "https://ncompute.pages.dev/#video"
+  },
+  {
+   "@type": "FAQPage",
+   "@id": "https://ncompute.pages.dev/#questions",
+   "mainEntity": [
+    {
+     "@type": "Question",
+     "name": "What is Ncompute?",
+     "acceptedAnswer": {
+      "@type": "Answer",
+      "text": "Ncompute is a Windows app that joins the computers you and your friends already own into one private group. In that group you can chat with AI models, fine-tune them with your own examples, and run Python and PyTorch jobs on whichever computer has a free processor or graphics card. Files, chats and training data stay on the computers of the group."
+     }
+    },
+    {
+     "@type": "Question",
+     "name": "Can I fine-tune an LLM on my own graphics card?",
+     "acceptedAnswer": {
+      "@type": "Answer",
+      "text": "Yes. Teach a model, in AI → Train, fine-tunes a chat model with LoRA from your questions and answers. On a laptop with an RTX 3050, 16 examples took 57 seconds with SmolLM2-135M and 80 seconds with Qwen2.5-0.5B. On small cards the model loads in 4 bits. Models up to 1.5 billion parameters have been tested so far."
+     }
+    },
+    {
+     "@type": "Question",
+     "name": "Which AI models can it run?",
+     "acceptedAnswer": {
+      "@type": "Answer",
+      "text": "Chat models from Hugging Face, by name, in their original form (not GGUF, GPTQ or AWQ files), such as Qwen2.5 and SmolLM2. A model has to fit in the graphics memory or the memory of one computer: this version does not split one big model across several computers."
+     }
+    },
+    {
+     "@type": "Question",
+     "name": "Can I use it with code written for the OpenAI API?",
+     "acceptedAnswer": {
+      "@type": "Answer",
+      "text": "Yes. A model running in your group has an OpenAI-compatible API. In AI → Models, choose Use it in your own programs, then use the address it shows as the base URL, any API key, and the model's name. Streaming answers work too."
+     }
+    },
+    {
+     "@type": "Question",
+     "name": "How is it different from renting a cloud GPU?",
+     "acceptedAnswer": {
+      "@type": "Answer",
+      "text": "It uses graphics cards you and your friends already own, so there is no hourly bill and your data does not go to a cloud provider. In this version the computers must be on the same network, and a model has to fit on one computer of the group."
+     }
+    },
+    {
+     "@type": "Question",
+     "name": "What do I need?",
+     "acceptedAnswer": {
+      "@type": "Answer",
+      "text": "Windows 10 or 11, 64-bit. Ncompute uses Windows' own virtual machine (WSL 2) as the locked engine for jobs and turns it on for you. AI models and training on a graphics card need an NVIDIA card; without one they run on the processor, more slowly."
+     }
+    },
+    {
+     "@type": "Question",
+     "name": "Do the computers have to be in one place?",
+     "acceptedAnswer": {
+      "@type": "Answer",
+      "text": "In this version the computers of a group connect over the same home, office or lab network."
+     }
+    },
+    {
+     "@type": "Question",
+     "name": "Is it safe to run other people's jobs on my computer?",
+     "acceptedAnswer": {
+      "@type": "Answer",
+      "text": "Jobs run in a separate locked engine as a user without rights. They see only their own files, cannot reach your drives, and have no network unless you allow it. You choose who is in your group, and you can stop everything with one button."
+     }
+    },
+    {
+     "@type": "Question",
+     "name": "Where do my chats and examples go?",
+     "acceptedAnswer": {
+      "@type": "Answer",
+      "text": "They stay on the computers of your group. Chats are kept on the computer you chat from; the computer that runs the model sees them while it answers. Models come from Hugging Face, downloaded once by a computer whose owner allows it."
+     }
+    },
+    {
+     "@type": "Question",
+     "name": "Windows says \"unknown publisher\". Why?",
+     "acceptedAnswer": {
+      "@type": "Answer",
+      "text": "The installer is not signed with a paid certificate yet. Choose More info, then Run anyway. Updates after that are signed by us, and the app checks every one."
+     }
+    },
+    {
+     "@type": "Question",
+     "name": "Is it finished?",
+     "acceptedAnswer": {
+      "@type": "Answer",
+      "text": "No, it is an early version, and we would like to hear what works for you and what does not."
+     }
+    }
+   ]
+  }
+ ]
+}
+</script>
 <style>
-:root{color-scheme:light dark;
-  --deep:#133c2d;--deep2:#0d2b20;--green:#2b7c5b;--amber:#e5aa50;--paper:#f3f2ee;--ink:#1b1a17;
-  --bg:light-dark(#f3f2ee,#12140f);--panel:light-dark(#ffffff,#1b1e18);--text:light-dark(#1b1a17,#ecebe6);
-  --muted:light-dark(#57554f,#a9a79f);--line:light-dark(#dedcd4,#2c2f28)}
-:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+/* One dark page on black, top to bottom: no coloured bands and no lines between the parts. */
+:root{color-scheme:dark;
+  --bg:#000;--card:#0c0c0c;--text:#ededed;--soft:#c8c8c8;--muted:#9b9b9b;--line:#1f1f1f;--frame:#262626;
+  --green:#3fb67f;--green2:#2b7c5b;--amber:#e5aa50;--ink:#111}
 *{box-sizing:border-box;min-width:0}
-html{scroll-padding-top:72px;scroll-behavior:smooth;-webkit-text-size-adjust:100%;text-size-adjust:100%}
+html{background:var(--bg);scroll-padding-top:72px;scroll-behavior:smooth;-webkit-text-size-adjust:100%;text-size-adjust:100%}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 body{margin:0;background:var(--bg);color:var(--text);font:17px/1.6 Inter,"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;overflow-x:clip}
 a{color:inherit}
@@ -30,88 +197,98 @@ img{display:block;max-width:100%;height:auto}
 .wrap{max-width:1240px;margin:0 auto;padding-inline:max(20px,env(safe-area-inset-left)) max(20px,env(safe-area-inset-right))}
 @media(max-width:400px){.wrap{padding-inline:max(16px,env(safe-area-inset-left)) max(16px,env(safe-area-inset-right))}}
 h1,h2,h3{line-height:1.08;margin:0;letter-spacing:-0.01em}
-h1{font-size:clamp(34px,5vw,54px);font-weight:700}
+h1{font-size:clamp(34px,5vw,56px);font-weight:700}
 h2{font-size:clamp(28px,3.6vw,42px);font-weight:700}
 h3{font-size:21px;font-weight:650;line-height:1.25}
 p{margin:0}
 
 /* top bar */
-header{position:sticky;top:0;z-index:5;background:var(--deep2);color:var(--paper)}
+header{position:sticky;top:0;z-index:5;background:rgb(0 0 0 / .82);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px)}
 header .wrap{display:flex;align-items:center;gap:24px;height:64px}
 .brand{display:flex;align-items:center;gap:10px;min-height:44px;font-weight:650;font-size:19px;text-decoration:none}
 .brand img{width:32px;height:32px}
 nav.wide{display:flex;gap:22px;margin-left:auto;font-size:15px}
-nav a{display:flex;align-items:center;min-height:44px;text-decoration:none;opacity:.85}
-nav a:hover{opacity:1;text-decoration:underline}
+nav a{display:flex;align-items:center;min-height:44px;text-decoration:none;color:var(--soft)}
+nav a:hover{color:var(--text);text-decoration:underline}
 .btn{display:inline-flex;align-items:center;gap:8px;min-height:46px;padding:0 20px;border-radius:10px;font-weight:650;font-size:16px;text-decoration:none;border:0}
-.btn.main{background:var(--amber);color:#1b1a17}
+.btn.main{background:var(--amber);color:var(--ink)}
 .btn.main:hover{background:#efbb68}
-.btn.soft{background:rgb(243 242 238 / .12);color:var(--paper)}
-.btn.soft:hover{background:rgb(243 242 238 / .2)}
+.btn.soft{background:rgb(255 255 255 / .1);color:var(--text)}
+.btn.soft:hover{background:rgb(255 255 255 / .16)}
 .btn:focus-visible,nav a:focus-visible,.brand:focus-visible,.menu summary:focus-visible{outline:3px solid var(--amber);outline-offset:3px}
 header .btn{min-height:44px;padding:0 16px;font-size:15px}
 /* small screens: the sections behind a menu button */
 .menu{display:none}
-.menu summary{list-style:none;cursor:pointer;display:grid;place-items:center;width:44px;height:44px;border-radius:10px;background:rgb(243 242 238 / .12)}
+.menu summary{list-style:none;cursor:pointer;display:grid;place-items:center;width:44px;height:44px;border-radius:10px;background:rgb(255 255 255 / .1)}
 .menu summary::-webkit-details-marker{display:none}
-.menu summary:hover{background:rgb(243 242 238 / .2)}
-.bars,.bars::before,.bars::after{display:block;width:20px;height:2px;border-radius:2px;background:var(--paper);position:relative;transition:transform .15s,background .15s}
+.menu summary:hover{background:rgb(255 255 255 / .16)}
+.bars,.bars::before,.bars::after{display:block;width:20px;height:2px;border-radius:2px;background:var(--text);position:relative;transition:transform .15s,background .15s}
 .bars::before,.bars::after{content:"";position:absolute;left:0}
 .bars::before{top:-6px}.bars::after{top:6px}
 .menu[open] .bars{background:transparent}
 .menu[open] .bars::before{transform:translateY(6px) rotate(45deg)}
 .menu[open] .bars::after{transform:translateY(-6px) rotate(-45deg)}
-.menu nav{position:absolute;left:0;right:0;top:100%;background:var(--deep2);box-shadow:0 18px 30px rgb(0 0 0 / .35);padding:4px max(20px,env(safe-area-inset-right)) 12px max(20px,env(safe-area-inset-left));max-height:calc(100vh - 64px);max-height:calc(100dvh - 64px);overflow-y:auto}
-.menu nav a{min-height:52px;font-size:17px;border-top:1px solid rgb(243 242 238 / .1)}
+.menu nav{position:absolute;left:0;right:0;top:100%;background:#0a0a0a;padding:4px max(20px,env(safe-area-inset-right)) 12px max(20px,env(safe-area-inset-left));max-height:calc(100vh - 64px);max-height:calc(100dvh - 64px);overflow-y:auto;box-shadow:0 24px 40px rgb(0 0 0 / .8)}
+.menu nav a{min-height:52px;font-size:17px;border-top:1px solid var(--line)}
 .menu nav a:first-child{border-top:0}
 @media(max-width:899px){nav.wide{display:none}header .btn{margin-left:auto}.menu{display:block}header .wrap{gap:12px}}
 @media(max-width:340px){.brand{font-size:17px;gap:8px}.brand img{width:28px;height:28px}header .btn{padding:0 12px}header .wrap{gap:8px}}
 @media(prefers-reduced-motion:reduce){.bars,.bars::before,.bars::after{transition:none}}
 
 /* first screen */
-.hero{background:linear-gradient(160deg,var(--deep) 0%,var(--deep2) 70%);color:var(--paper);padding:64px 0 0}
+.hero{padding:72px 0 0}
 .hero .wrap{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:48px;align-items:center}
-.hero p.lead{font-size:20px;margin-top:20px;max-width:34em;color:#dfe8e2}
+.hero p.lead{font-size:20px;margin-top:20px;max-width:34em;color:var(--soft)}
 .hero .acts{display:flex;flex-wrap:wrap;gap:12px;margin-top:30px}
-.hero small{display:block;margin-top:14px;font-size:14px;color:#b8c9bf}
-.shot{display:block;border-radius:12px;overflow:hidden;box-shadow:0 30px 80px rgb(0 0 0 / .45);border:1px solid rgb(255 255 255 / .08);background:#111}
-.hero .shot{margin-bottom:-64px}
+.hero small{display:block;margin-top:14px;font-size:14px;color:var(--muted)}
+.shot{display:block;border-radius:12px;overflow:hidden;border:1px solid var(--frame);background:#111}
 .caption{font-size:14px;color:var(--muted);margin-top:12px}
-.hero .caption{color:#b8c9bf}
 .zoom{position:relative}
 .zoom:focus-visible{outline:3px solid var(--amber);outline-offset:3px}
-@media(max-width:700px){.zoom::after{content:"Tap to see it bigger";position:absolute;right:8px;bottom:8px;padding:4px 10px;border-radius:999px;background:rgb(13 43 32 / .88);color:var(--paper);font-size:13px;font-weight:600}}
-@media(max-width:959px){.hero .wrap{grid-template-columns:minmax(0,1fr)}.hero .shot{margin-bottom:-40px}}
+@media(max-width:700px){.zoom::after{content:"Tap to see it bigger";position:absolute;right:8px;bottom:8px;padding:4px 10px;border-radius:999px;background:rgb(0 0 0 / .8);color:var(--text);font-size:13px;font-weight:600}}
+@media(max-width:959px){.hero .wrap{grid-template-columns:minmax(0,1fr)}}
 /* phones on their side: a lower first screen, and the bar scrolls away */
 @media(max-height:500px) and (orientation:landscape){header{position:relative}.hero{padding-top:32px}h1{font-size:clamp(28px,4.4vw,40px)}.hero p.lead{font-size:18px;margin-top:14px}.hero .acts{margin-top:20px}html{scroll-padding-top:12px}}
 
-section{padding:110px 0 80px}
-section.alt{background:var(--panel);border-block:1px solid var(--line)}
+/* the parts follow each other on the same black */
+section{padding-top:128px}
 .intro{max-width:44em}
 .intro p{color:var(--muted);margin-top:14px;font-size:18px}
 
 /* the video */
-section.film{background:#0e100d;color:#ecebe6}
-.film .intro p,.film .caption{color:#a9a79f}
-.player{position:relative;margin-top:36px;border-radius:14px;overflow:hidden;background:#000;box-shadow:0 30px 80px rgb(0 0 0 / .45)}
+.player{position:relative;margin-top:36px;border-radius:14px;overflow:hidden;background:#000;border:1px solid var(--frame)}
 .player video{display:block;width:100%;height:auto;aspect-ratio:16/9;background:#000}
 .player video:focus-visible{outline:3px solid var(--amber);outline-offset:3px}
-.bigplay{position:absolute;inset:0;margin:auto;width:84px;height:84px;border:0;border-radius:50%;background:var(--amber);cursor:pointer;box-shadow:0 10px 30px rgb(0 0 0 / .5);display:grid;place-items:center}
+.bigplay{position:absolute;inset:0;margin:auto;width:84px;height:84px;border:0;border-radius:50%;background:var(--amber);cursor:pointer;box-shadow:0 10px 30px rgb(0 0 0 / .6);display:grid;place-items:center}
 .bigplay[hidden]{display:none}
-.bigplay::before{content:"";margin-left:6px;border-style:solid;border-width:14px 0 14px 22px;border-color:transparent transparent transparent #1b1a17}
+.bigplay::before{content:"";margin-left:6px;border-style:solid;border-width:14px 0 14px 22px;border-color:transparent transparent transparent var(--ink)}
 .bigplay:hover{background:#efbb68}
-.bigplay:focus-visible{outline:3px solid var(--paper);outline-offset:4px}
+.bigplay:focus-visible{outline:3px solid var(--text);outline-offset:4px}
 @media(max-width:600px){.bigplay{width:64px;height:64px}.bigplay::before{border-width:11px 0 11px 17px;margin-left:5px}}
 .play{width:0;height:0;border-style:solid;border-width:6px 0 6px 10px;border-color:transparent transparent transparent currentColor}
 
 /* what it does */
 .uses{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px;margin-top:44px}
-.use{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:26px}
-.alt .use{background:var(--bg)}
+.use{background:var(--card);border-radius:14px;padding:26px}
 .use .dot{width:12px;height:12px;border-radius:50%;background:var(--green);margin-bottom:16px}
 .use:nth-child(2) .dot{background:var(--amber)}
 .use p{color:var(--muted);margin-top:10px;font-size:16px}
 @media(max-width:900px){.uses{grid-template-columns:minmax(0,1fr)}}
+
+/* AI and machine learning */
+.ml{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:18px;margin-top:44px}
+.ml article{background:var(--card);border-radius:14px;padding:24px}
+.ml .where{font-size:13px;font-weight:600;color:var(--green);margin:0 0 10px}
+.ml h3{font-size:19px}
+.ml p{color:var(--muted);margin-top:8px;font-size:15.5px}
+.api{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:40px;align-items:center;margin-top:56px}
+.api b{color:var(--soft);font-weight:600}
+pre{margin:0;overflow-x:auto;background:var(--card);border-radius:14px;padding:22px 24px;font:14px/1.65 ui-monospace,"Cascadia Code",Consolas,monospace;color:var(--soft);tab-size:4}
+pre .k{color:#7fb8ff}pre .s{color:var(--amber)}pre .c{color:#7d7d7d}
+pre:focus-visible{outline:3px solid var(--amber);outline-offset:3px}
+@media(max-width:1099px){.ml{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:959px){.api{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){.ml{grid-template-columns:minmax(0,1fr)}pre{font-size:13px;padding:16px}}
 
 /* two columns of text and picture */
 .pair{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:48px;align-items:center;margin-top:56px}
@@ -119,17 +296,17 @@ section.film{background:#0e100d;color:#ecebe6}
 .pair.flip .text{order:2}
 .text p{color:var(--muted);margin-top:14px}
 .text ul{margin:18px 0 0;padding:0;list-style:none}
-.text li{padding:8px 0 8px 28px;position:relative;border-top:1px solid var(--line)}
+.text li{padding:8px 0 8px 28px;position:relative;border-top:1px solid var(--line);color:var(--soft)}
 .text li::before{content:"";position:absolute;left:4px;top:17px;width:10px;height:10px;border-radius:50%;background:var(--green)}
-.figure{font-size:44px;font-weight:700;color:var(--green);line-height:1;margin-top:22px}
+.figure{font-size:48px;font-weight:700;color:var(--green);line-height:1;margin-top:22px}
 @media(max-width:959px){.pair,.pair.flip{grid-template-columns:minmax(0,1fr)}.pair.flip .text{order:0}}
 
 /* steps */
 .steps{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;margin-top:44px;counter-reset:s}
-.step{padding:22px 22px 0 0;border-top:3px solid var(--green);counter-increment:s}
+.step{padding:22px 22px 0 0;border-top:3px solid var(--green2);counter-increment:s}
 .step:last-child{border-color:var(--amber)}
-.step::before{content:counter(s);display:grid;place-items:center;width:34px;height:34px;border-radius:50%;background:var(--deep);color:var(--paper);font-weight:700;margin-bottom:14px}
-.step:last-child::before{background:var(--amber);color:#1b1a17}
+.step::before{content:counter(s);display:grid;place-items:center;width:34px;height:34px;border-radius:50%;background:var(--green2);color:#fff;font-weight:700;margin-bottom:14px}
+.step:last-child::before{background:var(--amber);color:var(--ink)}
 .step p{color:var(--muted);margin-top:8px;font-size:16px}
 @media(max-width:900px){.steps{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:30px}}
 @media(max-width:520px){.steps{grid-template-columns:minmax(0,1fr)}}
@@ -145,15 +322,15 @@ section.film{background:#0e100d;color:#ecebe6}
 .faq summary:focus-visible{outline:3px solid var(--amber);outline-offset:2px}
 .faq details p{color:var(--muted);padding:0 0 18px;max-width:46em}
 
-/* last band */
-.end{background:var(--deep);color:var(--paper);text-align:center;padding:90px 0}
-.end p{color:#dfe8e2;margin:14px auto 0;max-width:36em;font-size:18px}
+/* the end */
+.end{text-align:center;padding:136px 0 112px}
+.end p{color:var(--soft);margin:14px auto 0;max-width:36em;font-size:18px}
 .end .acts{display:flex;justify-content:center;flex-wrap:wrap;gap:12px;margin-top:28px}
-footer{background:var(--deep2);color:#b8c9bf;font-size:14px;padding:26px 0 max(26px,env(safe-area-inset-bottom))}
+footer{color:var(--muted);font-size:14px;padding:0 0 max(32px,env(safe-area-inset-bottom))}
 footer .wrap{display:flex;flex-wrap:wrap;gap:18px;align-items:center;justify-content:space-between}
-footer a{color:var(--paper)}
+footer a{color:var(--soft)}
 /* phones: less space between the parts */
-@media(max-width:600px){section{padding:64px 0 56px}.hero+section{padding-top:96px}.end{padding:64px 0}}
+@media(max-width:600px){.hero{padding-top:48px}section{padding-top:88px}.end{padding:96px 0 80px}}
 </style>
 </head>
 <body>
@@ -162,8 +339,8 @@ footer a{color:var(--paper)}
     <a class="brand" href="#top"><img src="img/icon.svg" alt="" width="32" height="32">Ncompute</a>
     <nav class="wide" aria-label="Sections">
       <a href="#what">What it does</a>
+      <a href="#ai">AI &amp; ML</a>
       <a href="#video">Video</a>
-      <a href="#teach">Teach a model</a>
       <a href="#how">How it works</a>
       <a href="#safe">Safety</a>
       <a href="#questions">Questions</a>
@@ -173,6 +350,7 @@ footer a{color:var(--paper)}
       <summary aria-label="Menu"><span class="bars" aria-hidden="true"></span></summary>
       <nav aria-label="Sections">
         <a href="#what">What it does</a>
+        <a href="#ai">AI and machine learning</a>
         <a href="#video">Watch the video</a>
         <a href="#teach">Teach a model</a>
         <a href="#how">How it works</a>
@@ -215,31 +393,69 @@ footer a{color:var(--paper)}
     </div>
   </section>
 
-  <section id="video" class="film">
+  <section id="ai">
+    <div class="wrap">
+      <div class="intro">
+        <h2>Built for AI and machine learning</h2>
+        <p>Everything here is in the app's AI menu. It runs on the graphics cards and processors of your group, with PyTorch and CUDA ready to use, and your data stays inside the group.</p>
+      </div>
+      <div class="ml">
+        <article><p class="where">AI → Chat</p><h3>Chat with open models</h3><p>Start a Hugging Face chat model by name, such as Qwen2.5 or SmolLM2, on a computer with a free graphics card, and chat with it from every other computer.</p></article>
+        <article><p class="where">AI → Models</p><h3>An OpenAI-compatible API</h3><p>Point code written for the OpenAI API at the model running in your group. The same calls, streaming included, with no cloud account.</p></article>
+        <article><p class="where">AI → Train → Teach a model</p><h3>Fine-tune with LoRA</h3><p>Teach a chat model your own questions and answers from a CSV, JSON or text file. On small cards the model loads in 4 bits, and several computers can share one teaching.</p></article>
+        <article><p class="where">AI → Train → PyTorch on a GPU</p><h3>Train PyTorch on a friend's GPU</h3><p>Run your training script with PyTorch 2.14 and CUDA 13 on an NVIDIA card in the group. Packages from requirements.txt install once, and checkpoints let the run move to another computer.</p></article>
+        <article><p class="where">AI → Train → Multi-PC training</p><h3>One model, several PCs</h3><p>Train one PyTorch model on 2 to 8 computers with NVIDIA cards, in rounds. Every round is kept, so the run goes on when a computer drops out.</p></article>
+        <article><p class="where">AI → Train → Compare settings</p><h3>Hyperparameter sweeps</h3><p>One trial per combination of values, spread over the group, with a chart for each. Trials that fall behind stop early and free their computer.</p></article>
+        <article><p class="where">AI → Train → Run over many files</p><h3>Batch inference</h3><p>Apply a model to every file or CSV row. Each one goes to the next free computer, and you can rerun only the ones that failed.</p></article>
+        <article><p class="where">AI → Train → PyTorch notebook</p><h3>JupyterLab on a GPU</h3><p>Open a notebook that runs on a group computer with PyTorch and a graphics card, right from your laptop. Stop it and keep its files.</p></article>
+      </div>
+      <div class="api">
+        <div class="text">
+          <h3>Use the group's model from your own code</h3>
+          <p>Start a model in AI → Models and choose <b>Use it in your own programs</b>. The app gives you an address on your computer: any OpenAI client works with it, with any API key and the model's name.</p>
+        </div>
+        <pre tabindex="0" aria-label="Python example"><code><span class="k">from</span> openai <span class="k">import</span> OpenAI
+
+<span class="c"># the address from AI → Models →</span>
+<span class="c"># Use it in your own programs</span>
+client = OpenAI(
+    base_url=<span class="s">"http://127.0.0.1:PORT/v1"</span>,
+    api_key=<span class="s">"any"</span>,
+)
+reply = client.chat.completions.create(
+    model=<span class="s">"Qwen/Qwen2.5-0.5B-Instruct"</span>,
+    messages=[{<span class="s">"role"</span>: <span class="s">"user"</span>,
+               <span class="s">"content"</span>: <span class="s">"What is LoRA?"</span>}],
+)
+print(reply.choices[0].message.content)</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <section id="video">
     <div class="wrap">
       <div class="intro">
         <h2>See it in one minute</h2>
         <p>Idle computers become one pool. Each owner stays in control, jobs go where they finish first, and the work carries on when a machine drops out.</p>
       </div>
       <div class="player">
-        <video controls preload="none" playsinline poster="img/video-poster.jpg" data-hls="video/hls/index.m3u8" width="1920" height="1080" aria-describedby="video-about">
+        <video controls preload="none" playsinline poster="img/video-poster.jpg" data-hls="video/hls/index.m3u8" width="1920" height="1080" aria-label="Ncompute in one minute">
           <source src="video/ncompute-in-one-minute.mp4" type="video/mp4">
           <a href="video/ncompute-in-one-minute.mp4">Download the video</a> (MP4, 19 MB).
         </video>
         <button class="bigplay" type="button" aria-label="Play the video" hidden></button>
       </div>
-      <p class="caption" id="video-about">One minute, with sound. It loads only when you press play (19 MB).</p>
     </div>
   </section>
 
-  <section id="teach" class="alt">
+  <section id="teach">
     <div class="wrap">
       <div class="pair">
         <div class="text">
           <h2>Teach a model what you know</h2>
           <p>Write your questions and answers in the app, or choose a file (CSV, JSON or text). Ncompute takes a ready-made chat model, lets it practise on a graphics card in your group, and keeps what it learned. Then you chat with it by its name.</p>
           <div class="figure">57 seconds</div>
-          <p>to learn 16 examples about a café on a laptop with an RTX 3050 (after a one-time download of the model and its packages).</p>
+          <p>to learn 16 examples about a café with a small model (SmolLM2-135M) on a laptop with an RTX 3050, after a one-time download of the model and its packages. The default model, Qwen2.5-0.5B, took 80 seconds.</p>
           <ul>
             <li>Before and after answers side by side, so you see what changed</li>
             <li>Long lists can use several computers at once: each does part of every step</li>
@@ -269,7 +485,7 @@ footer a{color:var(--paper)}
     </div>
   </section>
 
-  <section id="safe" class="alt">
+  <section id="safe">
     <div class="wrap">
       <div class="pair flip">
         <figure style="margin:0">
@@ -296,7 +512,12 @@ footer a{color:var(--paper)}
     <div class="wrap">
       <div class="intro"><h2>Questions</h2></div>
       <div class="faq">
-        <details><summary>What do I need?</summary><p>Windows 10 or 11, 64-bit. Ncompute uses Windows' own virtual machine (WSL 2) as the locked engine for jobs and turns it on for you. AI models and training on a graphics card need an NVIDIA card; without one they run on the processor, more slowly. Linux computers can join a group as workers for processor jobs.</p></details>
+        <details><summary>What is Ncompute?</summary><p>Ncompute is a Windows app that joins the computers you and your friends already own into one private group. In that group you can chat with AI models, fine-tune them with your own examples, and run Python and PyTorch jobs on whichever computer has a free processor or graphics card. Files, chats and training data stay on the computers of the group.</p></details>
+        <details><summary>Can I fine-tune an LLM on my own graphics card?</summary><p>Yes. Teach a model, in AI → Train, fine-tunes a chat model with LoRA from your questions and answers. On a laptop with an RTX 3050, 16 examples took 57 seconds with SmolLM2-135M and 80 seconds with Qwen2.5-0.5B. On small cards the model loads in 4 bits. Models up to 1.5 billion parameters have been tested so far.</p></details>
+        <details><summary>Which AI models can it run?</summary><p>Chat models from Hugging Face, by name, in their original form (not GGUF, GPTQ or AWQ files), such as Qwen2.5 and SmolLM2. A model has to fit in the graphics memory or the memory of one computer: this version does not split one big model across several computers.</p></details>
+        <details><summary>Can I use it with code written for the OpenAI API?</summary><p>Yes. A model running in your group has an OpenAI-compatible API. In AI → Models, choose Use it in your own programs, then use the address it shows as the base URL, any API key, and the model's name. Streaming answers work too.</p></details>
+        <details><summary>How is it different from renting a cloud GPU?</summary><p>It uses graphics cards you and your friends already own, so there is no hourly bill and your data does not go to a cloud provider. In this version the computers must be on the same network, and a model has to fit on one computer of the group.</p></details>
+        <details><summary>What do I need?</summary><p>Windows 10 or 11, 64-bit. Ncompute uses Windows' own virtual machine (WSL 2) as the locked engine for jobs and turns it on for you. AI models and training on a graphics card need an NVIDIA card; without one they run on the processor, more slowly.</p></details>
         <details><summary>Do the computers have to be in one place?</summary><p>In this version the computers of a group connect over the same home, office or lab network.</p></details>
         <details><summary>Is it safe to run other people's jobs on my computer?</summary><p>Jobs run in a separate locked engine as a user without rights. They see only their own files, cannot reach your drives, and have no network unless you allow it. You choose who is in your group, and you can stop everything with one button.</p></details>
         <details><summary>Where do my chats and examples go?</summary><p>They stay on the computers of your group. Chats are kept on the computer you chat from; the computer that runs the model sees them while it answers. Models come from Hugging Face, downloaded once by a computer whose owner allows it.</p></details>

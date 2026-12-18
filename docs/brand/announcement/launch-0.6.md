@@ -1,7 +1,7 @@
 # Ncompute 0.6: posts and first-user conversations
 
 Ready to paste from your own accounts. Every claim here matches what 0.6.0 does today.
-Things that stay true in every post: Windows 10 and 11 only (Linux computers can join as workers),
+Things that stay true in every post: Windows 10 and 11 only,
 computers on the same network, an early version, and Windows warns about an unknown publisher
 because the installer is not signed yet.
 
@@ -25,7 +25,7 @@ in a later post, because X tends to show posts with links to fewer people.
 
 > Teaching a model: write questions with the answers you want, or pick a CSV file.
 >
-> On a laptop with an RTX 3050 it learned 16 answers about a café in 57 seconds. Then you chat with it by name, and see its answers before and after side by side.
+> On a laptop with an RTX 3050, a small model learned 16 answers about a café in 57 seconds. Then you chat with it by name, and see its answers before and after side by side.
 
 **3/5**
 
@@ -55,7 +55,7 @@ Attach the video. Post it yourself on a weekday morning and answer every comment
 >
 > It joins the Windows PCs you, your team or your friends already own into one private group:
 > • Chat with an AI model that runs on the computer with the best graphics card, from any other computer. Nothing is sent to an outside AI service.
-> • Teach a model your own answers. Write questions with the answers you want, or pick a CSV file. On a laptop with an RTX 3050 it learned 16 answers about a café in 57 seconds.
+> • Teach a model your own answers. Write questions with the answers you want, or pick a CSV file. On a laptop with an RTX 3050, a small model (SmolLM2-135M) learned 16 answers about a café in 57 seconds; Qwen2.5-0.5B took 80 seconds.
 > • Run Python, PyTorch, JavaScript and notebooks on whichever computer has room. A job that saves its progress carries on from another computer when its laptop is closed.
 >
 > Each owner stays in charge of their own computer: sharing is off until they turn it on, jobs run in a locked box that can't see their files, nothing runs on battery unless they allow it, and one button stops everything.
@@ -89,10 +89,10 @@ Text:
 > What it does today (version 0.6, Windows 10/11):
 > - Join your PCs into a private group on the same network. One computer hosts, the others join with a link or QR code.
 > - Start a Hugging Face model by its name (the original weights, not GGUF) on the computer with a free GPU, and chat with it from any computer of the group. It also serves an OpenAI-style API (`/v1/chat/completions`) to the group.
-> - Teach a model your own answers: a CSV or JSON of questions and answers, LoRA in half precision, the base model in 4 bits on small cards. Qwen2.5-0.5B learned 16 answers in 57 s on the 3050 (after the first download).
+> - Teach a model your own answers: a CSV or JSON of questions and answers, LoRA in half precision, the base model in 4 bits on small cards. On the 3050, 16 answers took 57 s with SmolLM2-135M and 80 s with Qwen2.5-0.5B (after the first download).
 > - One training can be shared by several computers: each does part of every step, and they exchange 4-bit numbers (about 4.4 MB per step for Qwen2.5-0.5B).
 >
-> Honest limits: I've tested models up to 1.5B so far, so this is not for running a 70B. Windows only (Linux machines can join as workers). The installer isn't signed yet, so Windows warns about an unknown publisher. It's an early version and not open source.
+> Honest limits: I've tested models up to 1.5B so far, so this is not for running a 70B. Windows only. The installer isn't signed yet, so Windows warns about an unknown publisher. It's an early version and not open source.
 >
 > Website and download: https://ncompute.pages.dev
 >
@@ -136,7 +136,7 @@ First comment, written by you:
 
 > Hi HN, I built Ncompute because my friends and I each have one computer with a decent graphics card and a few without, and we wanted to use each other's spare power without renting anything.
 >
-> You install it on each Windows PC. One computer hosts a group and the others join with a link. Then you can chat with a Hugging Face model running on the PC with the free GPU, teach it your own questions and answers (LoRA; 16 answers took 57 s on an RTX 3050 laptop), or run Python/PyTorch/Node.js jobs and notebooks where there is room.
+> You install it on each Windows PC. One computer hosts a group and the others join with a link. Then you can chat with a Hugging Face model running on the PC with the free GPU, teach it your own questions and answers (LoRA; 16 answers took 57 s with SmolLM2-135M and 80 s with Qwen2.5-0.5B on an RTX 3050 laptop), or run Python/PyTorch/Node.js jobs and notebooks where there is room.
 >
 > Some details that might interest you:
 > - The host and the agent on each computer are written in Rust; the app is Tauri + React.
@@ -144,7 +144,7 @@ First comment, written by you:
 > - Several computers can share one training: each does part of every step, and they exchange the numbers in 4 bits, about 4.4 MB per step for a 0.5B model. With a 0.5B model on a GPU a step takes 0.3 s, so a second computer adds little; it is meant for long examples and bigger models. I haven't measured it over Wi-Fi between two real laptops yet.
 > - Owners set limits per computer, nothing runs on battery unless allowed, and work moves away before a laptop gets too hot.
 >
-> Limits: Windows only (Linux can join as a worker), same network for now, models up to 1.5B tested, the installer isn't signed yet, and it isn't open source.
+> Limits: Windows only, same network for now, models up to 1.5B tested, the installer isn't signed yet, and it isn't open source.
 >
 > I'd love to hear what you'd use it for, and what you'd need before you trusted it on your own machine.
 

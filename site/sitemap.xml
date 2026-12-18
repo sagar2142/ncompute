@@ -1,4 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-  <url><loc>https://ncompute.pages.dev/</loc></url>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:video="http://www.google.com/schemas/sitemap-video/1.1">
+  <url>
+    <loc>https://ncompute.pages.dev/</loc>
+    <lastmod>2026-12-18</lastmod>
+    <video:video>
+      <video:thumbnail_loc>https://ncompute.pages.dev/img/video-poster.jpg</video:thumbnail_loc>
+      <video:title>Ncompute in one minute</video:title>
+      <video:description>Idle computers become one pool: each owner stays in control, jobs go where they finish first, and the work carries on when a machine drops out.</video:description>
+      <video:content_loc>https://ncompute.pages.dev/video/ncompute-in-one-minute.mp4</video:content_loc>
+      <video:duration>60</video:duration>
+    </video:video>
+  </url>
 </urlset>

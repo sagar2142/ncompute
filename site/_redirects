@@ -1,0 +1,3 @@
+# Google Search Console reads its verification file at this exact address. Pages would
+# otherwise redirect .html addresses to the same name without .html, so serve it directly.
+/google27fc74c0d97d2139.html /google27fc74c0d97d2139 200

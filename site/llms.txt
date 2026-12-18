@@ -1,0 +1,33 @@
+# Ncompute
+
+> Ncompute is a Windows app that joins the computers you and your friends already own into one private group. In that group you can chat with open AI models, fine-tune them with LoRA from your own examples, and run Python and PyTorch jobs on whichever computer has a free processor or graphics card. Files, chats and training data stay on the computers of the group.
+
+Version 0.6.0, released 2026-12-18. An early version for Windows 10 and 11 (64-bit). The computers of a group connect over the same home, office or lab network.
+
+## AI and machine learning (all in the app's AI menu)
+
+- Chat with Hugging Face chat models by name, such as Qwen2.5 and SmolLM2, running on a computer of the group with a free graphics card.
+- OpenAI-compatible API: AI → Models → "Use it in your own programs" gives a local base URL; any API key works; streaming is supported.
+- Fine-tuning with LoRA (AI → Train → Teach a model) from CSV, JSON or text; the model loads in 4 bits on small cards; several computers can share one teaching. On a laptop with an RTX 3050, 16 examples took 57 seconds with SmolLM2-135M and 80 seconds with Qwen2.5-0.5B. Models up to 1.5 billion parameters have been tested.
+- PyTorch 2.14 with CUDA 13 on NVIDIA cards of the group; packages from requirements.txt install once; checkpoints let a run move to another computer.
+- One PyTorch model trained on 2 to 8 computers with NVIDIA cards, in rounds.
+- Hyperparameter sweeps with charts per trial and early stopping of trials that fall behind.
+- Batch inference over files or CSV rows; rerun only the ones that failed.
+- JupyterLab notebooks on a group computer, opened from your own.
+
+## Limits of this version
+
+- A model has to fit on one computer of the group; one big model is not split across computers.
+- Models must be the original Hugging Face weights, not GGUF, GPTQ or AWQ files.
+- The installer is not code-signed yet, so Windows shows "unknown publisher".
+
+## Safety
+
+Sharing is off until the owner turns it on. Jobs run in a locked engine (WSL 2) as a user without rights, see only their own files, and have no network unless the owner allows it. Each owner sets the cores, memory and graphics card their computer gives; nothing runs on battery unless allowed; game mode pauses new work; one button stops everything. Updates are signed and checked by the app.
+
+## Links
+
+- [Website](https://ncompute.pages.dev/)
+- [Download for Windows](https://github.com/sagar2142/ncompute-releases/releases/latest)
+- [All versions](https://github.com/sagar2142/ncompute-releases/releases)
+- [One-minute video](https://ncompute.pages.dev/video/ncompute-in-one-minute.mp4)

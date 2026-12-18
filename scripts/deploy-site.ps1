@@ -29,6 +29,10 @@ function Get-ProjectLine {
     Invoke-Wrangler pages project list | Where-Object { $_ -match "^\W*$([regex]::Escape($Project))\s" } | Select-Object -First 1
 }
 
+# The data search engines and AI assistants read, rebuilt from the page's visible questions.
+python "$PSScriptRoot\site-data.py"
+if ($LASTEXITCODE -ne 0) { throw "Could not rebuild the site's structured data" }
+
 # Only website files: a stray file here would be public.
 $allowed = '\.(html|css|js|svg|png|jpe?g|webp|ico|txt|xml|mp4|webm|m3u8|m4s)$|^_headers$|^_redirects$'
 $odd = Get-ChildItem $site -Recurse -File | Where-Object { $_.Name -notmatch $allowed }
