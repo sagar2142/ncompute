@@ -58,7 +58,9 @@ writeFileSync(examples, "question,answer\n" + FACTS.flatMap(([reply, asks]) => a
 
 // 1. Teach it.
 const card = GPU ? [] : ["--no-gpu"];
-const start = cli("teach", examples, "--name", NAME, "--model", MODEL, "--group", room.name, "--on", aName, "--effort", "normal", ...card, "--detach");
+// One CPU: a CI runner has two cores and always a little less than 2 free, so a job that asks for
+// 2 would wait for good.
+const start = cli("teach", examples, "--name", NAME, "--model", MODEL, "--group", room.name, "--on", aName, "--cpu", "1", "--effort", "normal", ...card, "--detach");
 rmSync(folder, { recursive: true, force: true });
 check(start.code === 0 && /from 16 examples/.test(start.err), "the examples are read and the training is submitted");
 const job = start.out.split("\n").at(-1);
@@ -91,7 +93,7 @@ for (const t0 = Date.now(); Date.now() - t0 < 240000 && computers.length < 2; aw
 check(computers.length >= 2, `it is copied to a second computer (${computers.join(", ")})`);
 
 // 3. Start it by its name and chat with it from B.
-const serve = cli("model", NAME, "--group", room.name, "--on", aName, "--cpu", "2", ...(GPU ? ["--gpu"] : []), "--detach");
+const serve = cli("model", NAME, "--group", room.name, "--on", aName, "--cpu", "1", ...(GPU ? ["--gpu"] : []), "--detach");
 check(serve.code === 0 && /from the group's copy/.test(serve.err), "it starts by its name, from the group's copy of the model");
 const server = serve.out.split("\n").at(-1);
 for (const t0 = Date.now(); ; await sleep(2000)) {

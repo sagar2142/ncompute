@@ -97,7 +97,9 @@ async function ready(id, timeoutMs) {
 
 // 1. Start it: download, install, serve. `--download` even if an earlier run left a copy in the
 // group, so a rerun on the same group checks the download too.
-const first = cli("model", MODEL, "--download", "--group", room.name, "--on", aName, "--cpu", "2", "--memory", "1536 MiB", "--detach");
+// One CPU: a CI runner has two cores and always a little less than 2 free, so a job that asks for
+// 2 would wait for good.
+const first = cli("model", MODEL, "--download", "--group", room.name, "--on", aName, "--cpu", "1", "--memory", "1536 MiB", "--detach");
 check(first.code === 0 && /Downloading .* once for the group/.test(first.err), "the first start downloads the model for the group");
 const serveId = first.out.split("\n").at(-1);
 const starting = await serverOf(B, serveId);
@@ -183,7 +185,7 @@ check(stopped.state === "SUCCEEDED", "Stop ends the model server");
 // 3. Started again: the group's copy is reused. (Count before: a rerun on the same group has
 // the downloads of earlier runs in its history.)
 const downloadsBefore = (await downloads()).length;
-const again = cli("model", MODEL, "--group", room.name, "--on", aName, "--cpu", "2", "--memory", "1536 MiB", "--detach");
+const again = cli("model", MODEL, "--group", room.name, "--on", aName, "--cpu", "1", "--memory", "1536 MiB", "--detach");
 check(again.code === 0 && /from the group's copy/.test(again.err), "the second start reuses the group's copy");
 const secondId = again.out.split("\n").at(-1);
 const t1 = Date.now();
