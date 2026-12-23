@@ -104,9 +104,10 @@ const folder = mkdtempSync(join(tmpdir(), "nc-team-"));
 const examples = join(folder, "faq.csv");
 writeFileSync(examples, "question,answer\n" + FACTS.flatMap(([reply, asks]) => asks.map((ask) => `"${ask}","${reply}"\n`)).join(""));
 
-// 1. Two computers from the start.
+// 1. Two computers from the start. On a CI runner A and B share two cores, and each sees the other's
+// job as its owner's own use: with a whole CPU each, the second one would never have enough free.
 const start = cli("teach", examples, "--name", NAME, "--model", MODEL, "--group", room.name, "--on", aName, "--on", B_NAME, "--computers", "2",
-  "--effort", "thorough", ...(GPU ? [] : ["--no-gpu"]), "--detach");
+  "--cpu", "0.75", "--effort", "thorough", ...(GPU ? [] : ["--no-gpu"]), "--detach");
 rmSync(folder, { recursive: true, force: true });
 check(start.code === 0 && /on 2 computers/.test(start.err), "the training and its helper are submitted");
 const job = start.out.split("\n").at(-1);
