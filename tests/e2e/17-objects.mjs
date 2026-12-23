@@ -10,8 +10,9 @@ import { A_DIR, agent, B_DIR, B_NAME, follow, shareForTest, sleep, spec, waitSch
 const A = agent(A_DIR);
 const B = agent(B_DIR);
 const room = (await A.get("/v1/rooms"))[0];
-await shareForTest(A);
-await shareForTest(B);
+// One core each: a partition asks for one, so the second partition has to go to the other computer.
+await shareForTest(A, 1);
+await shareForTest(B, 1);
 await sleep(7000);
 // Both devices must be able to take work, or the partitions cannot spread.
 await waitSchedulable(A, "agent-a");
@@ -52,6 +53,9 @@ let g = await A.post(`/v1/rooms/${room.id}/jobs`, spec("objects", script, {
   resources: { cpu_millicores: 1000, memory_bytes: 256 * 2 ** 20, storage_bytes: 0, gpu: null },
 }));
 g = await follow(A, g.id, { timeoutMs: 300000 });
+// The scenarios after this one count on the usual share.
+await shareForTest(A);
+await shareForTest(B);
 const stages = await Promise.all(g.children.map((c) => A.get(`/v1/jobs/${c.id}`)));
 const parts = stages.filter((s) => s.kind === "partition");
 const reduce = stages.find((s) => s.kind === "reduce");
