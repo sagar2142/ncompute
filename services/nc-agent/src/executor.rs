@@ -20,6 +20,7 @@ use nc_api::control::{
     CompleteRequest, DeviceCommand, ExecutionRef, JobProgress, MetricPoint, RejectRequest,
     RenewRequest, RenewResponse, RestoreSource,
 };
+use nc_cas::CasError;
 use nc_cas::files::{DirExt, open_root};
 use nc_core::health::Severity;
 use nc_core::job::{JobSpec, PYTORCH_CUDA_IMAGE, STANDARD_IMAGES};
@@ -205,6 +206,7 @@ impl Executor {
         // Empty the job folder but keep it: the Ncompute engine has it mounted.
         if self.tasks.lock().is_empty() {
             clear_dir(&self.work_root);
+            self.discard_left(&s);
         }
         let _ = std::fs::create_dir_all(&self.work_root);
         *self.sandbox.write() = Some(s);
@@ -212,6 +214,37 @@ impl Executor {
         tracing::info!(version = ?info.version, os = ?info.os_type, gpu_capable = info.gpu_capable, images = self.known_images.lock().len(), "sandbox engine ready");
         *self.engine.write() = Some(info);
         *self.unavailable_reason.write() = None;
+    }
+
+    /// Delete, in the background, the job folders that [`clear_dir`] could not: those of jobs
+    /// that made folders of their own, on Linux (see [`discard`]).
+    fn discard_left(&self, sandbox: &Sandbox) {
+        let left: Vec<PathBuf> = std::fs::read_dir(&self.work_root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        if left.is_empty() {
+            return;
+        }
+        let (sandbox, owner) = (sandbox.clone(), self.owner.clone());
+        tokio::spawn(async move {
+            // Any job environment does: only its `chmod` runs.
+            let images = sandbox
+                .images_named(&format!("{STANDARD_IMAGES}worker-"))
+                .await;
+            let Some(image) = images.unwrap_or_default().into_iter().next() else {
+                tracing::warn!(
+                    folders = left.len(),
+                    "job folders of a previous run are left"
+                );
+                return;
+            };
+            for ws in left {
+                discard(&sandbox, &owner, &image, &ws).await;
+            }
+        });
     }
 
     /// Which job environments the engine holds, for the host: it gives a job only to a computer
@@ -406,6 +439,18 @@ fn clear_dir(dir: &Path) {
         } else {
             std::fs::remove_file(&p)
         };
+    }
+}
+
+/// Delete the folder of a job that ended, also what belongs to the sandbox user in it.
+async fn discard(sandbox: &Sandbox, owner: &str, image: &str, ws: &Path) {
+    let opened = sandbox
+        .open_folders(owner, image, ws, &nc_executor::WRITABLE)
+        .await;
+    if let Err(e) = std::fs::remove_dir_all(ws)
+        && ws.exists()
+    {
+        tracing::warn!(folder = %ws.display(), error = %e, ?opened, "could not delete a job folder");
     }
 }
 
@@ -859,7 +904,15 @@ async fn run(
         .map(|t| (t.stop_reason, t.held, t.fail_cmd))
         .unwrap_or((None, false, prepared_cmd));
     s.ledger.lock().release(reservation.id);
-    let _ = std::fs::remove_dir_all(&ws);
+    if std::fs::remove_dir_all(&ws).is_err()
+        && ws.exists()
+        && let Some(sandbox) = s.executor.sandbox()
+    {
+        // In the background: the job's end is reported without waiting for this, and no other
+        // execution uses the folder.
+        let (s, image) = (s.clone(), spec.image.clone());
+        tokio::spawn(async move { discard(&sandbox, &s.executor.owner, &image, &ws).await });
+    }
 
     if was_held {
         // Never owned the lease: report only to the migration that asked for it.
@@ -1469,6 +1522,13 @@ async fn execute(
         exit.exit_code = 0;
         exit.error = None;
     }
+    // What cannot be opened is named below, by whatever needs to read it.
+    if let Err(e) = sandbox
+        .open_results(&s.executor.owner, &spec.image, ws)
+        .await
+    {
+        tracing::warn!(%job, error = %e, "could not open all the job's files to this agent");
+    }
     if exit.exit_code == 0
         && !exit.oom_killed
         && let Err(e) = publish_objects(s, http, job, epoch, ws).await
@@ -1833,22 +1893,33 @@ async fn ingest_and_register(
     ws: &Path,
     saved: &Saved,
 ) -> Result<CheckpointView, String> {
-    let workspace = ws.to_owned();
-    let seq = saved.seq.to_string();
-    let cas = s.cas.clone();
     let meta = serde_json::json!({ "job": job, "epoch": epoch.0, "seq": saved.seq, "step": saved.step, "state_digest": saved.state_digest, "created_at": Utc::now() });
     let t = Instant::now();
-    let (hash, stats) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let dir = open_root(&workspace)
-            .and_then(|root| root.open_dir_nofollow("ckpt"))
-            .and_then(|ckpt| ckpt.open_dir_nofollow(&seq))
-            .map_err(|e| e.to_string())?;
-        let (m, stats) = cas.ingest_open_dir(&dir, meta).map_err(|e| e.to_string())?;
-        let h = cas.put_manifest(&m).map_err(|e| e.to_string())?;
-        Ok((h, stats))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let ingest = || {
+        let (workspace, seq) = (ws.to_owned(), saved.seq.to_string());
+        let (cas, meta) = (s.cas.clone(), meta.clone());
+        tokio::task::spawn_blocking(move || -> Result<_, CasError> {
+            let dir = open_root(&workspace)?
+                .open_dir_nofollow("ckpt")?
+                .open_dir_nofollow(&seq)?;
+            let (m, stats) = cas.ingest_open_dir(&dir, meta)?;
+            Ok((cas.put_manifest(&m)?, stats))
+        })
+    };
+    let mut ingested = ingest().await.map_err(|e| e.to_string())?;
+    if matches!(&ingested, Err(CasError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied)
+    {
+        // The workload made these files for its own user only.
+        let image = s.executor.tasks.lock().get(&job).map(|t| t.image.clone());
+        if let (Some(sandbox), Some(image)) = (s.executor.sandbox(), image) {
+            sandbox
+                .open_folders(&s.executor.owner, &image, ws, &["ckpt"])
+                .await
+                .map_err(|e| e.to_string())?;
+            ingested = ingest().await.map_err(|e| e.to_string())?;
+        }
+    }
+    let (hash, stats) = ingested.map_err(|e| e.to_string())?;
     let ingest_ms = t.elapsed().as_millis() as u64;
     let http = control::client(s);
     let body = CheckpointRegistration {

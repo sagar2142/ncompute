@@ -86,6 +86,64 @@ ncompute.result({"sum": sum(range(1000))})
     assert_eq!(result, r#"{"sum": 499500}"#);
 }
 
+/// On Linux the workload's files belong to the sandbox user: what it kept to itself is opened to
+/// the agent, which can then also delete the folders. A link is not followed.
+#[tokio::test]
+async fn what_a_workload_kept_to_itself_is_opened_to_the_agent() {
+    let Some(sb) = sandbox().await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("nc-test-open-{}", std::process::id());
+    let script = r#"
+import os
+os.umask(0o077)
+os.makedirs("/nc/out/objects/model")
+os.makedirs("/nc/ckpt/1")
+for path in ("/nc/out/objects/model/weights", "/nc/out/private.txt", "/nc/ckpt/1/state"):
+    with open(path, "w") as f:
+        f.write("kept")
+os.symlink("/nc/in/main.py", "/nc/out/objects/model/link")
+"#;
+    let mut s = spec(dir.path(), &name, script, 256 << 20);
+    s.owner = name.clone(); // the other tests' containers do not count below
+    let task = sb.launch(&s).await.unwrap();
+    let id = task.container_id.clone();
+    let exit = sb.wait(&id).await.unwrap();
+    let events = collect(task).await;
+    sb.remove(&id).await.unwrap();
+    assert_eq!(exit.exit_code, 0, "{events:?}");
+    let files = [
+        "out/objects/model/weights",
+        "out/private.txt",
+        "ckpt/1/state",
+    ];
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Root reads everything.
+        if std::fs::metadata(dir.path()).unwrap().uid() != 0 {
+            for f in files {
+                let e = std::fs::read(dir.path().join(f)).unwrap_err();
+                assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{f}");
+            }
+        }
+    }
+    sb.open_results(&s.owner, &s.image, dir.path())
+        .await
+        .unwrap();
+    for f in files {
+        assert_eq!(std::fs::read(dir.path().join(f)).unwrap(), b"kept", "{f}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("in/main.py")).unwrap(),
+        script
+    );
+    // The container for it is gone, and so is everything the workload made.
+    let left = sb.list_managed(&s.owner).await.unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    std::fs::remove_dir_all(dir.path().join("out")).unwrap();
+    std::fs::remove_dir_all(dir.path().join("ckpt")).unwrap();
+}
+
 #[tokio::test]
 async fn sandbox_is_hardened() {
     let Some(sb) = sandbox().await else { return };

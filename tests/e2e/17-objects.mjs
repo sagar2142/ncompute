@@ -5,6 +5,10 @@
 // the consumer), that the producers ran on both devices (so at least one object crossed the
 // network), and that the objects are listed on the group with their holders.
 // A large object afterwards: read-only, byte for byte, and fast, twice.
+// Last, what a job keeps to its own user (safetensors writes such files): objects, output files and
+// checkpoints reach the group all the same, and the agent deletes the job's folder.
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { A_DIR, agent, B_DIR, B_NAME, follow, shareForTest, sleep, spec, waitSchedulable } from "./agent.mjs";
 
 const A = agent(A_DIR);
@@ -117,4 +121,45 @@ for (const n of [1, 2]) {
   check(r.result?.writable === false, `job ${n} cannot change the object`);
   if (slowFolders) check(r.result?.own_mount === true && r.result.mb_per_s > 200, `job ${n} read it from the engine's disk (memory-mapped at ${r.result?.mb_per_s} MB/s)`);
 }
+
+// On Linux the agent is another user than the sandbox, and may not even look at these files.
+const onA = { placement: { prefer_device: null, avoid_devices: [], pin_device: room.devices.find((d) => d.name !== B_NAME && d.name !== "agent-c").id } };
+const keeper = await A.post(`/v1/rooms/${room.id}/jobs`, spec("keeps-files-to-itself", `
+import os, time, ncompute
+from ncompute import objects
+from ncompute.checkpoint import Checkpointer
+os.umask(0o077)
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f: f.write(text)
+Checkpointer().save(lambda d: write(os.path.join(d, "sub", "state"), "saved"), step=1)
+write(os.path.join(objects.output_dir("private"), "sub", "weights"), "learned")
+write("/nc/out/report/private.txt", "done")
+time.sleep(8)  # the agent takes a checkpoint while the job runs
+ncompute.result(oct(os.stat("/nc/out/report/private.txt").st_mode & 0o777))
+`, { ...onA, collect_outputs: true, max_retries: 0, checkpoint: { adapter: "pytorch", interval_seconds: null, replicas: 1 } }));
+const kept = await follow(A, keeper.id, { timeoutMs: 180000 });
+check(kept.state === "SUCCEEDED", `a job that keeps its files to its own user (${kept.result}) succeeds${kept.error ? ` (${kept.error})` : ""}`);
+const all = await A.get(`/v1/jobs/${keeper.id}`);
+check((all.checkpoints ?? []).length === 1, `its checkpoint is kept (${(all.checkpoints ?? []).map((c) => `${c.size_bytes} B`).join(", ")})`);
+const files = await A.get(`/v1/jobs/${keeper.id}/files`);
+const at = (files.outputs ?? []).findIndex((f) => f.path === "report/private.txt");
+const report = at < 0 ? null : Buffer.from((await A.get(`/v1/jobs/${keeper.id}/files/output/${at}`)).data, "base64").toString();
+check(report === "done" && !files.output_warning, `its output file is kept${files.output_warning ? ` (${files.output_warning})` : ""}`);
+const look = await A.post(`/v1/rooms/${room.id}/jobs`, spec("reads-what-was-private", `
+import os, ncompute
+from ncompute import objects
+ncompute.result(open(os.path.join(objects.input_dir("private"), "sub", "weights")).read())
+`, { objects: [{ scope: keeper.id, name: "private" }] }));
+const looked = await follow(A, look.id, { timeoutMs: 180000 });
+check(looked.result === "learned", `the next job reads its object${looked.error ? ` (${looked.error})` : ""}`);
+// Nothing of the jobs above is left on A's disk (the last folder goes a moment after its job).
+const work = join(A_DIR, "work");
+const mine = [keeper.id, make.id, ...parts.map((p) => p.id)];
+let left = [];
+for (const t0 = Date.now(); Date.now() - t0 < 30000; await sleep(1000)) {
+  left = existsSync(work) ? readdirSync(work).filter((d) => mine.some((id) => d.startsWith(id))) : [];
+  if (!left.length) break;
+}
+check(!left.length, `A deleted the jobs' folders${left.length ? ` (left: ${left.join(", ")})` : ""}`);
 if (!ok) process.exit(1);

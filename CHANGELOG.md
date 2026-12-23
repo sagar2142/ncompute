@@ -8,6 +8,11 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 ### Fixed
 - **Teach a model** on a Linux computer: the training finished, but what the model learned could not be
   saved ("could not publish objects: Permission denied").
+- **Files a job keeps to its own user**, on a Linux computer: objects, output files and checkpoints
+  that a job wrote that way (every file that `safetensors` saves) were lost. The agent now opens them.
+- **Job folders on a Linux computer** were not deleted when a job had made folders of its own, and
+  filled the disk (a downloaded AI model, for example). They are deleted now, and those that are
+  left from earlier jobs when the agent starts.
 
 ## [0.6.0] - 2026-12-18
 

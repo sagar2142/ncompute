@@ -22,6 +22,7 @@
 //!   and CI.
 
 pub mod egress;
+mod handover;
 pub mod protocol;
 pub mod relay;
 pub mod volumes;
@@ -36,6 +37,7 @@ use bollard::image::CreateImageOptions;
 use bollard::models::{DeviceRequest, HostConfig, HostConfigLogConfig, Mount, MountTypeEnum};
 pub use egress::{EGRESS_IMAGE, NetworkAccess};
 use futures::StreamExt;
+pub use handover::WRITABLE;
 pub use protocol::{TaskEvent, WorkloadEvent, parse_line};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
