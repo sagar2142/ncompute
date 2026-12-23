@@ -119,8 +119,11 @@ def save(directory: str, tensors: dict[str, torch.Tensor], *, rank: int, alpha: 
     from safetensors.torch import save_file
 
     os.makedirs(directory, exist_ok=True)
-    save_file({k: t.float().cpu().contiguous() for k, t in tensors.items()}, os.path.join(directory, WEIGHTS),
-              metadata={"format": "pt"})
+    weights = os.path.join(directory, WEIGHTS)
+    save_file({k: t.float().cpu().contiguous() for k, t in tensors.items()}, weights, metadata={"format": "pt"})
+    # save_file leaves the file to its own user only. On Linux the agent, which keeps it for the
+    # group, is another user than the sandbox.
+    os.chmod(weights, 0o644)
     targets = sorted({k[len(_PREFIX):].rsplit(".lora_", 1)[0].rsplit(".", 1)[-1] for k in tensors})
     with open(os.path.join(directory, CONFIG), "w", encoding="utf-8") as f:
         json.dump({

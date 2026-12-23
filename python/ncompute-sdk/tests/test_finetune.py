@@ -4,6 +4,7 @@ The training itself needs PyTorch and a model: tests/e2e/31-teach-a-model.mjs ru
 """
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -159,6 +160,20 @@ def test_a_tiny_model_learns_on_a_processor_and_its_add_on_is_applied(tmp_path, 
     ids = torch.tensor([r for r, _ in rows])
     with torch.no_grad():
         assert torch.allclose(fresh(input_ids=ids).logits, t.model(input_ids=ids).logits, atol=1e-3)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no such permissions")
+def test_the_agent_can_read_what_a_model_learned(tmp_path):
+    """On Linux the sandbox runs as another user than the agent, which keeps these files for the group."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+    from ncompute import _lora
+
+    learned = {f"{_lora._PREFIX}layers.0.q_proj.lora_{x}.weight": torch.zeros(2, 2) for x in "AB"}
+    _lora.save(str(tmp_path / "adapter"), learned, rank=2, alpha=4.0, base="a/b", revision=None)
+    modes = {p.name: p.stat().st_mode & 0o777 for p in (tmp_path / "adapter").iterdir()}
+    assert set(modes) == {_lora.WEIGHTS, _lora.CONFIG}
+    assert all(m & 0o044 == 0o044 for m in modes.values()), {n: oct(m) for n, m in modes.items()}
 
 
 def test_a_step_is_the_same_worked_out_at_once_or_in_parts(tmp_path):

@@ -5,6 +5,10 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ## [Unreleased]
 
+### Fixed
+- **Teach a model** on a Linux computer: the training finished, but what the model learned could not be
+  saved ("could not publish objects: Permission denied").
+
 ## [0.6.0] - 2026-12-18
 
 The update key was replaced (nobody outside the group used the app yet). **Computers with an earlier
