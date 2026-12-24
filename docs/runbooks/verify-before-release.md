@@ -23,7 +23,59 @@ Status as of 2026-12-13. The first development laptop (Intel graphics, 16 GB, bu
 programs, often on battery) could not finish the long jobs. Continue on a Windows PC with an
 NVIDIA GPU (the RTX 3050 PC); the laptop can join as the second computer.
 
-## Work for the GPU laptop (RTX 3050), in this order
+## Next: before 0.6.1 (2026-12-24)
+
+**What changed since 0.6.0**, all on `main` and listed in `CHANGELOG.md` → Unreleased:
+
+- `c92d325`: on Linux, the agent reads files that a job keeps to its own user, and deletes the
+  folders of finished jobs. Before, the files were lost and the folders filled the disk.
+- `ec188f4`: on Linux, what a model was taught can be saved.
+- `70a4f7e`, `64c1678`, `9bb8194`: system tests only, so that they fit on GitHub's machine.
+
+**Proven on GitHub's Ubuntu machine, 2026-12-23, `c92d325`:** every check of `ci.yml` (318 Rust tests
+on Linux), and the system tests: 28 passed, 4 skipped because that machine cannot run them (`16` and
+`28` need an NVIDIA card, `29` and `30` need Windows). 0.6.0 itself was released without GitHub's
+checks: billing had stopped them.
+
+**To do on the GPU laptop, in this order.** Section 1 has the details of the system tests, section 3
+those of the app window, section 2 those with two PCs.
+
+- [ ] **The whole suite again**, because the agent changed: `16`, `28`, `29` and `30` passed on
+      2026-12-17, before these changes. Plugged in, other programs closed:
+      `$env:NC_E2E_MOVE = "1"; .\scripts\check.ps1 -Linux -System -Gpu`
+- [ ] **Train** in the app window (section 3)
+- [ ] **Teach a model** in the app window, on the RTX 4060, some hundred examples (section 3)
+- [ ] **A larger model** with the memory the app works out (section 3)
+- [ ] **With the second PC**: teach on two laptops and write down the minutes (section 3); a training
+      with the released image (section 0); the relay, across NAT, the invite link, following the host
+      to a new address, and backup host takeover (section 2)
+- [ ] **A real Linux computer**, if there is one: a worker kit built from `main`
+      ([`linux-worker.md`](linux-worker.md)) runs some Python jobs, and the `work` folder in its data
+      directory is empty afterwards. The kit has the Python environment only, so no teaching there.
+
+Then the owner decides on 0.6.1. Linux workers do not update themselves: they need a new kit.
+
+### Prompt for the coding agent on the GPU laptop
+
+Pull `main` first, then paste this:
+
+```text
+You are on the GPU laptop. Read docs/runbooks/verify-before-release.md: the section "Next: before
+0.6.1" is your task list, and "Rules for whoever runs this" applies all the time.
+
+1. git pull --ff-only, then npm ci. Check that Docker runs, that the ncompute-postgres container is
+   up and that the laptop is plugged in. Tell me if something is missing.
+2. Run the first item, the whole suite. It takes 1 to 2 hours: keep the PC awake, and do not build
+   anything meanwhile. If a scenario fails, find the cause in its log before you run it again.
+3. Do the items in the app window. Ask me for the clicks that you cannot do yourself.
+4. Ask me when the second PC is ready, then do the two-PC items.
+
+Tick a box only for what you saw pass, with the date and the evidence (a log line, a number), and say
+what was SIMULATED. Fix real bugs with a test. Do not release, tag or run scripts/release.ps1. Commit
+and push only when I say so. At the end, tell me what passed, what failed and what is left.
+```
+
+## Work for the GPU laptop (RTX 3050), in this order (0.6.0, kept for its details)
 
 The first laptop is done with what it could run. Everything below runs on the **GPU laptop**;
 the first laptop is needed again only in step 5, where it joins as the second computer.
