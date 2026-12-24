@@ -2671,6 +2671,76 @@ mod tests {
 
     /// The proxy's allow-list follows the owner's settings, not the job, so a package install
     /// and a network job running together share one proxy without replacing it.
+    /// On Linux the folders a job made belong to the sandbox user, and [`clear_dir`] alone
+    /// leaves them on the disk. Runs a real job: skipped, with a message, without Docker or the
+    /// Python environment (CI builds it).
+    #[tokio::test]
+    async fn folders_that_earlier_jobs_left_are_deleted_when_the_agent_starts() {
+        const IMAGE: &str = "ncompute/worker-python:3.12-cpu";
+        let sandbox = match Sandbox::connect().await {
+            Ok(s) if s.has_image(IMAGE).await => s,
+            _ => {
+                eprintln!("skipping: Docker or {IMAGE} is missing");
+                return;
+            }
+        };
+        let data = tempfile::tempdir().unwrap();
+        let owner = format!("nc-agent-tests-left-{}", std::process::id());
+        let executor = Executor::new(data.path(), owner.clone(), "starting");
+        let folders = ["a-e1", "b-e2"].map(|name| executor.work_root.join(name));
+        for (n, ws) in folders.iter().enumerate() {
+            nc_executor::prepare_workspace(ws).unwrap();
+            let script = "import os\nos.makedirs('/nc/out/objects/model')\n\
+                          open('/nc/out/objects/model/weights', 'w').write('left')\n";
+            std::fs::write(ws.join("in").join("main.py"), script).unwrap();
+            let task = sandbox
+                .launch(&SandboxSpec {
+                    name: format!("{owner}-{n}"),
+                    image: IMAGE.into(),
+                    args: vec!["/nc/in/main.py".into()],
+                    env: Default::default(),
+                    job_id: format!("left-{n}"),
+                    epoch: 1,
+                    cpu_millicores: 1000,
+                    memory_bytes: 256 << 20,
+                    pids_limit: 64,
+                    gpu_uuid: None,
+                    gpu_memory_fraction: None,
+                    network: nc_executor::NetworkAccess::None,
+                    workspace: ws.clone(),
+                    volumes: vec![],
+                    scratch: false,
+                    owner: owner.clone(),
+                })
+                .await
+                .unwrap();
+            let exit = sandbox.wait(&task.container_id).await.unwrap();
+            sandbox.remove(&task.container_id).await.unwrap();
+            assert_eq!(exit.exit_code, 0);
+            assert!(ws.join("out/objects/model/weights").is_file());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // Root deletes everything.
+            if std::fs::metadata(data.path()).unwrap().uid() != 0 {
+                clear_dir(&executor.work_root);
+                assert!(folders.iter().all(|ws| ws.exists()));
+            }
+        }
+
+        executor.attach(sandbox.clone()).await;
+        for _ in 0..300 {
+            if folders.iter().all(|ws| !ws.exists()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(folders.iter().all(|ws| !ws.exists()));
+        assert!(executor.work_root.is_dir() && executor.available());
+        assert!(sandbox.list_managed(&owner).await.unwrap().is_empty());
+    }
+
     #[test]
     fn the_proxy_allow_list_depends_on_the_owner_only() {
         let mut w = nc_core::policy::SharingPolicy::default().workloads;
