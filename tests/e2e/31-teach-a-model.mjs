@@ -4,7 +4,8 @@
 // in the group's list while it runs; the loss on the practised and on the kept-aside examples
 // falls; the taught model started from the command answers B's chat with what it was taught, and
 // still knows that the sky is blue (as far as the small model knew it); what it learned is copied
-// to a second computer; it cannot be removed while in use, and is gone from the list afterwards.
+// to a second computer; it cannot be removed while in use, and is gone from the list afterwards;
+// taught again with the same examples, it is the same byte for byte.
 // A small model by default (NC_E2E_MODEL) on the processor; with NC_E2E_GPU=1 on the graphics
 // card. Needs Internet access from Docker (huggingface.co and PyPI) on the first run.
 import { spawnSync } from "node:child_process";
@@ -60,8 +61,8 @@ writeFileSync(examples, "question,answer\n" + FACTS.flatMap(([reply, asks]) => a
 const card = GPU ? [] : ["--no-gpu"];
 // One CPU: a CI runner has two cores and always a little less than 2 free, so a job that asks for
 // 2 would wait for good.
-const start = cli("teach", examples, "--name", NAME, "--model", MODEL, "--group", room.name, "--on", aName, "--cpu", "1", "--effort", "normal", ...card, "--detach");
-rmSync(folder, { recursive: true, force: true });
+const teach = (name) => cli("teach", examples, "--name", name, "--model", MODEL, "--group", room.name, "--on", aName, "--cpu", "1", "--effort", "normal", ...card, "--detach");
+const start = teach(NAME);
 check(start.code === 0 && /from 16 examples/.test(start.err), "the examples are read and the training is submitted");
 const job = start.out.split("\n").at(-1);
 let seen = null;
@@ -130,6 +131,17 @@ check(/409|use/i.test(refused ?? ""), `it is not removed while it runs (${(refus
 await B.post(`/v1/jobs/${server}/stop`, {});
 check((await follow(B, server, { timeoutMs: 180000 })).state === "SUCCEEDED", "stopped");
 check((await remove()) === null && !(await taught(B)), "removed");
+
+// 5. Taught again: the same.
+const again = teach(`${NAME} 2`);
+rmSync(folder, { recursive: true, force: true });
+const twin = again.out.split("\n").at(-1);
+const second = await follow(B, twin, { timeoutMs: 60 * 60000 });
+if (second.state !== "SUCCEEDED") throw new Error(`${second.state}: ${second.error}\n${(second.log_tail ?? []).slice(-20).join("\n")}`);
+console.log(`  ${r.sha256} in ${r.seconds} s\n  ${second.result.sha256} in ${second.result.seconds} s\n  ${JSON.stringify(r.how)}`);
+check(/^[0-9a-f]{64}$/.test(r.sha256) && second.result.sha256 === r.sha256, "taught again with the same examples, it is the same byte for byte");
+check(JSON.stringify(second.result.how) === JSON.stringify(r.how) && r.how.every((h) => h.how.exact), "computed the same way, with exact operations only");
+await B.del(`/v1/rooms/${room.id}/models/${twin}`);
 
 await A.put("/v1/sharing", { ...(await A.get("/v1/sharing")), gpus: p.gpus, workloads: { ...p.workloads } });
 if (!ok) process.exit(1);

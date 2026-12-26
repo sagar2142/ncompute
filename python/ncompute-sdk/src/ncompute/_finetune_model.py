@@ -16,8 +16,12 @@ Some examples are kept aside and never trained on. How well they are answered te
 model learned or only memorized: training ends when they are clearly answered worse again, and the
 last version before that is the one that is kept.
 
+The same examples teach the same: with the same model, seed, kind of computer and versions, and
+without helpers, the add-on is the same byte for byte. The result says with what it was taught
+(``how``) and has the SHA-256 of the add-on, so that two trainings can be compared (docs/adr/0036).
+
     python _finetune_model.py --base OWNER/MODEL --name NAME [--effort quick|normal|thorough]
-        [--team PORT [--helps]]
+        [--seed N] [--team PORT [--helps]]
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ from __future__ import annotations
 import argparse
 import csv
 import gc
+import hashlib
 import io
 import json
 import logging
@@ -151,7 +156,8 @@ def examples_of(name: str, text: str) -> tuple[list[dict], list[str]]:
 
 def read_examples(folder: str) -> tuple[list[dict], list[str]]:
     found, problems = [], []
-    for root, _, names in os.walk(folder):
+    for root, folders, names in os.walk(folder):
+        folders.sort()  # the order of the examples decides what is kept aside: the same everywhere
         for name in sorted(names):
             if not name.lower().endswith(KINDS):
                 continue
@@ -310,6 +316,12 @@ class Training:
         self.device = "cuda" if self.cuda else "cpu"
         if a.threads:
             torch.set_num_threads(a.threads)
+        self.exact = True
+        if self.cuda:
+            # What the attention sends back is added up in any order on a card, unless it is told
+            # not to. Nothing here reads memory it did not write, so that is not filled first.
+            torch.utils.deterministic.fill_uninitialized_memory = False
+            torch.use_deterministic_algorithms(True)
         allowed = None
         if self.cuda:
             allowed, total = torch.cuda.mem_get_info()
@@ -322,7 +334,7 @@ class Training:
         self.bits = a.bits or (4 if self.cuda and weights(a.model) * 2.1 + 0.7 * 2**30 > allowed else 16)
         self.model = _lora.load(a.model, self.device, self.dtype, self.bits)
         self.head = self.model.get_output_embeddings()
-        self.layers = _lora.add(self.model, a.rank, a.alpha)
+        self.layers = _lora.add(self.model, a.rank, a.alpha, a.seed)
         if not self.layers:
             sys.exit("this kind of model cannot be taught here: it has no linear layers")
         # The add-on computes in the model's precision; what it adds up to is kept in full.
@@ -345,6 +357,34 @@ class Training:
         self.hits = None  # a list while it is checked: which words the model would say itself
         self.tried = self.built = False  # programs for this card
         self.times: deque = deque(maxlen=20)  # tokens and seconds of the last steps, or parts of one
+
+    def how(self) -> dict:
+        """What the last digits of the result depend on, besides the examples, the model and the seed."""
+        torch = self.torch
+        import transformers
+
+        return {
+            "on": torch.cuda.get_device_name(0) if self.cuda else f"processor ({torch.backends.cpu.get_cpu_capability()})",
+            "threads": None if self.cuda else torch.get_num_threads(),
+            "torch": torch.__version__, "transformers": transformers.__version__,
+            "bits": self.bits, "numbers": str(self.dtype).removeprefix("torch."),
+            "tokens_at_once": self.room, "recomputing": self.again, "built": self.built, "exact": self.exact,
+        }
+
+    def exactly(self, work):
+        """Do something the way that gives the same numbers every time. A model with an operation
+        that PyTorch has no such way for is taught all the same, and the result says so."""
+        try:
+            return work()
+        except RuntimeError as e:
+            if not self.exact or "deterministic" not in str(e):
+                raise
+            why = str(e).strip().splitlines()[0][:200]
+        self.exact = False
+        self.torch.use_deterministic_algorithms(False)
+        print(f"taught again, this model may turn out a little different: {why}", flush=True)
+        self.clear()
+        return work()
 
     def set(self, numbers) -> None:
         with self.torch.no_grad():
@@ -458,9 +498,9 @@ class Training:
         some = min(rows, key=lambda r: len(r[0]))[0][:32]
         short = (some, [True] * len(some))
         with torch.no_grad():
-            ours = float(self.loss([short])[0])
+            ours = self.exactly(lambda: float(self.loss([short])[0]))
             self.whole = True
-            theirs = float(self.loss([short])[0])
+            theirs = self.exactly(lambda: float(self.loss([short])[0]))
             self.whole = abs(ours - theirs) > 0.02 * abs(theirs)  # a model that scores its own way
         longest = max(len(ids) for ids, _ in rows)
         most = max(1, batch) * padded(longest)
@@ -503,7 +543,7 @@ class Training:
         on: the computer's owner may start a game."""
         while True:
             try:
-                return work()
+                return self.exactly(work)
             except self.torch.cuda.OutOfMemoryError:
                 pass
             self.clear()
@@ -584,8 +624,9 @@ class Training:
                 width = max(map(len, some))
                 x = torch.tensor([[pad] * (width - len(ids)) + ids for ids in some], device=self.device)
                 mask = torch.tensor([[0] * (width - len(ids)) + [1] * len(ids) for ids in some], device=self.device)
-                y = self.model.generate(input_ids=x, attention_mask=mask, max_new_tokens=limit, do_sample=False,
-                                        temperature=None, top_p=None, top_k=None, repetition_penalty=1.0, pad_token_id=pad)
+                y = self.exactly(lambda x=x, mask=mask: self.model.generate(
+                    input_ids=x, attention_mask=mask, max_new_tokens=limit, do_sample=False, temperature=None, top_p=None,
+                    top_k=None, repetition_penalty=1.0, pad_token_id=pad))
                 ends = self.model.generation_config.eos_token_id
                 ends = set(ends if isinstance(ends, list) else [ends])
                 for row in y[:, width:].tolist():
@@ -668,6 +709,7 @@ class Lessons:
         """Work out some of the examples of a step."""
         rows, scales, own = self.step(n, known)
         which = sorted(which)  # the examples first
+        t.torch.manual_seed(n)  # a model that leaves out numbers at random (dropout) leaves out the same ones again
         return t.gradient([rows[i] for i in which], [scales[i] for i in which], sum(i < own for i in which))
 
 
@@ -685,6 +727,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("--lr", type=float, default=4e-4)
     p.add_argument("--tokens", type=int, default=1024, help="the longest example, in tokens; longer ones are cut")
     p.add_argument("--bits", type=int, choices=(0, 4, 16), default=0, help="how the model is held (0: what fits)")
+    p.add_argument("--seed", type=int, default=0, help="what the add-on starts with: another number, another result")
     p.add_argument("--vram", type=int, default=0, help="graphics memory to stay within, in MiB")
     p.add_argument("--threads", type=int, default=0)
     p.add_argument("--build", choices=("auto", "yes", "no"), default="auto",
@@ -698,6 +741,8 @@ def main(argv: list[str]) -> int:
     # Memory that became free is used again in other sizes. (The agent's limit, if set, stays.)
     limit = os.environ.get("PYTORCH_ALLOC_CONF") or os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
     os.environ["PYTORCH_ALLOC_CONF"] = ",".join(filter(None, ("expandable_segments:True", limit)))
+    # The card's matrix products add up in the same order every time (takes 24 MiB of its memory).
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     os.environ["HF_HUB_OFFLINE"] = "1"  # the model is here; nothing is asked or told outside
     ncompute.progress(0.0, message=f"Loading {a.base}")
     # PyTorch says this once on newer cards, and then does what it should.
@@ -732,7 +777,8 @@ def teach(a: argparse.Namespace, t: Training, lessons: Lessons, tok) -> int:
     per_pass, every = total // lessons.passes, max(1, math.ceil(total / 10))
     model_info = json.load(open(i)) if os.path.exists(i := os.path.join(a.model, "ncompute-model.json")) else {}
     ckpt = Checkpointer()
-    report = {"checks": [], "tokens": 0, "helpers": {}}  # what was practised, and how much of it by whom
+    # What was practised, how much of it by whom, and from which step on it was computed how.
+    report = {"checks": [], "tokens": 0, "helpers": {}, "how": []}
     done, best = 0, None
     previous = ckpt.restore()
     if previous:
@@ -740,7 +786,7 @@ def teach(a: argparse.Namespace, t: Training, lessons: Lessons, tok) -> int:
         if saved["steps"] != total:
             raise RuntimeError("the checkpoint belongs to another training")
         t.optimizer.load_state_dict(saved["optimizer"])
-        t.scale = saved["scale"]
+        t.scale, t.fitted = saved["scale"], saved["fitted"]
         t.set(saved["full"])
         done, report, best = saved["step"], json.loads(saved["report"]), saved["best"]
         known = [tuple(k) for k in json.loads(saved["known"])]
@@ -761,7 +807,7 @@ def teach(a: argparse.Namespace, t: Training, lessons: Lessons, tok) -> int:
 
     def keep(directory: str) -> None:
         t.torch.save({"steps": total, "step": done, "full": t.get(), "optimizer": t.optimizer.state_dict(), "scale": t.scale,
-                      "best": best, "report": json.dumps(report), "known": json.dumps(known)},
+                      "fitted": t.fitted, "best": best, "report": json.dumps(report), "known": json.dumps(known)},
                      os.path.join(directory, "teach.pt"))
 
     def enough() -> bool:
@@ -779,6 +825,12 @@ def teach(a: argparse.Namespace, t: Training, lessons: Lessons, tok) -> int:
         print(f"step {done}: loss {report['last_loss']:.3f}, on the examples kept aside {value:.3f}, "
               f"{right:.0%} of their words right, {exact} of {len(checks)} word for word", flush=True)
         return [c[0] for c in report["checks"]].index(report["kept_step"]) <= len(report["checks"]) - 4
+
+    def note(step: int) -> None:
+        """Write down how this step was computed, when that is new: the training went on on another
+        computer, programs were built, or it had to do with less memory."""
+        if not report["how"] or report["how"][-1]["how"] != t.how():
+            report["how"].append({"step": step, "how": t.how()})
 
     def due(step: int) -> bool:
         """Whether to check before this step."""
@@ -817,6 +869,7 @@ def teach(a: argparse.Namespace, t: Training, lessons: Lessons, tok) -> int:
                 loss += x
             if lost:
                 loss += lessons.part(t, done, known, lost)
+        note(done)
         done += 1
         t.apply(rate(done, total, lessons.lr))
         report["tokens"] += sum(sizes)
@@ -843,6 +896,9 @@ def teach(a: argparse.Namespace, t: Training, lessons: Lessons, tok) -> int:
     for layer, (x, y) in zip(t.layers.values(), zip(t.full[::2], t.full[1::2])):
         layer.a, layer.b = t.torch.nn.Parameter(x.detach()), t.torch.nn.Parameter(y.detach())
     t.lora.save(out, t.lora.state(t.layers), rank=a.rank, alpha=a.alpha, base=a.base, revision=model_info.get("revision"))
+    with open(os.path.join(out, t.lora.WEIGHTS), "rb") as f:
+        same = hashlib.sha256(f.read()).hexdigest()
+    print(f"what it learned has the SHA-256 {same}", flush=True)
     before_all = next(iter(report["checks"]), None)
     kept = next((c for c in report["checks"] if c[0] == report.get("kept_step")), None)
     value = {
@@ -854,6 +910,7 @@ def teach(a: argparse.Namespace, t: Training, lessons: Lessons, tok) -> int:
         "right_before": before_all and before_all[2], "right_after": kept and kept[2], "exact": kept and kept[3],
         "seconds": round(time.time() - began, 1), "tokens_per_second": round(tokens, 1), "bits": t.bits,
         "helpers": {name: round(n / report["tokens"], 3) for name, n in report["helpers"].items()}, "built": t.built,
+        "seed": a.seed, "sha256": same, "how": report["how"],
         "graphics_memory": t.torch.cuda.max_memory_reserved() if t.cuda else None,
         "answers": [{"ask": q["ask"], "wanted": q["wanted"], "before": b[:2000], "after": x[:2000]}
                     for q, b, x in zip(asked, report["before"], after)],

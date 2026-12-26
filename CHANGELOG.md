@@ -5,6 +5,13 @@ versioning: SemVer (pre-1.0, minor bumps may break).
 
 ## [Unreleased]
 
+### Changed
+- **The same examples teach the same.** Teaching a model twice with the same examples gave two different
+  results. On the same kind of computer it is now the same byte for byte, also when the training moved
+  to another computer of that kind in the middle. The result has its SHA-256 and says how it was
+  computed. For another try with the same examples: `ncompute teach ... --seed 1`. A training that
+  other computers helped with still differs a little each time (ADR-0036).
+
 ### Fixed
 - **Teach a model** on a Linux computer: the training finished, but what the model learned could not be
   saved ("could not publish objects: Permission denied").

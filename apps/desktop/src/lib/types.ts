@@ -586,6 +586,11 @@ export interface TeachReport {
   helpers?: Record<string, number>;
   /** PyTorch made programs for this model and card first (torch.compile). */
   built?: boolean;
+  /** What the add-on started with, and its SHA-256: the same examples teach the same on the same kind of computer. */
+  seed?: number;
+  sha256?: string;
+  /** From which step on it was computed how (card, versions, precision, tokens at once). */
+  how?: { step: number; how: Record<string, string | number | boolean | null> }[];
   answers: { ask: string; wanted: string | null; before: string; after: string }[];
 }
 

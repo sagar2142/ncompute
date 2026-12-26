@@ -45,6 +45,13 @@ those of the app window, section 2 those with two PCs.
       `$env:NC_E2E_MOVE = "1"; .\scripts\check.ps1 -Linux -System -Gpu`
 - [ ] **Train** in the app window (section 3)
 - [ ] **Teach a model** in the app window, on the RTX 4060, some hundred examples (section 3)
+- [ ] **Teaching repeats itself on a graphics card** (since 2026-12-26, ADR-0036 point 10). PyTorch's exact
+      operations are new there, and only the processor was tested. On the RTX 3050 and the RTX 4060,
+      with `faq.csv` of some 40 examples and `Qwen/Qwen2.5-0.5B-Instruct`, once with 0.6.0 and twice with
+      `main`: the two of `main` have the same `sha256` in their results and `exact: true` under `how`.
+      Write down the seconds and the graphics memory of all three: if `main` is more than a tenth slower,
+      tell the owner. Then the same with `--effort thorough` on a model held in 4 bits (`bits: 4`), and
+      `$env:NC_E2E_GPU = "1"` with scenario `31`
 - [ ] **A larger model** with the memory the app works out (section 3)
 - [ ] **With the second PC**: teach on two laptops and write down the minutes (section 3); a training
       with the released image (section 0); the relay, across NAT, the invite link, following the host

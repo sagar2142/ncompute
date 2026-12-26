@@ -45,6 +45,19 @@ averages for every number: about 16 bytes per number, 8 GB for a model of 0.5 bi
 9. **A model answers where it was taught.** A server normally takes the whole model in 16 bits, so one
    taught in 2 GB could not be started on the same card. Where no shared card has room for all of it, a
    taught model is served in 4 bits too (`--bits 4`), more slowly.
+10. **The same examples teach the same** (added 2026-12-26). Taught twice, the add-on is the same byte for
+   byte. Before, the numbers it starts with were drawn anew every time, and two trainings differed by 2 or 3
+   answers of 20. Now they come from a seed (`--seed`, 0 unless another try is wanted) and are drawn on the
+   processor, so that every computer starts alike. On a card PyTorch is told to use only operations that add
+   up in the same order every time; a model with an operation that has no such form is taught all the same,
+   and the result says `exact: false`. The examples are read in the same order from every disk, and a
+   training that goes on from a checkpoint ends like one that was never interrupted.
+
+   The result has the add-on's SHA-256 and, under `how`, what its last digits depend on: the card or kind of
+   processor, versions, precision, how much was computed at once, and from which step on. Two trainings with
+   the same `how` can be compared. **Not the same:** on another model of card or with another PyTorch (neither
+   PyTorch nor NVIDIA promises that), when less memory was free, and when other computers helped (ADR-0037:
+   who does what depends on how fast each was).
 
 ## Measured
 On a laptop with an RTX 3050 (4 GB), PyTorch 2.14, inside the job's sandbox:
@@ -58,7 +71,8 @@ On a laptop with an RTX 3050 (4 GB), PyTorch 2.14, inside the job's sandbox:
 | 3 billion (same) | 4 bits | 3 GB | 330 tokens/s, short examples only |
 
 Quality, with 40 invented examples about a shop and Qwen2.5-0.5B-Instruct: 20 questions about the shop in
-new words, and 20 general ones. Runs with the same settings differ by 2 or 3 of 20.
+new words, and 20 general ones. Runs with the same settings differed by 2 or 3 of 20 (before point 10; now
+another `--seed` does that).
 
 | Setting | shop | general | time |
 |---|---|---|---|

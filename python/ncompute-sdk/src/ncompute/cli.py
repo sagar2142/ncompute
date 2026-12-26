@@ -996,7 +996,7 @@ def teach_needs(model: str, gpu: bool, shared: int = 0, size_bytes: int | None =
 
 
 def teach_request(name: str, model: str, files: dict[str, bytes], *, effort: str, cpu: float, memory: int | str,
-                  gpu: int | str | None, placement_: dict, earlier: str | None) -> dict:
+                  gpu: int | str | None, placement_: dict, earlier: str | None, seed: int = 0) -> dict:
     """Teaching as a pipeline: the model's download if the group has no copy, then the training."""
     vram = None if gpu is None else _bytes(gpu)
     spec = {
@@ -1005,7 +1005,7 @@ def teach_request(name: str, model: str, files: dict[str, bytes], *, effort: str
             program=_script("_finetune_model.py"),
             modules={"_lora.py": _script("_lora.py"), "_team.py": _script("_team.py")},
             args=["--base", model, "--name", name, "--effort", effort, "--threads", str(max(1, int(cpu))),
-                  *(["--vram", str(vram // 2**20)] if vram else []), "--team", str(TEAM_PORT)],
+                  *(["--seed", str(seed)] if seed else []), *(["--vram", str(vram // 2**20)] if vram else []), "--team", str(TEAM_PORT)],
             port=MODEL_PORT, share="me", cpu=cpu, memory=memory, gpu=vram, placement_=placement_,
             packages=packages_setting("python", [MODEL_PACKAGES]),
             objects=[{"scope": earlier, "name": "model"}] if earlier else []),
@@ -1120,7 +1120,7 @@ def cmd_teach(agent: Agent, a: argparse.Namespace, out: TextIO) -> int:
             vram = teach_needs(a.model, True, min(_shared_vram({"devices": [d]}, {}) for d in able), size)[1]
         helpers = len(able) - 1
     request = teach_request(a.name, a.model, files, effort=a.effort, cpu=a.cpu, memory=a.memory or memory,
-                            gpu=None if a.no_gpu else a.gpu or vram, placement_=where, earlier=earlier and earlier[0])
+                            gpu=None if a.no_gpu else a.gpu or vram, placement_=where, earlier=earlier and earlier[0], seed=a.seed)
     steps = {s["key"]: s["job"] for s in
              agent.request("POST", f"/v1/rooms/{group['id']}/pipelines", request)["steps"]}
     job = steps["teach"]
@@ -1405,6 +1405,8 @@ def parser() -> argparse.ArgumentParser:
     tc.add_argument("--name", required=True, help="what to call the taught model")
     tc.add_argument("--model", default=DEFAULT_MODEL, help=f"the model to start from (default {DEFAULT_MODEL})")
     tc.add_argument("--effort", choices=("quick", "normal", "thorough"), default="normal", help="how long to practise")
+    tc.add_argument("--seed", type=int, default=0, metavar="N",
+                    help="the same examples teach the same; another number gives another try (default 0)")
     tc.add_argument("--gpu", metavar="MEMORY", help="graphics memory to reserve (default: what helps, of what is shared)")
     tc.add_argument("--no-gpu", action="store_true", help="train on the processor (many times slower)")
     tc.add_argument("--cpu", type=float, default=2.0, help="CPU cores to reserve (default 2)")

@@ -50,6 +50,27 @@ def learned(row):
     return "".join(chr(i) if k else "." for i, k in zip(ids, keep))
 
 
+def test_the_order_of_the_examples_does_not_depend_on_the_disk(tmp_path, monkeypatch):
+    """It decides which are kept aside, and what every step learns from."""
+    for name in ("b/1.txt", "a/2.txt", "a/1.txt", "c.txt"):
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(f"Q: {name}?\nA: yes", encoding="utf-8")
+
+    class Backwards:  # some disks list a folder in the order it was written, or in none
+        def __init__(self, path):
+            with scandir(path) as entries:
+                self.entries = iter(sorted(entries, key=lambda e: e.name, reverse=True))
+
+        __iter__ = __enter__ = lambda self: self
+        __next__ = lambda self: next(self.entries)
+        __exit__ = lambda self, *_: None
+
+    scandir = os.scandir
+    monkeypatch.setattr(os, "scandir", Backwards)
+    asked = [e["messages"][0]["content"] for e in ft.read_examples(str(tmp_path))[0]]
+    assert asked == ["c.txt?", "a/1.txt?", "a/2.txt?", "b/1.txt?"]
+
+
 def test_only_the_answers_are_learned():
     tok = Letters()
     chat = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"},
@@ -105,7 +126,7 @@ def test_times_are_said_in_words():
         "10 seconds", "40 seconds", "90 seconds", "2 minutes", "60 minutes", "2.5 hours"]
 
 
-def tiny(path, bits=16, half=None, helps=False):
+def tiny(path, bits=16, half=None, helps=False, seed=0):
     """A very small model with an add-on, on the processor."""
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
@@ -118,7 +139,7 @@ def tiny(path, bits=16, half=None, helps=False):
     was = torch.cuda.is_available
     torch.cuda.is_available = lambda: False
     try:
-        t = ft.Training(Namespace(model=str(path / "model"), threads=1, vram=0, bits=bits, rank=8, alpha=16.0, helps=helps))
+        t = ft.Training(Namespace(model=str(path / "model"), threads=1, vram=0, bits=bits, rank=8, alpha=16.0, helps=helps, seed=seed))
     finally:
         torch.cuda.is_available = was
     t.settle(ROWS, 4)
@@ -207,6 +228,99 @@ def test_a_training_goes_on_when_no_programs_can_be_built_for_the_card(tmp_path,
     assert capsys.readouterr().out == "no programs built for this card, training without them: no C compiler\n"
 
 
+def taught(path, monkeypatch, seed=0, bits=16):
+    """The whole of `teach` with a tiny model on one computer: the bytes of its add-on, its report,
+    and what it was trained with."""
+    from argparse import Namespace
+
+    import ncompute
+
+    path.mkdir()
+    t = tiny(path, bits, seed=seed)
+    monkeypatch.setattr(ft, "questions", lambda *_: [])
+    monkeypatch.setattr(ft, "GENERAL", ())
+    monkeypatch.setattr(t, "answers", lambda *_: [])
+    monkeypatch.setattr(ncompute, "OUT_DIR", str(path / "out"))
+    results = []
+    monkeypatch.setattr(ncompute, "result", results.append)
+    a = Namespace(model=str(path / "model"), base="a/b", name="x", team=0, build="no", rank=8, alpha=16.0, seed=seed)
+    assert ft.teach(a, t, lessons(40), None) == 0
+    return (path / "out" / "objects" / "adapter" / "adapter_model.safetensors").read_bytes(), results[-1], t
+
+
+@pytest.mark.parametrize("bits", [16, 4])
+def test_the_same_examples_teach_the_same_byte_for_byte(tmp_path, monkeypatch, bits):
+    import hashlib
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    once, first, _ = taught(tmp_path / "once", monkeypatch, bits=bits)
+    torch.rand(17)  # whatever else was drawn before
+    again, second, _ = taught(tmp_path / "again", monkeypatch, bits=bits)
+    other, third, _ = taught(tmp_path / "other", monkeypatch, seed=1, bits=bits)
+    assert once == again and first["sha256"] == second["sha256"] == hashlib.sha256(once).hexdigest()
+    assert first["how"] == second["how"] and [h["step"] for h in first["how"]] == [0]
+    assert first["how"][0]["how"]["exact"] and first["how"][0]["how"]["bits"] == bits
+    assert other != once and third["seed"] == 1, "another number is another try"
+    assert first["right_after"] > 0.9 and third["right_after"] > 0.9
+
+
+def test_a_training_that_goes_on_from_a_checkpoint_ends_the_same(tmp_path, monkeypatch):
+    """Also when it was moved to another computer in the middle, of the same kind."""
+    pytest.importorskip("transformers")
+    import ncompute
+    from ncompute import checkpoint
+
+    monkeypatch.setattr(checkpoint, "CKPT_DIR", str(tmp_path / "ckpt"))
+    monkeypatch.setattr(checkpoint, "REQUEST_FILE", str(tmp_path / "checkpoint.json"))
+    if os.name == "nt":  # jobs run on Linux; Windows flushes only files that are open for writing
+        monkeypatch.setattr(checkpoint, "_fsync_tree", lambda _: None)
+
+    def metric(step=None, loss=None, **_):
+        if step == 17 and loss is not None:  # the agent asks for a checkpoint, as it does before a move
+            (tmp_path / "checkpoint.json").write_text('{"seq": 1}')
+
+    monkeypatch.setattr(ncompute, "metric", metric)
+    whole, first, before = taught(tmp_path / "whole", monkeypatch)
+    assert (tmp_path / "ckpt" / "1" / "teach.pt").exists()
+    monkeypatch.setenv("NC_RESTORE_SEQ", "1")
+    rest, second, after = taught(tmp_path / "rest", monkeypatch, seed=5)  # what it starts with is replaced
+    assert after.fitted == before.fitted == first["steps"]
+    assert rest == whole and second["how"] == first["how"]
+
+
+def test_what_a_result_depends_on_is_written_down_when_it_changes(tmp_path, monkeypatch):
+    pytest.importorskip("transformers")
+    work = ft.Lessons.part
+
+    def part(self, t, n, *rest):
+        if n == 9:  # the owner started a game: less at once from here on
+            t.room = 8
+        return work(self, t, n, *rest)
+
+    monkeypatch.setattr(ft.Lessons, "part", part)
+    _, result, _ = taught(tmp_path / "x", monkeypatch)
+    assert [(h["step"], h["how"]["tokens_at_once"]) for h in result["how"]] == [(0, 256), (9, 8)]
+
+
+def test_a_model_that_cannot_be_computed_exactly_is_taught_anyway(tmp_path, capsys):
+    t = tiny(tmp_path)
+    tried = []
+
+    def work():
+        tried.append(t.exact)
+        if t.exact:
+            t.used[0].grad += 1  # half done
+            raise RuntimeError("strange_op does not have a deterministic implementation, but you set\nand more")
+        return float(t.used[0].grad.sum())
+
+    assert t.careful(work) == 0.0 and tried == [True, False] and not t.how()["exact"]
+    assert capsys.readouterr().out == ("taught again, this model may turn out a little different: "
+                                       "strange_op does not have a deterministic implementation, but you set\n")
+    with pytest.raises(RuntimeError, match="something else"):
+        t.careful(lambda: (_ for _ in ()).throw(RuntimeError("something else")))
+
+
 # ---------------------------------------------------------------- several computers
 
 
@@ -287,7 +401,7 @@ def team_of(tmp_path, monkeypatch, steps, helper):
     monkeypatch.setattr(ncompute, "result", results.append)
     port = free_port()
     threading.Thread(target=helper, args=(port,), daemon=True).start()
-    ft.teach(Namespace(model=str(tmp_path / "model"), base="a/b", name="x", team=port, build="no", rank=8, alpha=16.0), t, lessons(steps), None)
+    ft.teach(Namespace(model=str(tmp_path / "model"), base="a/b", name="x", team=port, build="no", rank=8, alpha=16.0, seed=0), t, lessons(steps), None)
     return t, next(r for r in results if "name" in r)
 
 

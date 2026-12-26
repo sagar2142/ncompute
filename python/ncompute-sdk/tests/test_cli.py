@@ -398,7 +398,7 @@ def test_teaches_a_model_from_examples_and_starts_it(agent, tmp_path, capsys, st
     assert "ncompute model \"Shop helper\"" in out
     (_, fetch), (_, teach) = agent.specs
     assert fetch["network"] is True and not teach.get("network")
-    assert teach["name"] == "Teach: Shop helper"
+    assert teach["name"] == "Teach: Shop helper" and "--seed" not in teach["command"]
     assert teach["resources"]["memory_bytes"] == 5 * 1024**3 and teach["resources"]["gpu"] is None
     assert teach["checkpoint"] == {"adapter": "pytorch", "interval_seconds": 120, "replicas": 2}
     job = next(i for i, j in agent.jobs.items() if j["name"] == "Teach: Shop helper")
@@ -459,13 +459,14 @@ def test_teaches_on_several_computers_at_once(agent, tmp_path, capsys, monkeypat
     monkeypatch.setitem(group, "devices", [computer("A", 8, 2), computer("B", 8, 6), computer("C", 8), computer("D", 2, 8),
                                            {**computer("E", 8, 8), "online": False}])
     examples = write(tmp_path / "faq.txt", "Q: Open?\nA: 8 to 5\n\nQ: Dogs?\nA: Yes\n")
-    assert run(agent, "teach", str(examples), "--name", "Shop", "--computers", "all", "--detach") == 0
+    assert run(agent, "teach", str(examples), "--name", "Shop", "--computers", "all", "--seed", "3", "--detach") == 0
     assert "on 2 computers" in capsys.readouterr().err
     _, (_, teach), (_, helper) = agent.specs
     # What the smaller card has room for, on either of the two.
     assert teach["resources"]["gpu"] == helper["resources"]["gpu"] == {"vram_bytes": 2 * 1024**3}
     assert sorted(teach["placement"]["only_devices"]) == ["d-A", "d-B"] == sorted(helper["placement"]["only_devices"])
     training = next(i for i, j in agent.jobs.items() if j["name"] == "Teach: Shop")
+    assert teach["command"][teach["command"].index("--seed") + 1] == "3"
     assert teach["team"] == {"port": 8790} and helper["team"] == {"port": 8790, "helps": training}
     assert helper["name"] == "Help: Shop" and helper["command"] == [*teach["command"], "--helps", "--vram", "2048"]
     assert "_team.py" in helper["inline_files"] and "after" not in helper and "NC_STEP" not in helper["env"]

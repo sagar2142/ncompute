@@ -81,9 +81,8 @@ class LoRA(nn.Module):
         dtype = base.dtype if isinstance(base, Linear4) else weight.dtype
         self.base = base
         self.scale = scale
-        self.a = nn.Parameter(torch.empty(rank, base.in_features, device=weight.device, dtype=dtype))
+        self.a = nn.Parameter(torch.zeros(rank, base.in_features, device=weight.device, dtype=dtype))
         self.b = nn.Parameter(torch.zeros(base.out_features, rank, device=weight.device, dtype=dtype))
-        nn.init.kaiming_uniform_(self.a, a=math.sqrt(5))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # scale goes into the smaller of the products
@@ -95,14 +94,23 @@ def _replace(model: nn.Module, path: str, layer: nn.Module) -> None:
     setattr(model.get_submodule(parent), name, layer)
 
 
-def add(model: nn.Module, rank: int, alpha: float) -> dict[str, LoRA]:
-    """Put an empty add-on next to every linear layer but the last one. By path."""
+def add(model: nn.Module, rank: int, alpha: float, seed: int = 0) -> dict[str, LoRA]:
+    """Put an empty add-on next to every linear layer but the last one. By path.
+
+    One of its two matrices starts with random numbers (as in the PEFT library: evenly spread, less
+    than one by the root of the layer's inputs). They are drawn on the processor: the same for the
+    same seed on every computer and card, whatever else was drawn before."""
     head = model.get_output_embeddings()
     paths = [p for p, m in model.named_modules() if isinstance(m, (nn.Linear, Linear4)) and m is not head]
+    draw = torch.Generator().manual_seed(seed)
     layers = {}
     for path in paths:
-        layers[path] = LoRA(model.get_submodule(path), rank, alpha / rank)
-        _replace(model, path, layers[path])
+        layer = LoRA(model.get_submodule(path), rank, alpha / rank)
+        most = 1 / math.sqrt(layer.base.in_features)
+        with torch.no_grad():
+            layer.a.copy_(torch.empty(layer.a.shape, dtype=torch.float32).uniform_(-most, most, generator=draw))
+        layers[path] = layer
+        _replace(model, path, layer)
     return layers
 
 
